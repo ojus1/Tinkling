@@ -1604,8 +1604,164 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_decode_inkling(
 // ============================================================================
 // 3B. GQA=3 Grouped Split-K FlashDecoding Stage 1 (D=128, 16B-aligned K/V)
 //     Grid: (H_kv, num_splits), Block: 128 threads (4 Wave32 warps = 8 half-warps)
-//     Each block reads K & V ONCE via 128-bit u32x4 loads and updates all 3 Q heads!
+//     - 4-token micro-tiled K/V loop: 4x MLP with overlapped K/V 128-bit loads,
+//       batched 4-token online softmax (37.5% fewer exp2f, 4x fewer o_reg rescales)
+//     - Interleaved GQA=3 sub-warp butterfly reductions (3x shuffle ILP)
+//     - Coalesced tiled sRel[3][128] precomputation (eliminates 2048B-strided
+//       rel_proj loads & 3x extra warp shuffles on SWA-1024 and Global tail split)
 // ============================================================================
+
+__device__ __forceinline__ void dot_gqa3_bf16x8(
+    const float q_reg[3][8],
+    u32x4 kv4,
+    float* out0,
+    float* out1,
+    float* out2
+) {
+    float dot0 = 0.0f;
+    float dot1 = 0.0f;
+    float dot2 = 0.0f;
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 packed = kv4[w];
+        float k0 = __uint_as_float(packed << 16);
+        float k1 = __uint_as_float(packed & 0xffff0000u);
+        dot0 = fmaf(q_reg[0][2u * w], k0, dot0);
+        dot1 = fmaf(q_reg[1][2u * w], k0, dot1);
+        dot2 = fmaf(q_reg[2][2u * w], k0, dot2);
+        dot0 = fmaf(q_reg[0][2u * w + 1u], k1, dot0);
+        dot1 = fmaf(q_reg[1][2u * w + 1u], k1, dot1);
+        dot2 = fmaf(q_reg[2][2u * w + 1u], k1, dot2);
+    }
+    dot0 += __shfl_xor(dot0, 8, 32);
+    dot1 += __shfl_xor(dot1, 8, 32);
+    dot2 += __shfl_xor(dot2, 8, 32);
+    dot0 += __shfl_xor(dot0, 4, 32);
+    dot1 += __shfl_xor(dot1, 4, 32);
+    dot2 += __shfl_xor(dot2, 4, 32);
+    dot0 += __shfl_xor(dot0, 2, 32);
+    dot1 += __shfl_xor(dot1, 2, 32);
+    dot2 += __shfl_xor(dot2, 2, 32);
+    dot0 += __shfl_xor(dot0, 1, 32);
+    dot1 += __shfl_xor(dot1, 1, 32);
+    dot2 += __shfl_xor(dot2, 1, 32);
+    *out0 = dot0;
+    *out1 = dot1;
+    *out2 = dot2;
+}
+
+__device__ __forceinline__ void accum_v_scale_gqa3(
+    float o_reg[3][8],
+    u32x4 vv4,
+    float a0, float a1, float a2,
+    float p0, float p1, float p2
+) {
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 packed = vv4[w];
+        float v0 = __uint_as_float(packed << 16);
+        float v1 = __uint_as_float(packed & 0xffff0000u);
+        o_reg[0][2u * w]      = fmaf(p0, v0, o_reg[0][2u * w]      * a0);
+        o_reg[1][2u * w]      = fmaf(p1, v0, o_reg[1][2u * w]      * a1);
+        o_reg[2][2u * w]      = fmaf(p2, v0, o_reg[2][2u * w]      * a2);
+        o_reg[0][2u * w + 1u] = fmaf(p0, v1, o_reg[0][2u * w + 1u] * a0);
+        o_reg[1][2u * w + 1u] = fmaf(p1, v1, o_reg[1][2u * w + 1u] * a1);
+        o_reg[2][2u * w + 1u] = fmaf(p2, v1, o_reg[2][2u * w + 1u] * a2);
+    }
+}
+
+__device__ __forceinline__ void accum_v_add_gqa3(
+    float o_reg[3][8],
+    u32x4 vv4,
+    float p0, float p1, float p2
+) {
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 packed = vv4[w];
+        float v0 = __uint_as_float(packed << 16);
+        float v1 = __uint_as_float(packed & 0xffff0000u);
+        o_reg[0][2u * w]      = fmaf(p0, v0, o_reg[0][2u * w]);
+        o_reg[1][2u * w]      = fmaf(p1, v0, o_reg[1][2u * w]);
+        o_reg[2][2u * w]      = fmaf(p2, v0, o_reg[2][2u * w]);
+        o_reg[0][2u * w + 1u] = fmaf(p0, v1, o_reg[0][2u * w + 1u]);
+        o_reg[1][2u * w + 1u] = fmaf(p1, v1, o_reg[1][2u * w + 1u]);
+        o_reg[2][2u * w + 1u] = fmaf(p2, v1, o_reg[2][2u * w + 1u]);
+    }
+}
+
+__device__ __forceinline__ void softmax_update4_gqa3(
+    float m_reg[3],
+    float l_reg[3],
+    float o_reg[3][8],
+    float d0_0, float d1_0, float d2_0,
+    float d0_1, float d1_1, float d2_1,
+    float d0_2, float d1_2, float d2_2,
+    float d0_3, float d1_3, float d2_3,
+    u32x4 v0, u32x4 v1, u32x4 v2, u32x4 v3
+) {
+    float m_t0 = fmaxf(fmaxf(d0_0, d0_1), fmaxf(d0_2, d0_3));
+    float m_n0 = fmaxf(m_reg[0], m_t0);
+    float a0   = exp2f(m_reg[0] - m_n0);
+    float p0_0 = exp2f(d0_0 - m_n0);
+    float p0_1 = exp2f(d0_1 - m_n0);
+    float p0_2 = exp2f(d0_2 - m_n0);
+    float p0_3 = exp2f(d0_3 - m_n0);
+    l_reg[0] = l_reg[0] * a0 + ((p0_0 + p0_1) + (p0_2 + p0_3));
+    m_reg[0] = m_n0;
+
+    float m_t1 = fmaxf(fmaxf(d1_0, d1_1), fmaxf(d1_2, d1_3));
+    float m_n1 = fmaxf(m_reg[1], m_t1);
+    float a1   = exp2f(m_reg[1] - m_n1);
+    float p1_0 = exp2f(d1_0 - m_n1);
+    float p1_1 = exp2f(d1_1 - m_n1);
+    float p1_2 = exp2f(d1_2 - m_n1);
+    float p1_3 = exp2f(d1_3 - m_n1);
+    l_reg[1] = l_reg[1] * a1 + ((p1_0 + p1_1) + (p1_2 + p1_3));
+    m_reg[1] = m_n1;
+
+    float m_t2 = fmaxf(fmaxf(d2_0, d2_1), fmaxf(d2_2, d2_3));
+    float m_n2 = fmaxf(m_reg[2], m_t2);
+    float a2   = exp2f(m_reg[2] - m_n2);
+    float p2_0 = exp2f(d2_0 - m_n2);
+    float p2_1 = exp2f(d2_1 - m_n2);
+    float p2_2 = exp2f(d2_2 - m_n2);
+    float p2_3 = exp2f(d2_3 - m_n2);
+    l_reg[2] = l_reg[2] * a2 + ((p2_0 + p2_1) + (p2_2 + p2_3));
+    m_reg[2] = m_n2;
+
+    accum_v_scale_gqa3(o_reg, v0, a0, a1, a2, p0_0, p1_0, p2_0);
+    accum_v_add_gqa3(o_reg, v1, p0_1, p1_1, p2_1);
+    accum_v_add_gqa3(o_reg, v2, p0_2, p1_2, p2_2);
+    accum_v_add_gqa3(o_reg, v3, p0_3, p1_3, p2_3);
+}
+
+__device__ __forceinline__ void softmax_update1_gqa3(
+    float m_reg[3],
+    float l_reg[3],
+    float o_reg[3][8],
+    float dot0, float dot1, float dot2,
+    u32x4 vv4
+) {
+    float m_n0 = fmaxf(m_reg[0], dot0);
+    float a0 = exp2f(m_reg[0] - m_n0);
+    float p0 = exp2f(dot0 - m_n0);
+    l_reg[0] = l_reg[0] * a0 + p0;
+    m_reg[0] = m_n0;
+
+    float m_n1 = fmaxf(m_reg[1], dot1);
+    float a1 = exp2f(m_reg[1] - m_n1);
+    float p1 = exp2f(dot1 - m_n1);
+    l_reg[1] = l_reg[1] * a1 + p1;
+    m_reg[1] = m_n1;
+
+    float m_n2 = fmaxf(m_reg[2], dot2);
+    float a2 = exp2f(m_reg[2] - m_n2);
+    float p2 = exp2f(dot2 - m_n2);
+    l_reg[2] = l_reg[2] * a2 + p2;
+    m_reg[2] = m_n2;
+
+    accum_v_scale_gqa3(o_reg, vv4, a0, a1, a2, p0, p1, p2);
+}
 
 extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gqa3_d128(
     const u16* __restrict__ Q,
@@ -1647,11 +1803,18 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
     bool has_rel = has_explicit_rel || has_fused_rel;
     const float scale_log2 = scale * FA_LOG2E;
 
+    __shared__ union {
+        float sO[3][4][128];
+        float sRel[3][128];
+    } sBuf;
+    __shared__ float sM[3][4];
+    __shared__ float sL[3][4];
+    __shared__ float sRS[3][16];
+
     float q_reg[3][8];
     float o_reg[3][8];
     float m_reg[3];
     float l_reg[3];
-    float rs_val[3];
 
     #pragma unroll
     for (u32 g = 0u; g < 3u; ++g) {
@@ -1665,9 +1828,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
         }
         m_reg[g] = FA_NEG_INF;
         l_reg[g] = 0.0f;
-        rs_val[g] = (has_fused_rel && sub_lane < d_rel)
-            ? (bf16_to_f32(rel_states[(u64)h_q * d_rel + sub_lane]) * FA_LOG2E)
-            : 0.0f;
     }
 
     u32 r_start[2];
@@ -1690,132 +1850,195 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
     phys_start[1] = r_start[1] + ((p_start > len0) ? (p_start - len0) : 0u);
     phys_end[1]   = r_start[1] + ((p_end   > len0) ? (p_end   - len0) : 0u);
 
-    u64 h_kv_off = (u64)h_kv * kv_stride_h + d_base;
+    u32 rel_j_start = (has_rel && (q_pos + 1u > rel_extent)) ? (q_pos + 1u - rel_extent) : 0u;
+    bool block_has_rel = false;
+    if (has_rel) {
+        if ((phys_start[0] < phys_end[0] && phys_end[0] > rel_j_start) ||
+            (phys_start[1] < phys_end[1] && phys_end[1] > rel_j_start)) {
+            block_has_rel = true;
+        }
+    }
+    if (block_has_rel && has_fused_rel) {
+        if (tid < 48u) {
+            u32 g = tid >> 4;
+            u32 u = tid & 15u;
+            sRS[g][u] = (u < d_rel)
+                ? (bf16_to_f32(rel_states[(u64)(h_q0 + g) * d_rel + u]) * FA_LOG2E)
+                : 0.0f;
+        }
+        __syncthreads();
+    }
+
+    const u64 h_kv_off = (u64)h_kv * kv_stride_h + d_base;
+    const u64 stride8  = (u64)kv_stride_t * 8u;
+    const u64 stride16 = stride8 * 2u;
+    const u64 stride24 = stride8 * 3u;
+    const u64 stride32 = stride8 * 4u;
 
     for (u32 rng = 0u; rng < 2u; ++rng) {
         u32 ps = phys_start[rng];
         u32 pe = phys_end[rng];
         if (ps >= pe) continue;
 
-        bool rng_has_rel = has_rel && ((q_pos - (pe - 1u)) < rel_extent);
+        // Part A: Pure no-rel sub-range [ps, no_rel_end) with 4-token overlapped K/V micro-tiling
+        u32 no_rel_end = has_rel ? ((pe < rel_j_start) ? pe : rel_j_start) : pe;
+        if (ps < no_rel_end) {
+            u32 j = ps + sub_warp;
+            if (j < no_rel_end) {
+                const u16* kp = K_cache + (u64)j * kv_stride_t + h_kv_off;
+                const u16* vp = V_cache + (u64)j * kv_stride_t + h_kv_off;
+                u32 end_u4 = (no_rel_end > 24u) ? (no_rel_end - 24u) : 0u;
+                for (; j < end_u4; j += 32u) {
+                    u32x4 k0 = *reinterpret_cast<const u32x4*>(kp);
+                    u32x4 k1 = *reinterpret_cast<const u32x4*>(kp + stride8);
+                    u32x4 k2 = *reinterpret_cast<const u32x4*>(kp + stride16);
+                    u32x4 k3 = *reinterpret_cast<const u32x4*>(kp + stride24);
 
-        if (!rng_has_rel) {
-            for (u32 j = ps + sub_warp; j < pe; j += 8u) {
-                u64 kv_off = (u64)j * kv_stride_t + h_kv_off;
-                u32x4 kv4 = *reinterpret_cast<const u32x4*>(K_cache + kv_off);
-                u32x4 vv4 = *reinterpret_cast<const u32x4*>(V_cache + kv_off);
+                    float d0_0, d1_0, d2_0;
+                    dot_gqa3_bf16x8(q_reg, k0, &d0_0, &d1_0, &d2_0);
+                    u32x4 v0 = *reinterpret_cast<const u32x4*>(vp);
 
-                float kf[8];
-                unpack_bf16x8(kv4, kf);
+                    float d0_1, d1_1, d2_1;
+                    dot_gqa3_bf16x8(q_reg, k1, &d0_1, &d1_1, &d2_1);
+                    u32x4 v1 = *reinterpret_cast<const u32x4*>(vp + stride8);
 
-                float dot0 = 0.0f;
-                float dot1 = 0.0f;
-                float dot2 = 0.0f;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) {
-                    float kv = kf[c];
-                    dot0 = fmaf(q_reg[0][c], kv, dot0);
-                    dot1 = fmaf(q_reg[1][c], kv, dot1);
-                    dot2 = fmaf(q_reg[2][c], kv, dot2);
+                    float d0_2, d1_2, d2_2;
+                    dot_gqa3_bf16x8(q_reg, k2, &d0_2, &d1_2, &d2_2);
+                    u32x4 v2 = *reinterpret_cast<const u32x4*>(vp + stride16);
+
+                    float d0_3, d1_3, d2_3;
+                    dot_gqa3_bf16x8(q_reg, k3, &d0_3, &d1_3, &d2_3);
+                    u32x4 v3 = *reinterpret_cast<const u32x4*>(vp + stride24);
+
+                    softmax_update4_gqa3(
+                        m_reg, l_reg, o_reg,
+                        d0_0, d1_0, d2_0,
+                        d0_1, d1_1, d2_1,
+                        d0_2, d1_2, d2_2,
+                        d0_3, d1_3, d2_3,
+                        v0, v1, v2, v3
+                    );
+                    kp += stride32;
+                    vp += stride32;
                 }
-                dot0 = sub_warp_reduce_sum_16(dot0);
-                dot1 = sub_warp_reduce_sum_16(dot1);
-                dot2 = sub_warp_reduce_sum_16(dot2);
-
-                float m_new0 = fmaxf(m_reg[0], dot0);
-                float alpha0 = exp2f(m_reg[0] - m_new0);
-                float p0 = exp2f(dot0 - m_new0);
-                l_reg[0] = l_reg[0] * alpha0 + p0;
-                m_reg[0] = m_new0;
-
-                float m_new1 = fmaxf(m_reg[1], dot1);
-                float alpha1 = exp2f(m_reg[1] - m_new1);
-                float p1 = exp2f(dot1 - m_new1);
-                l_reg[1] = l_reg[1] * alpha1 + p1;
-                m_reg[1] = m_new1;
-
-                float m_new2 = fmaxf(m_reg[2], dot2);
-                float alpha2 = exp2f(m_reg[2] - m_new2);
-                float p2 = exp2f(dot2 - m_new2);
-                l_reg[2] = l_reg[2] * alpha2 + p2;
-                m_reg[2] = m_new2;
-
-                float vf[8];
-                unpack_bf16x8(vv4, vf);
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) {
-                    float vv = vf[c];
-                    o_reg[0][c] = fmaf(p0, vv, o_reg[0][c] * alpha0);
-                    o_reg[1][c] = fmaf(p1, vv, o_reg[1][c] * alpha1);
-                    o_reg[2][c] = fmaf(p2, vv, o_reg[2][c] * alpha2);
+                for (; j < no_rel_end; j += 8u) {
+                    u32x4 kv4 = *reinterpret_cast<const u32x4*>(kp);
+                    u32x4 vv4 = *reinterpret_cast<const u32x4*>(vp);
+                    float dot0, dot1, dot2;
+                    dot_gqa3_bf16x8(q_reg, kv4, &dot0, &dot1, &dot2);
+                    softmax_update1_gqa3(m_reg, l_reg, o_reg, dot0, dot1, dot2, vv4);
+                    kp += stride8;
+                    vp += stride8;
                 }
             }
-        } else {
-            for (u32 j = ps + sub_warp; j < pe; j += 8u) {
-                u64 kv_off = (u64)j * kv_stride_t + h_kv_off;
-                u32x4 kv4 = *reinterpret_cast<const u32x4*>(K_cache + kv_off);
-                u32x4 vv4 = *reinterpret_cast<const u32x4*>(V_cache + kv_off);
+        }
 
-                float kf[8];
-                unpack_bf16x8(kv4, kf);
+        // Part B: Rel-active sub-range [rel_start, pe) tiled in 128-token blocks with coalesced sRel
+        if (has_rel) {
+            u32 rel_start = (ps > rel_j_start) ? ps : rel_j_start;
+            for (u32 t0 = rel_start; t0 < pe; t0 += 128u) {
+                u32 t_end = (t0 + 128u < pe) ? (t0 + 128u) : pe;
+                u32 t_len = t_end - t0;
 
-                float dot0 = 0.0f;
-                float dot1 = 0.0f;
-                float dot2 = 0.0f;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) {
-                    float kv = kf[c];
-                    dot0 = fmaf(q_reg[0][c], kv, dot0);
-                    dot1 = fmaf(q_reg[1][c], kv, dot1);
-                    dot2 = fmaf(q_reg[2][c], kv, dot2);
-                }
-                dot0 = sub_warp_reduce_sum_16(dot0);
-                dot1 = sub_warp_reduce_sum_16(dot1);
-                dot2 = sub_warp_reduce_sum_16(dot2);
-
-                u32 dist = q_pos - j;
-                if (dist < rel_extent) {
+                if (tid < t_len) {
+                    u32 k_idx = t_len - 1u - tid;
+                    u32 dist = (q_pos - (t_end - 1u)) + tid;
                     if (has_explicit_rel) {
-                        dot0 += rel_logits[(u64)(h_q0 + 0u) * rel_extent + dist] * FA_LOG2E;
-                        dot1 += rel_logits[(u64)(h_q0 + 1u) * rel_extent + dist] * FA_LOG2E;
-                        dot2 += rel_logits[(u64)(h_q0 + 2u) * rel_extent + dist] * FA_LOG2E;
-                    } else if (has_fused_rel) {
-                        float rp = (sub_lane < d_rel)
-                            ? bf16_to_f32(rel_proj[(u64)sub_lane * rel_extent + dist])
-                            : 0.0f;
-                        dot0 += sub_warp_reduce_sum_16(rs_val[0] * rp);
-                        dot1 += sub_warp_reduce_sum_16(rs_val[1] * rp);
-                        dot2 += sub_warp_reduce_sum_16(rs_val[2] * rp);
+                        sBuf.sRel[0][k_idx] = rel_logits[(u64)(h_q0 + 0u) * rel_extent + dist] * FA_LOG2E;
+                        sBuf.sRel[1][k_idx] = rel_logits[(u64)(h_q0 + 1u) * rel_extent + dist] * FA_LOG2E;
+                        sBuf.sRel[2][k_idx] = rel_logits[(u64)(h_q0 + 2u) * rel_extent + dist] * FA_LOG2E;
+                    } else {
+                        float rb0 = 0.0f;
+                        float rb1 = 0.0f;
+                        float rb2 = 0.0f;
+                        const u16* rp_ptr = rel_proj + dist;
+                        if (d_rel == 16u) {
+                            #pragma unroll
+                            for (u32 u = 0u; u < 16u; ++u) {
+                                float rp = bf16_to_f32(rp_ptr[(u64)u * rel_extent]);
+                                rb0 = fmaf(sRS[0][u], rp, rb0);
+                                rb1 = fmaf(sRS[1][u], rp, rb1);
+                                rb2 = fmaf(sRS[2][u], rp, rb2);
+                            }
+                        } else {
+                            for (u32 u = 0u; u < d_rel; ++u) {
+                                float rp = bf16_to_f32(rp_ptr[(u64)u * rel_extent]);
+                                rb0 = fmaf(sRS[0][u], rp, rb0);
+                                rb1 = fmaf(sRS[1][u], rp, rb1);
+                                rb2 = fmaf(sRS[2][u], rp, rb2);
+                            }
+                        }
+                        sBuf.sRel[0][k_idx] = rb0;
+                        sBuf.sRel[1][k_idx] = rb1;
+                        sBuf.sRel[2][k_idx] = rb2;
                     }
                 }
+                __syncthreads();
 
-                float m_new0 = fmaxf(m_reg[0], dot0);
-                float alpha0 = exp2f(m_reg[0] - m_new0);
-                float p0 = exp2f(dot0 - m_new0);
-                l_reg[0] = l_reg[0] * alpha0 + p0;
-                m_reg[0] = m_new0;
+                u32 off = sub_warp;
+                if (off < t_len) {
+                    const u16* kp = K_cache + (u64)(t0 + off) * kv_stride_t + h_kv_off;
+                    const u16* vp = V_cache + (u64)(t0 + off) * kv_stride_t + h_kv_off;
+                    u32 end_u4 = (t_len > 24u) ? (t_len - 24u) : 0u;
+                    for (; off < end_u4; off += 32u) {
+                        u32x4 k0 = *reinterpret_cast<const u32x4*>(kp);
+                        u32x4 k1 = *reinterpret_cast<const u32x4*>(kp + stride8);
+                        u32x4 k2 = *reinterpret_cast<const u32x4*>(kp + stride16);
+                        u32x4 k3 = *reinterpret_cast<const u32x4*>(kp + stride24);
 
-                float m_new1 = fmaxf(m_reg[1], dot1);
-                float alpha1 = exp2f(m_reg[1] - m_new1);
-                float p1 = exp2f(dot1 - m_new1);
-                l_reg[1] = l_reg[1] * alpha1 + p1;
-                m_reg[1] = m_new1;
+                        float d0_0, d1_0, d2_0;
+                        dot_gqa3_bf16x8(q_reg, k0, &d0_0, &d1_0, &d2_0);
+                        d0_0 += sBuf.sRel[0][off];
+                        d1_0 += sBuf.sRel[1][off];
+                        d2_0 += sBuf.sRel[2][off];
+                        u32x4 v0 = *reinterpret_cast<const u32x4*>(vp);
 
-                float m_new2 = fmaxf(m_reg[2], dot2);
-                float alpha2 = exp2f(m_reg[2] - m_new2);
-                float p2 = exp2f(dot2 - m_new2);
-                l_reg[2] = l_reg[2] * alpha2 + p2;
-                m_reg[2] = m_new2;
+                        float d0_1, d1_1, d2_1;
+                        dot_gqa3_bf16x8(q_reg, k1, &d0_1, &d1_1, &d2_1);
+                        d0_1 += sBuf.sRel[0][off + 8u];
+                        d1_1 += sBuf.sRel[1][off + 8u];
+                        d2_1 += sBuf.sRel[2][off + 8u];
+                        u32x4 v1 = *reinterpret_cast<const u32x4*>(vp + stride8);
 
-                float vf[8];
-                unpack_bf16x8(vv4, vf);
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) {
-                    float vv = vf[c];
-                    o_reg[0][c] = fmaf(p0, vv, o_reg[0][c] * alpha0);
-                    o_reg[1][c] = fmaf(p1, vv, o_reg[1][c] * alpha1);
-                    o_reg[2][c] = fmaf(p2, vv, o_reg[2][c] * alpha2);
+                        float d0_2, d1_2, d2_2;
+                        dot_gqa3_bf16x8(q_reg, k2, &d0_2, &d1_2, &d2_2);
+                        d0_2 += sBuf.sRel[0][off + 16u];
+                        d1_2 += sBuf.sRel[1][off + 16u];
+                        d2_2 += sBuf.sRel[2][off + 16u];
+                        u32x4 v2 = *reinterpret_cast<const u32x4*>(vp + stride16);
+
+                        float d0_3, d1_3, d2_3;
+                        dot_gqa3_bf16x8(q_reg, k3, &d0_3, &d1_3, &d2_3);
+                        d0_3 += sBuf.sRel[0][off + 24u];
+                        d1_3 += sBuf.sRel[1][off + 24u];
+                        d2_3 += sBuf.sRel[2][off + 24u];
+                        u32x4 v3 = *reinterpret_cast<const u32x4*>(vp + stride24);
+
+                        softmax_update4_gqa3(
+                            m_reg, l_reg, o_reg,
+                            d0_0, d1_0, d2_0,
+                            d0_1, d1_1, d2_1,
+                            d0_2, d1_2, d2_2,
+                            d0_3, d1_3, d2_3,
+                            v0, v1, v2, v3
+                        );
+                        kp += stride32;
+                        vp += stride32;
+                    }
+                    for (; off < t_len; off += 8u) {
+                        u32x4 kv4 = *reinterpret_cast<const u32x4*>(kp);
+                        u32x4 vv4 = *reinterpret_cast<const u32x4*>(vp);
+                        float dot0, dot1, dot2;
+                        dot_gqa3_bf16x8(q_reg, kv4, &dot0, &dot1, &dot2);
+                        dot0 += sBuf.sRel[0][off];
+                        dot1 += sBuf.sRel[1][off];
+                        dot2 += sBuf.sRel[2][off];
+                        softmax_update1_gqa3(m_reg, l_reg, o_reg, dot0, dot1, dot2, vv4);
+                        kp += stride8;
+                        vp += stride8;
+                    }
                 }
+                __syncthreads();
             }
         }
     }
@@ -1837,11 +2060,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
         }
     }
 
-    // Step 2: Cross-warp reduction across the 4 warps via 6 KiB LDS
-    __shared__ float sM[3][4];
-    __shared__ float sL[3][4];
-    __shared__ float sO[3][4][128];
-
+    // Step 2: Cross-warp reduction across the 4 warps via 6 KiB LDS (reusing sBuf)
     if (half == 0u) {
         #pragma unroll
         for (u32 g = 0u; g < 3u; ++g) {
@@ -1851,8 +2070,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
             }
             f32x4 o0 = {o_reg[g][0], o_reg[g][1], o_reg[g][2], o_reg[g][3]};
             f32x4 o1 = {o_reg[g][4], o_reg[g][5], o_reg[g][6], o_reg[g][7]};
-            *reinterpret_cast<f32x4*>(&sO[g][warp_id][d_base]) = o0;
-            *reinterpret_cast<f32x4*>(&sO[g][warp_id][d_base + 4u]) = o1;
+            *reinterpret_cast<f32x4*>(&sBuf.sO[g][warp_id][d_base]) = o0;
+            *reinterpret_cast<f32x4*>(&sBuf.sO[g][warp_id][d_base + 4u]) = o1;
         }
     }
     __syncthreads();
@@ -1887,7 +2106,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
         f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
         for (u32 w = 0u; w < 4u; ++w) {
-            f32x4 ov = *reinterpret_cast<const f32x4*>(&sO[g][w][d4]);
+            f32x4 ov = *reinterpret_cast<const f32x4*>(&sBuf.sO[g][w][d4]);
             acc += ov * sc[w];
         }
 
@@ -1901,11 +2120,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_decode_splitk_gq
 }
 
 // ============================================================================
-// 3C. Split-K FlashDecoding Stage 2: Wave32 log2-LSE Reduction + Sink
-//     Grid: (H_q, 1), Block: 128 threads (1 thread per dimension d < D)
+// 3C. Split-K FlashDecoding Stage 2: Barrier-Free 1-Wave32 Vectorized Reduce
+//     Grid: (H_q, 1), Block: 32 threads (1 Wave32, 4 dims/lane via f32x4)
+//     Zero __syncthreads(), zero LDS, 128-bit f32x4 loads, 64-bit BF16x4 store.
 // ============================================================================
 
-extern "C" __global__ __launch_bounds__(128) void flash_attn_decode_reduce(
+extern "C" __global__ __launch_bounds__(32) void flash_attn_decode_reduce(
     const float* __restrict__ partial_O,
     const float* __restrict__ partial_m,
     const float* __restrict__ partial_l,
@@ -1918,63 +2138,55 @@ extern "C" __global__ __launch_bounds__(128) void flash_attn_decode_reduce(
     u32 h_q = blockIdx.x;
     if (h_q >= H_q) return;
 
-    u32 tid = threadIdx.x;
+    u32 lane = threadIdx.x; // 0..31 (D == 128 -> 4 elements per lane)
+    const float* pm_row = partial_m + (u64)h_q * num_splits;
+    const float* pl_row = partial_l + (u64)h_q * num_splits;
 
-    __shared__ float sM[FA_DECODE_MAX_SPLITS];
-    __shared__ float sL[FA_DECODE_MAX_SPLITS];
-    __shared__ float sScale[FA_DECODE_MAX_SPLITS];
-    __shared__ float sInvL;
+    float m0 = (lane < num_splits) ? pm_row[lane] : FA_NEG_INF;
+    float l0 = (lane < num_splits) ? pl_row[lane] : 0.0f;
+    float m1 = (lane + 32u < num_splits) ? pm_row[lane + 32u] : FA_NEG_INF;
+    float l1 = (lane + 32u < num_splits) ? pl_row[lane + 32u] : 0.0f;
 
-    if (tid < num_splits) {
-        u64 idx = (u64)h_q * num_splits + tid;
-        sM[tid] = partial_m[idx];
-        sL[tid] = partial_l[idx];
+    float sink_log2 = (sink != nullptr) ? (sink[h_q] * FA_LOG2E) : FA_NEG_INF;
+    float m_loc = (lane == 0u) ? sink_log2 : FA_NEG_INF;
+    if (l0 > 0.0f) m_loc = fmaxf(m_loc, m0);
+    if (l1 > 0.0f) m_loc = fmaxf(m_loc, m1);
+
+    m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 16, 32));
+    m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 8, 32));
+    m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 4, 32));
+    m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 2, 32));
+    m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 1, 32));
+    float m_all = m_loc;
+
+    float sc0 = (l0 > 0.0f) ? exp2f(m0 - m_all) : 0.0f;
+    float sc1 = (l1 > 0.0f) ? exp2f(m1 - m_all) : 0.0f;
+    float l_loc = (sink != nullptr && lane == 0u) ? exp2f(sink_log2 - m_all) : 0.0f;
+    l_loc += l0 * sc0 + l1 * sc1;
+    float l_all = warp_reduce_sum(l_loc);
+    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    sc0 *= inv_l;
+    sc1 *= inv_l;
+
+    u32 d4 = lane * 4u;
+    f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* po_base = partial_O + (u64)h_q * num_splits * D + d4;
+
+    u32 s_lo_end = (num_splits < 32u) ? num_splits : 32u;
+    for (u32 s = 0u; s < s_lo_end; ++s) {
+        float sc = __shfl(sc0, (int)s, 32);
+        f32x4 ov = *reinterpret_cast<const f32x4*>(po_base + (u64)s * D);
+        acc += ov * sc;
     }
-    __syncthreads();
-
-    if (tid < 32u) {
-        float sink_log2 = (sink != nullptr) ? (sink[h_q] * FA_LOG2E) : FA_NEG_INF;
-        float m_loc = (tid == 0u) ? sink_log2 : FA_NEG_INF;
-        for (u32 s = tid; s < num_splits; s += 32u) {
-            if (sL[s] > 0.0f) {
-                m_loc = fmaxf(m_loc, sM[s]);
-            }
-        }
-        m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 16, 32));
-        m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 8, 32));
-        m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 4, 32));
-        m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 2, 32));
-        m_loc = fmaxf(m_loc, __shfl_xor(m_loc, 1, 32));
-        float m_all = m_loc;
-
-        float l_loc = (sink != nullptr && tid == 0u) ? exp2f(sink_log2 - m_all) : 0.0f;
-        for (u32 s = tid; s < num_splits; s += 32u) {
-            float l_s = sL[s];
-            if (l_s > 0.0f) {
-                float sc = exp2f(sM[s] - m_all);
-                sScale[s] = sc;
-                l_loc += l_s * sc;
-            } else {
-                sScale[s] = 0.0f;
-            }
-        }
-        float l_all = warp_reduce_sum(l_loc);
-        if (tid == 0u) {
-            sInvL = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        }
+    for (u32 s = 32u; s < num_splits; ++s) {
+        float sc = __shfl(sc1, (int)(s - 32u), 32);
+        f32x4 ov = *reinterpret_cast<const f32x4*>(po_base + (u64)s * D);
+        acc += ov * sc;
     }
-    __syncthreads();
 
-    if (tid < D) {
-        float inv_l = sInvL;
-        float acc = 0.0f;
-        const float* po_base = partial_O + (u64)h_q * num_splits * D + tid;
-        for (u32 s = 0u; s < num_splits; ++s) {
-            float sc = sScale[s];
-            if (sc != 0.0f) {
-                acc = fmaf(sc, po_base[(u64)s * D], acc);
-            }
-        }
-        O[(u64)h_q * D + tid] = f32_to_bf16(acc * inv_l);
-    }
+    u32 p0 = ((u32)f32_to_bf16(acc[0])) | (((u32)f32_to_bf16(acc[1])) << 16);
+    u32 p1 = ((u32)f32_to_bf16(acc[2])) | (((u32)f32_to_bf16(acc[3])) << 16);
+    u32* o_ptr = reinterpret_cast<u32*>(O + (u64)h_q * D + d4);
+    o_ptr[0] = p0;
+    o_ptr[1] = p1;
 }

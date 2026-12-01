@@ -1129,11 +1129,15 @@ pub const AttnKernels = struct {
             ((a_sh & 7) == 0) and
             ((@intFromPtr(bufs.q) & 15) == 0) and
             ((@intFromPtr(bufs.k_cache) & 15) == 0) and
-            ((@intFromPtr(bufs.v_cache) & 15) == 0);
+            ((@intFromPtr(bufs.v_cache) & 15) == 0) and
+            ((@intFromPtr(bufs.o) & 3) == 0);
 
         if (gqa3_splitk_ok) {
-            // Saturate all 96 RDNA3 CUs: exact multiples of 96 blocks (192 for 1K-4K, 384 for >=4K)
-            const target_blocks: u32 = if (total_tokens >= 4096) 384 else 192;
+            // Saturate all 96 RDNA3 CUs:
+            //   <= 1536 tokens (SWA-1024 / Pin256 in L3): 96 blocks (12 splits, 1 blk/CU -> 1 sRel tile, 2x less partial_O)
+            //   1537..4095 tokens: 192 blocks (24 splits, 2 blk/CU)
+            //   >= 4096 tokens (8K..64K GDDR6 streaming): 384 blocks (48 splits, 4 blk/CU)
+            const target_blocks: u32 = if (total_tokens >= 4096) 384 else if (total_tokens > 1536) 192 else 96;
             const desired_splits: u32 = ceilDiv(target_blocks, a_Hkv);
             const max_by_tokens: u32 = total_tokens / 32;
             const max_by_scratch: u32 = DECODE_SCRATCH_MAX_SLOTS / a_Hq;
@@ -1182,7 +1186,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_D),
                     @ptrCast(&a_splits),
                 };
-                try self.hip_ctx.launchKernel(self.fn_fa_decode_reduce, .{ a_Hq, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &p2);
+                try self.hip_ctx.launchKernel(self.fn_fa_decode_reduce, .{ a_Hq, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &p2);
                 return;
             }
         }
