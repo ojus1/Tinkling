@@ -1,7 +1,7 @@
 # Inkling-2-Mini Zig Tinker Engine — Independent Verification & 64K Hardware Benchmark Report
 
 **Date:** 2026-12-01  
-**Project Root:** `/home/surya-workstation/.gemini/antigravity/scratch/inkling-tinker-zig`  
+**Project Root:** `/home/surya-workstation/Documents/Projects/inkling-tinker-zig`  
 **Overall Verdict:** **PASS — 100% of mathematical oracle checks (6/6), Zig live GPU/iGPU/server unit tests (37/37), live Tinker HTTP API v1 E2E tests (7/7), and 64K (`T = 65,536`) hardware stress benchmarks (8/8) passed with zero OOM and zero memory leaks.**
 
 ---

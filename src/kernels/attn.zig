@@ -161,7 +161,7 @@ fn readSourceFile(allocator: std.mem.Allocator, kernel_dir: ?[]const u8, filenam
 
     const prefixes = [_][]const u8{
         "kernels/",
-        "/home/surya-workstation/.gemini/antigravity/scratch/inkling-tinker-zig/kernels/",
+        "/home/surya-workstation/Documents/Projects/inkling-tinker-zig/kernels/",
     };
 
     for (prefixes) |prefix| {
