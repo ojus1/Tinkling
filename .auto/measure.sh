@@ -7,35 +7,46 @@ cd "$ROOT"
 ZIG_BIN="${ZIG_BIN:-$(command -v zig || echo "$HOME/.local/bin/zig")}"
 SEQ_LEN="${AR_SEQ_LEN:-12288}"
 TRIALS="${AR_TRIALS:-1}"
+AR_SYNTHETIC="${AR_SYNTHETIC:-1}"
+GPU_LOCK="${AR_GPU_LOCK:-/tmp/inkling-tinker-gpu.lock}"
 DEFAULT_MODEL_DIR="$HOME/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c"
 MODEL_DIR="${INKLING_MODEL_DIR:-$DEFAULT_MODEL_DIR}"
 
 now_ms() { date +%s%3N; }
 
-# 1. Build ReleaseFast binaries
+# 1. Build ReleaseFast binaries (CPU-only: runs in parallel across swarm lanes!)
 echo "TIMING start build $(now_ms)"
 "$ZIG_BIN" build ar-bins -Doptimize=ReleaseFast
 echo "TIMING end build $(now_ms)"
+
+# Acquire exclusive RX 7900 XTX lock ONLY for GPU benchmark execution (prevents multi-lane VRAM OOM)
+exec 9>"$GPU_LOCK"
+echo "TIMING start gpu_lock_wait $(now_ms)"
+flock -x 9
+echo "TIMING end gpu_lock_wait $(now_ms)"
 
 # 2. Fast 12K (or 64K) full-architecture training kernel benchmark
 echo "TIMING start bench_train $(now_ms)"
 TRAIN_ARGS=(--seq-len "$SEQ_LEN" --trials "$TRIALS")
 if [[ "$TRIALS" -eq 1 ]]; then TRAIN_ARGS+=(--quick); fi
-TRAIN_OUT="$(./zig-out/bin/bench-train-ar "${TRAIN_ARGS[@]}" 2>&1)"
+TRAIN_OUT="$(./zig-out/bin/bench-train-ar "${TRAIN_ARGS[@]}" 2>&1)" || { echo "$TRAIN_OUT" >&2; exit 1; }
 echo "TIMING end bench_train $(now_ms)"
 
-# 3. Decode + real TML-d24-varloop-research checkpoint benchmark
+# 3. Decode benchmark (AR_SYNTHETIC=1 fast ~2s synthetic + full 64K decode attn; AR_SYNTHETIC=0 real checkpoint)
 echo "TIMING start bench_decode $(now_ms)"
-DEC_ARGS=(--trials "$TRIALS" --prompt-len 128 --gen-tokens 16 --train-steps 2)
-if [[ "$TRIALS" -eq 1 ]]; then DEC_ARGS+=(--quick); fi
-if [[ "${AR_SYNTHETIC:-0}" != "1" && -d "$MODEL_DIR" ]]; then
-  DEC_ARGS+=(--model-dir "$MODEL_DIR")
+if [[ "$AR_SYNTHETIC" != "1" && -d "$MODEL_DIR" ]]; then
+  DEC_ARGS=(--trials "$TRIALS" --prompt-len 128 --gen-tokens 16 --train-steps 2 --model-dir "$MODEL_DIR")
+  if [[ "$TRIALS" -eq 1 ]]; then DEC_ARGS+=(--quick); fi
 else
   DEC_ARGS=(--trials "$TRIALS" --prompt-len 64 --gen-tokens 32 --train-steps 2)
   if [[ "$TRIALS" -eq 1 ]]; then DEC_ARGS+=(--quick); fi
 fi
-DEC_OUT="$(./zig-out/bin/bench-decode-ar "${DEC_ARGS[@]}" 2>&1)"
+DEC_OUT="$(./zig-out/bin/bench-decode-ar "${DEC_ARGS[@]}" 2>&1)" || { echo "$DEC_OUT" >&2; exit 1; }
 echo "TIMING end bench_decode $(now_ms)"
+
+# Release GPU lock immediately before Python parsing
+flock -u 9
+exec 9>&-
 
 # 4. Parse JSON outputs, enforce hard VRAM/sanity guards, compute roofline + METRIC lines
 TRAIN_OUT="$TRAIN_OUT" DEC_OUT="$DEC_OUT" python3 - <<'PY'

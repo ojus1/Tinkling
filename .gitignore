@@ -4,3 +4,6 @@ zig-out/
 __pycache__/
 *.pyc
 /tmp/
+.auto/runs/
+.auto/swarm/
+.auto/next_experiment.json

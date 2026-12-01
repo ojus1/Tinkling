@@ -234,7 +234,9 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     env = {}
     if args.seq_len:
         env["AR_SEQ_LEN"] = str(args.seq_len)
-    if args.synthetic:
+    if getattr(args, "real", False):
+        env["AR_SYNTHETIC"] = "0"
+    elif args.synthetic:
         env["AR_SYNTHETIC"] = "1"
 
     rc_m, out_m, dt_m = run_cmd([str(MEASURE_SH)], env=env, timeout_s=900)
@@ -288,7 +290,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     env = {}
     if args.seq_len:
         env["AR_SEQ_LEN"] = str(args.seq_len)
-    if args.synthetic:
+    if getattr(args, "real", False):
+        env["AR_SYNTHETIC"] = "0"
+    elif args.synthetic:
         env["AR_SYNTHETIC"] = "1"
 
     # 2. Fast Bench FIRST (pi-autoresearch 2.0 bench-first gating)
@@ -473,7 +477,8 @@ def main() -> int:
     pb.add_argument("--description", default="initial-baseline")
     pb.add_argument("--learning", default="")
     pb.add_argument("--seq-len", type=int, default=None)
-    pb.add_argument("--synthetic", action="store_true")
+    pb.add_argument("--synthetic", action="store_true", help="Fast synthetic decode mode (default)")
+    pb.add_argument("--real", action="store_true", help="Use real TML-d24-varloop-research checkpoint")
 
     pr = sub.add_parser("run", help="Atomic run: measure -> bench-first gate -> checks -> commit/revert -> log")
     pr.add_argument("--description", required=True, help="Short description of this experiment")
@@ -482,7 +487,8 @@ def main() -> int:
     pr.add_argument("--keep-on-tie", action="store_true", help="Keep if score ties (e.g. simplification)")
     pr.add_argument("--no-git", action="store_true", help="Do not auto-commit or auto-revert")
     pr.add_argument("--seq-len", type=int, default=None)
-    pr.add_argument("--synthetic", action="store_true")
+    pr.add_argument("--synthetic", action="store_true", help="Fast synthetic decode mode (default)")
+    pr.add_argument("--real", action="store_true", help="Use real TML-d24-varloop-research checkpoint")
 
     ps = sub.add_parser("new-segment", help="Start a new experiment segment")
     ps.add_argument("--name", required=True)
