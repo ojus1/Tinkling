@@ -34,6 +34,11 @@ inline fn alignUp(n: usize, alignment: usize) usize {
     return (n + alignment - 1) & ~(alignment - 1);
 }
 
+inline fn isAligned16(ptr: ?*const anyopaque) bool {
+    const p = ptr orelse return false;
+    return (@intFromPtr(p) & 15) == 0;
+}
+
 extern "c" fn close(fd: c_int) c_int;
 
 pub const Error = hip_mod.Error || hiprtc_mod.Error || error{
@@ -199,6 +204,8 @@ pub const MoeLossKernels = struct {
     fn_msg_gate_apply_mix_bf16_fwd: hipFunction_t,
     fn_msg_gate_apply_mix_bf16_bwd: hipFunction_t,
     fn_msg_gate_norm_bwd_add_bf16: hipFunction_t,
+    fn_msg_gate_wmma_r64_fwd: hipFunction_t,
+    fn_msg_gate_wmma_r64_bwd: hipFunction_t,
     msg_blas: *MsgGateBlasState,
 
     // loss_optim.hip
@@ -276,6 +283,8 @@ pub const MoeLossKernels = struct {
             .fn_msg_gate_apply_mix_bf16_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_apply_mix_bf16_fwd"),
             .fn_msg_gate_apply_mix_bf16_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_apply_mix_bf16_bwd"),
             .fn_msg_gate_norm_bwd_add_bf16 = try hip.moduleGetFunction(mod_loop, "message_gate_norm_bwd_add_bf16"),
+            .fn_msg_gate_wmma_r64_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_fwd"),
+            .fn_msg_gate_wmma_r64_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_bwd"),
             .msg_blas = msg_blas,
 
             .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
@@ -1048,6 +1057,31 @@ pub const MoeLossKernels = struct {
         if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
         if (T == 0) return;
 
+        if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and (D % 64) == 0 and R == 64 and
+            isAligned16(h_fp32) and isAligned16(m_fp32) and isAligned16(down_w_bf16) and
+            isAligned16(forget_w_bf16) and isAligned16(gain_w_bf16) and isAligned16(g_lat_fp32) and
+            isAligned16(out_fp32))
+        {
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_dw = down_w_bf16;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
+            var p_gl = g_lat_fp32;
+            var p_out = out_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var e_f = eps;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h),   @ptrCast(&p_m),  @ptrCast(&p_dw),
+                @ptrCast(&p_fw),  @ptrCast(&p_gw), @ptrCast(&p_gl),
+                @ptrCast(&p_out), @ptrCast(&t_i),  @ptrCast(&d_i),
+                @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_wmma_r64_fwd, .{ ceilDiv(T, 16), 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+            return;
+        }
+
         if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and R >= MSG_GATE_BLAS_MIN_R) {
             if (try self.messageGateFwdBlas(
                 h_fp32,
@@ -1122,6 +1156,36 @@ pub const MoeLossKernels = struct {
     ) Error!void {
         if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
         if (T == 0) return;
+
+        if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and (D % 64) == 0 and R == 64 and
+            isAligned16(h_fp32) and isAligned16(m_fp32) and isAligned16(g_lat_fp32) and
+            isAligned16(down_w_bf16) and isAligned16(forget_w_bf16) and isAligned16(gain_w_bf16) and
+            isAligned16(d_out_fp32) and isAligned16(d_g_lat_scratch_fp32) and
+            isAligned16(d_h_fp32) and isAligned16(d_m_fp32))
+        {
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_gl = g_lat_fp32;
+            var p_dw = down_w_bf16;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
+            var p_do = d_out_fp32;
+            var p_dgl = d_g_lat_scratch_fp32;
+            var p_dh = d_h_fp32;
+            var p_dm = d_m_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var e_f = eps;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h),   @ptrCast(&p_m),   @ptrCast(&p_gl),
+                @ptrCast(&p_dw),  @ptrCast(&p_fw),  @ptrCast(&p_gw),
+                @ptrCast(&p_do),  @ptrCast(&p_dgl), @ptrCast(&p_dh),
+                @ptrCast(&p_dm),  @ptrCast(&t_i),   @ptrCast(&d_i),
+                @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_wmma_r64_bwd, .{ ceilDiv(T, 16), 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+            return;
+        }
 
         if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and R >= MSG_GATE_BLAS_MIN_R) {
             if (try self.messageGateBwdBlas(

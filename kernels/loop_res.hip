@@ -1021,3 +1021,538 @@ extern "C" __global__ void message_gate_norm_bwd_add_bf16(
         row_dm[d] += ir_m * (bf16_to_f32(row_dvm[d]) - c_m * vm);
     }
 }
+
+// ============================================================================
+// 4. Single-Kernel Fused RDNA3 WMMA Rank-64 MessageGate (Forward & Backward)
+// ============================================================================
+// Eliminates all intermediate [T, 2*D] and [T, D] VRAM round-trips and hipBLASLt
+// scratch buffers by keeping BM=16 tokens per block inside RX 7900 XTX Infinity
+// Cache (MALL) across Pass 1 and Pass 2 while using hardware Wave32 BF16 WMMA
+// (__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32) for all rank-64 projections.
+//
+// Preconditions (enforced by Zig launcher):
+//   R == 64, (D % 64) == 0, D >= 512, all buffers 16-byte aligned.
+// Launch: gridDim.x = ceilDiv(T, 16), blockDim.x = 128 (4 Wave32 warps).
+
+typedef short bf16x16 __attribute__((ext_vector_type(16)));
+typedef float f32x8   __attribute__((ext_vector_type(8)));
+
+struct __attribute__((aligned(8))) u32x2 {
+    unsigned int x, y;
+};
+
+struct __attribute__((aligned(16))) u32x4 {
+    unsigned int x, y, z, w;
+};
+
+__device__ __forceinline__ unsigned short f32_to_bf16_fast(float f) {
+    unsigned int u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (unsigned short)(u >> 16);
+}
+
+__device__ __forceinline__ u16x4 pack_f32x4_to_u16x4_fast(f32x4 v) {
+    u16x4 r;
+    r.x = f32_to_bf16_fast(v.x);
+    r.y = f32_to_bf16_fast(v.y);
+    r.z = f32_to_bf16_fast(v.z);
+    r.w = f32_to_bf16_fast(v.w);
+    return r;
+}
+
+__device__ __forceinline__ float fast_tanh_f32(float x) {
+    const float ax = fabsf(x);
+    const float e = exp2f(-2.8853900817779268147f * ax);
+    const float t = (1.0f - e) / (1.0f + e);
+    return (x < 0.0f) ? -t : t;
+}
+
+__device__ __forceinline__ f32x8 wmma_bf16(bf16x16 a, bf16x16 b, f32x8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+__device__ __forceinline__ bf16x16 load_bf16x16_v4(const unsigned short* ptr) {
+    const u32x4* p = reinterpret_cast<const u32x4*>(ptr);
+    u32x4 v0 = p[0];
+    u32x4 v1 = p[1];
+    bf16x16 f;
+    f[0]  = (short)(v0.x & 0xffffu); f[1]  = (short)(v0.x >> 16);
+    f[2]  = (short)(v0.y & 0xffffu); f[3]  = (short)(v0.y >> 16);
+    f[4]  = (short)(v0.z & 0xffffu); f[5]  = (short)(v0.z >> 16);
+    f[6]  = (short)(v0.w & 0xffffu); f[7]  = (short)(v0.w >> 16);
+    f[8]  = (short)(v1.x & 0xffffu); f[9]  = (short)(v1.x >> 16);
+    f[10] = (short)(v1.y & 0xffffu); f[11] = (short)(v1.y >> 16);
+    f[12] = (short)(v1.z & 0xffffu); f[13] = (short)(v1.z >> 16);
+    f[14] = (short)(v1.w & 0xffffu); f[15] = (short)(v1.w >> 16);
+    return f;
+}
+
+__device__ __forceinline__ bf16x16 load_bf16x16_lds64(const unsigned short* ptr) {
+    const u32x2* p = reinterpret_cast<const u32x2*>(ptr);
+    u32x2 v0 = p[0];
+    u32x2 v1 = p[1];
+    u32x2 v2 = p[2];
+    u32x2 v3 = p[3];
+    bf16x16 f;
+    f[0]  = (short)(v0.x & 0xffffu); f[1]  = (short)(v0.x >> 16);
+    f[2]  = (short)(v0.y & 0xffffu); f[3]  = (short)(v0.y >> 16);
+    f[4]  = (short)(v1.x & 0xffffu); f[5]  = (short)(v1.x >> 16);
+    f[6]  = (short)(v1.y & 0xffffu); f[7]  = (short)(v1.y >> 16);
+    f[8]  = (short)(v2.x & 0xffffu); f[9]  = (short)(v2.x >> 16);
+    f[10] = (short)(v2.y & 0xffffu); f[11] = (short)(v2.y >> 16);
+    f[12] = (short)(v3.x & 0xffffu); f[13] = (short)(v3.x >> 16);
+    f[14] = (short)(v3.y & 0xffffu); f[15] = (short)(v3.y >> 16);
+    return f;
+}
+
+// Single-kernel fused Forward for R=64:
+//   Pass 1: stream h, m once -> compute inv_rms_h, inv_rms_m and WMMA down_proj -> g_lat [16, 64]
+//   Pass 2: WMMA forget_proj & gain_proj from register-resident g_lat -> fused tanh mix -> out
+// Safe when out aliases h or m.
+extern "C" __global__ void message_gate_wmma_r64_fwd(
+    const float* h,                              // [T, D] FP32
+    const float* m,                              // [T, D] FP32
+    const unsigned short* __restrict__ down_w,   // [64, 2*D] BF16
+    const unsigned short* __restrict__ forget_w, // [D, 64] BF16
+    const unsigned short* __restrict__ gain_w,   // [D, 64] BF16
+    float* __restrict__ g_lat,                   // [T, 64] FP32
+    float* out,                                  // [T, D] FP32 (may alias h or m)
+    int T,
+    int D,
+    float eps
+) {
+    const int t_base = blockIdx.x * 16;
+    if (t_base >= T) return;
+
+    const int tid   = threadIdx.x;
+    const int wid   = tid >> 5;
+    const int lane  = tid & 31;
+    const int idx16 = lane & 15;
+    const int half  = lane >> 4;
+
+    const float inv_D = 1.0f / (float)D;
+    const long long stride_2d = 2LL * D;
+
+    __shared__ __attribute__((aligned(16))) unsigned short sh_h[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_m[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_glat[16][68];
+    __shared__ float sh_ir_h[16];
+    __shared__ float sh_ir_m[16];
+
+    // Pass 1: single read of h, m -> accumulate sq_h, sq_m and unnormalized WMMA down_proj
+    const int ld_row  = tid >> 3;
+    const int ld_col8 = (tid & 7) * 8;
+    const int ld_t    = t_base + ld_row;
+    const bool ld_valid = (ld_t < T);
+    const f32x4* row_h4 = ld_valid ? reinterpret_cast<const f32x4*>(h + (long long)ld_t * D) : nullptr;
+    const f32x4* row_m4 = ld_valid ? reinterpret_cast<const f32x4*>(m + (long long)ld_t * D) : nullptr;
+
+    float sq_h = 0.0f;
+    float sq_m = 0.0f;
+    f32x8 acc_h = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    f32x8 acc_m = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int r_row = wid * 16 + idx16;
+    const unsigned short* wh_base = down_w + (long long)r_row * stride_2d;
+    const unsigned short* wm_base = wh_base + D;
+
+    for (int d_base = 0; d_base < D; d_base += 64) {
+        u16x4* sh_h4 = reinterpret_cast<u16x4*>(&sh_h[ld_row][ld_col8]);
+        u16x4* sh_m4 = reinterpret_cast<u16x4*>(&sh_m[ld_row][ld_col8]);
+        if (ld_valid) {
+            const int c4 = (d_base + ld_col8) >> 2;
+            f32x4 h0 = row_h4[c4];
+            f32x4 h1 = row_h4[c4 + 1];
+            f32x4 m0 = row_m4[c4];
+            f32x4 m1 = row_m4[c4 + 1];
+            sq_h += h0.x * h0.x + h0.y * h0.y + h0.z * h0.z + h0.w * h0.w
+                  + h1.x * h1.x + h1.y * h1.y + h1.z * h1.z + h1.w * h1.w;
+            sq_m += m0.x * m0.x + m0.y * m0.y + m0.z * m0.z + m0.w * m0.w
+                  + m1.x * m1.x + m1.y * m1.y + m1.z * m1.z + m1.w * m1.w;
+            sh_h4[0] = pack_f32x4_to_u16x4_fast(h0);
+            sh_h4[1] = pack_f32x4_to_u16x4_fast(h1);
+            sh_m4[0] = pack_f32x4_to_u16x4_fast(m0);
+            sh_m4[1] = pack_f32x4_to_u16x4_fast(m1);
+        } else {
+            u16x4 z4 = {0, 0, 0, 0};
+            sh_h4[0] = z4;
+            sh_h4[1] = z4;
+            sh_m4[0] = z4;
+            sh_m4[1] = z4;
+        }
+        __syncthreads();
+
+        const unsigned short* wh_tile = wh_base + d_base;
+        const unsigned short* wm_tile = wm_base + d_base;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            bf16x16 hf  = load_bf16x16_lds64(&sh_h[idx16][ks * 16]);
+            bf16x16 whf = load_bf16x16_v4(wh_tile + ks * 16);
+            acc_h = wmma_bf16(whf, hf, acc_h);
+
+            bf16x16 mf  = load_bf16x16_lds64(&sh_m[idx16][ks * 16]);
+            bf16x16 wmf = load_bf16x16_v4(wm_tile + ks * 16);
+            acc_m = wmma_bf16(wmf, mf, acc_m);
+        }
+        __syncthreads();
+    }
+
+    // Reduce sq_h, sq_m across the 8 contiguous lanes owning each row
+    sq_h += __shfl_xor(sq_h, 4, 32);
+    sq_h += __shfl_xor(sq_h, 2, 32);
+    sq_h += __shfl_xor(sq_h, 1, 32);
+    sq_m += __shfl_xor(sq_m, 4, 32);
+    sq_m += __shfl_xor(sq_m, 2, 32);
+    sq_m += __shfl_xor(sq_m, 1, 32);
+    if ((tid & 7) == 0) {
+        sh_ir_h[ld_row] = rsqrtf(sq_h * inv_D + eps);
+        sh_ir_m[ld_row] = rsqrtf(sq_m * inv_D + eps);
+    }
+    __syncthreads();
+
+    // Scale by inv_rms, store FP32 g_lat and BF16 sh_glat
+    const float ir_h = sh_ir_h[idx16];
+    const float ir_m = sh_ir_m[idx16];
+    const int tok_t = t_base + idx16;
+    const bool tok_valid = (tok_t < T);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = wid * 16 + half + 2 * k;
+        const float gl = tok_valid ? (acc_h[k] * ir_h + acc_m[k] * ir_m) : 0.0f;
+        if (tok_valid) {
+            g_lat[(long long)tok_t * 64 + r] = gl;
+        }
+        sh_glat[idx16][r] = f32_to_bf16_fast(gl);
+    }
+    __syncthreads();
+
+    // Pass 2: Load g_lat into registers, compute forget & gain via WMMA, apply tanh mix
+    bf16x16 gl_frag[4];
+    #pragma unroll
+    for (int rs = 0; rs < 4; ++rs) {
+        gl_frag[rs] = load_bf16x16_lds64(&sh_glat[idx16][rs * 16]);
+    }
+
+    for (int d_base = 0; d_base < D; d_base += 64) {
+        const int d_col = d_base + wid * 16 + idx16;
+        const unsigned short* fw_row = forget_w + (long long)d_col * 64;
+        const unsigned short* gw_row = gain_w + (long long)d_col * 64;
+
+        f32x8 f_raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        f32x8 g_raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int rs = 0; rs < 4; ++rs) {
+            bf16x16 fwf = load_bf16x16_v4(fw_row + rs * 16);
+            bf16x16 gwf = load_bf16x16_v4(gw_row + rs * 16);
+            f_raw = wmma_bf16(gl_frag[rs], fwf, f_raw);
+            g_raw = wmma_bf16(gl_frag[rs], gwf, g_raw);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int t = t_base + half + 2 * k;
+            if (t < T) {
+                const long long off = (long long)t * D + d_col;
+                const float hv = h[off];
+                const float mv = m[off];
+                const float fg = fast_tanh_f32(f_raw[k]);
+                const float gg = fast_tanh_f32(g_raw[k]);
+                out[off] = (1.0f - fg) * hv + gg * mv;
+            }
+        }
+    }
+}
+
+// Single-kernel fused Backward for R=64:
+//   Pass 1: compute f_raw, g_raw, df_raw, dg_raw -> accumulate d_g_lat, proj_h, proj_m, sq_h, sq_m
+//           (uses exact bilinear identity dot(d_vh, h) = dot(d_g_lat, proj_h) -> zero extra pass!)
+//   Pass 2: recompute f_raw, g_raw + WMMA d_vh, d_vm -> write final d_h, d_m in one coalesced pass.
+// 100% safe for arbitrary pointer aliasing among h, m, d_out, d_h, d_m!
+extern "C" __global__ void message_gate_wmma_r64_bwd(
+    const float* h,                              // [T, D] FP32
+    const float* m,                              // [T, D] FP32
+    const float* __restrict__ g_lat,             // [T, 64] FP32
+    const unsigned short* __restrict__ down_w,   // [64, 2*D] BF16
+    const unsigned short* __restrict__ forget_w, // [D, 64] BF16
+    const unsigned short* __restrict__ gain_w,   // [D, 64] BF16
+    const float* d_out,                          // [T, D] FP32
+    float* __restrict__ d_g_lat,                 // [T, 64] FP32
+    float* d_h,                                  // [T, D] FP32 (may alias h, m, or d_out)
+    float* d_m,                                  // [T, D] FP32 (may alias h, m, or d_out)
+    int T,
+    int D,
+    float eps
+) {
+    const int t_base = blockIdx.x * 16;
+    if (t_base >= T) return;
+
+    const int tid   = threadIdx.x;
+    const int wid   = tid >> 5;
+    const int lane  = tid & 31;
+    const int idx16 = lane & 15;
+    const int half  = lane >> 4;
+
+    const float inv_D = 1.0f / (float)D;
+    const long long stride_2d = 2LL * D;
+
+    __shared__ __attribute__((aligned(16))) unsigned short sh_glat[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_dglat[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_h[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_m[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_df[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_dg[16][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_fwT[64][68];
+    __shared__ __attribute__((aligned(16))) unsigned short sh_gwT[64][68];
+    __shared__ float sh_sq_h[4][16];
+    __shared__ float sh_sq_m[4][16];
+    __shared__ float sh_dot_h[4][16];
+    __shared__ float sh_dot_m[4][16];
+    __shared__ float sh_ir_h[16];
+    __shared__ float sh_ir_m[16];
+    __shared__ float sh_coeff_h[16];
+    __shared__ float sh_coeff_m[16];
+
+    // Load g_lat [16, 64] FP32 -> sh_glat [16, 64] BF16
+    {
+        const int ld_row  = tid >> 3;
+        const int ld_col8 = (tid & 7) * 8;
+        const int ld_t    = t_base + ld_row;
+        u16x4* dst4 = reinterpret_cast<u16x4*>(&sh_glat[ld_row][ld_col8]);
+        if (ld_t < T) {
+            const f32x4* src4 = reinterpret_cast<const f32x4*>(g_lat + (long long)ld_t * 64 + ld_col8);
+            dst4[0] = pack_f32x4_to_u16x4_fast(src4[0]);
+            dst4[1] = pack_f32x4_to_u16x4_fast(src4[1]);
+        } else {
+            u16x4 z4 = {0, 0, 0, 0};
+            dst4[0] = z4;
+            dst4[1] = z4;
+        }
+    }
+    __syncthreads();
+
+    f32x8 acc_dglat  = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    f32x8 acc_proj_h = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    f32x8 acc_proj_m = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sq_h_local[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sq_m_local[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int d_local = wid * 16 + idx16;
+    const int r_row   = wid * 16 + idx16;
+    const unsigned short* wh_base = down_w + (long long)r_row * stride_2d;
+    const unsigned short* wm_base = wh_base + D;
+
+    // Pass 1: accumulate d_g_lat, proj_h, proj_m, sq_h, sq_m
+    for (int d_base = 0; d_base < D; d_base += 64) {
+        const int d_col = d_base + d_local;
+        const unsigned short* fw_row = forget_w + (long long)d_col * 64;
+        const unsigned short* gw_row = gain_w + (long long)d_col * 64;
+
+        f32x8 f_raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        f32x8 g_raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int rs = 0; rs < 4; ++rs) {
+            bf16x16 glf = load_bf16x16_lds64(&sh_glat[idx16][rs * 16]);
+            bf16x16 fwf = load_bf16x16_v4(fw_row + rs * 16);
+            f_raw = wmma_bf16(glf, fwf, f_raw);
+            if (half == 0) {
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    sh_fwT[rs * 16 + j][d_local] = (unsigned short)fwf[j];
+                }
+            }
+            bf16x16 gwf = load_bf16x16_v4(gw_row + rs * 16);
+            g_raw = wmma_bf16(glf, gwf, g_raw);
+            if (half == 1) {
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    sh_gwT[rs * 16 + j][d_local] = (unsigned short)gwf[j];
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int tok = half + 2 * k;
+            const int t = t_base + tok;
+            if (t < T) {
+                const long long off = (long long)t * D + d_col;
+                const float hv  = h[off];
+                const float mv  = m[off];
+                const float dov = d_out[off];
+                sq_h_local[k] += hv * hv;
+                sq_m_local[k] += mv * mv;
+                const float fg = fast_tanh_f32(f_raw[k]);
+                const float gg = fast_tanh_f32(g_raw[k]);
+                const float df = -dov * hv * (1.0f - fg * fg);
+                const float dg =  dov * mv * (1.0f - gg * gg);
+                sh_h[tok][d_local]  = f32_to_bf16_fast(hv);
+                sh_m[tok][d_local]  = f32_to_bf16_fast(mv);
+                sh_df[tok][d_local] = f32_to_bf16_fast(df);
+                sh_dg[tok][d_local] = f32_to_bf16_fast(dg);
+            } else {
+                sh_h[tok][d_local]  = 0;
+                sh_m[tok][d_local]  = 0;
+                sh_df[tok][d_local] = 0;
+                sh_dg[tok][d_local] = 0;
+            }
+        }
+        __syncthreads();
+
+        const unsigned short* wh_tile = wh_base + d_base;
+        const unsigned short* wm_tile = wm_base + d_base;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            bf16x16 dff  = load_bf16x16_lds64(&sh_df[idx16][ks * 16]);
+            bf16x16 fwtf = load_bf16x16_lds64(&sh_fwT[r_row][ks * 16]);
+            acc_dglat = wmma_bf16(fwtf, dff, acc_dglat);
+
+            bf16x16 dgf  = load_bf16x16_lds64(&sh_dg[idx16][ks * 16]);
+            bf16x16 gwtf = load_bf16x16_lds64(&sh_gwT[r_row][ks * 16]);
+            acc_dglat = wmma_bf16(gwtf, dgf, acc_dglat);
+
+            bf16x16 hf  = load_bf16x16_lds64(&sh_h[idx16][ks * 16]);
+            bf16x16 whf = load_bf16x16_v4(wh_tile + ks * 16);
+            acc_proj_h = wmma_bf16(whf, hf, acc_proj_h);
+
+            bf16x16 mf  = load_bf16x16_lds64(&sh_m[idx16][ks * 16]);
+            bf16x16 wmf = load_bf16x16_v4(wm_tile + ks * 16);
+            acc_proj_m = wmma_bf16(wmf, mf, acc_proj_m);
+        }
+        __syncthreads();
+    }
+
+    // Reduce sq_h_local and sq_m_local across idx16 (0..15) per warp
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float shv = sq_h_local[k];
+        shv += __shfl_xor(shv, 8, 32);
+        shv += __shfl_xor(shv, 4, 32);
+        shv += __shfl_xor(shv, 2, 32);
+        shv += __shfl_xor(shv, 1, 32);
+
+        float smv = sq_m_local[k];
+        smv += __shfl_xor(smv, 8, 32);
+        smv += __shfl_xor(smv, 4, 32);
+        smv += __shfl_xor(smv, 2, 32);
+        smv += __shfl_xor(smv, 1, 32);
+
+        if (idx16 == 0) {
+            sh_sq_h[wid][half + 2 * k] = shv;
+            sh_sq_m[wid][half + 2 * k] = smv;
+        }
+    }
+
+    // Store d_g_lat, sh_dglat, and compute partial bilinear dot products dot(d_g_lat, proj_{h,m})
+    const int tok_t = t_base + idx16;
+    const bool tok_valid = (tok_t < T);
+    float pdot_h = 0.0f;
+    float pdot_m = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = wid * 16 + half + 2 * k;
+        const float dg = tok_valid ? acc_dglat[k] : 0.0f;
+        if (tok_valid) {
+            d_g_lat[(long long)tok_t * 64 + r] = dg;
+        }
+        sh_dglat[idx16][r] = f32_to_bf16_fast(dg);
+        pdot_h += dg * acc_proj_h[k];
+        pdot_m += dg * acc_proj_m[k];
+    }
+    pdot_h += __shfl_xor(pdot_h, 16, 32);
+    pdot_m += __shfl_xor(pdot_m, 16, 32);
+    if (half == 0) {
+        sh_dot_h[wid][idx16] = pdot_h;
+        sh_dot_m[wid][idx16] = pdot_m;
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const float tot_sq_h  = sh_sq_h[0][tid]  + sh_sq_h[1][tid]  + sh_sq_h[2][tid]  + sh_sq_h[3][tid];
+        const float tot_sq_m  = sh_sq_m[0][tid]  + sh_sq_m[1][tid]  + sh_sq_m[2][tid]  + sh_sq_m[3][tid];
+        const float tot_dot_h = sh_dot_h[0][tid] + sh_dot_h[1][tid] + sh_dot_h[2][tid] + sh_dot_h[3][tid];
+        const float tot_dot_m = sh_dot_m[0][tid] + sh_dot_m[1][tid] + sh_dot_m[2][tid] + sh_dot_m[3][tid];
+        const float ir_h = rsqrtf(tot_sq_h * inv_D + eps);
+        const float ir_m = rsqrtf(tot_sq_m * inv_D + eps);
+        sh_ir_h[tid]    = ir_h;
+        sh_ir_m[tid]    = ir_m;
+        sh_coeff_h[tid] = (tot_dot_h * inv_D) * ir_h * ir_h * ir_h;
+        sh_coeff_m[tid] = (tot_dot_m * inv_D) * ir_m * ir_m * ir_m;
+    }
+    __syncthreads();
+
+    // Pass 2: transpose down_w tiles -> WMMA d_vh, d_vm & recomputed f_raw, g_raw -> final d_h, d_m
+    const int r_ld   = tid & 63;
+    const int d_half = (tid >> 6) * 32;
+    const unsigned short* dw_h_row = down_w + (long long)r_ld * stride_2d + d_half;
+    const unsigned short* dw_m_row = dw_h_row + D;
+
+    for (int d_base = 0; d_base < D; d_base += 64) {
+        const u32x4* src_h = reinterpret_cast<const u32x4*>(dw_h_row + d_base);
+        const u32x4* src_m = reinterpret_cast<const u32x4*>(dw_m_row + d_base);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            u32x4 vh = src_h[g];
+            u32x4 vm = src_m[g];
+            const int dl = d_half + g * 8;
+            sh_fwT[dl + 0][r_ld] = (unsigned short)(vh.x & 0xffffu);
+            sh_fwT[dl + 1][r_ld] = (unsigned short)(vh.x >> 16);
+            sh_fwT[dl + 2][r_ld] = (unsigned short)(vh.y & 0xffffu);
+            sh_fwT[dl + 3][r_ld] = (unsigned short)(vh.y >> 16);
+            sh_fwT[dl + 4][r_ld] = (unsigned short)(vh.z & 0xffffu);
+            sh_fwT[dl + 5][r_ld] = (unsigned short)(vh.z >> 16);
+            sh_fwT[dl + 6][r_ld] = (unsigned short)(vh.w & 0xffffu);
+            sh_fwT[dl + 7][r_ld] = (unsigned short)(vh.w >> 16);
+
+            sh_gwT[dl + 0][r_ld] = (unsigned short)(vm.x & 0xffffu);
+            sh_gwT[dl + 1][r_ld] = (unsigned short)(vm.x >> 16);
+            sh_gwT[dl + 2][r_ld] = (unsigned short)(vm.y & 0xffffu);
+            sh_gwT[dl + 3][r_ld] = (unsigned short)(vm.y >> 16);
+            sh_gwT[dl + 4][r_ld] = (unsigned short)(vm.z & 0xffffu);
+            sh_gwT[dl + 5][r_ld] = (unsigned short)(vm.z >> 16);
+            sh_gwT[dl + 6][r_ld] = (unsigned short)(vm.w & 0xffffu);
+            sh_gwT[dl + 7][r_ld] = (unsigned short)(vm.w >> 16);
+        }
+        __syncthreads();
+
+        const int d_col = d_base + d_local;
+        const unsigned short* fw_row = forget_w + (long long)d_col * 64;
+        const unsigned short* gw_row = gain_w + (long long)d_col * 64;
+
+        f32x8 f_raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        f32x8 g_raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        f32x8 dvh   = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        f32x8 dvm   = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma unroll
+        for (int rs = 0; rs < 4; ++rs) {
+            bf16x16 glf  = load_bf16x16_lds64(&sh_glat[idx16][rs * 16]);
+            bf16x16 fwf  = load_bf16x16_v4(fw_row + rs * 16);
+            bf16x16 gwf  = load_bf16x16_v4(gw_row + rs * 16);
+            f_raw = wmma_bf16(glf, fwf, f_raw);
+            g_raw = wmma_bf16(glf, gwf, g_raw);
+
+            bf16x16 dglf = load_bf16x16_lds64(&sh_dglat[idx16][rs * 16]);
+            bf16x16 dwhf = load_bf16x16_lds64(&sh_fwT[d_local][rs * 16]);
+            bf16x16 dwmf = load_bf16x16_lds64(&sh_gwT[d_local][rs * 16]);
+            dvh = wmma_bf16(dglf, dwhf, dvh);
+            dvm = wmma_bf16(dglf, dwmf, dvm);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int tok = half + 2 * k;
+            const int t = t_base + tok;
+            if (t < T) {
+                const long long off = (long long)t * D + d_col;
+                const float hv  = h[off];
+                const float mv  = m[off];
+                const float dov = d_out[off];
+                const float fg  = fast_tanh_f32(f_raw[k]);
+                const float gg  = fast_tanh_f32(g_raw[k]);
+                d_h[off] = dov * (1.0f - fg) + sh_ir_h[tok] * dvh[k] - sh_coeff_h[tok] * hv;
+                d_m[off] = dov * gg          + sh_ir_m[tok] * dvm[k] - sh_coeff_m[tok] * mv;
+            }
+        }
+        __syncthreads();
+    }
+}
