@@ -104,7 +104,9 @@ pub const ClientConfigResponse = struct {
     sample_dispatch_bytes_semaphore_size: u64 = 10 * 1024 * 1024,
     inflight_response_bytes_semaphore_size: u64 = 50 * 1024 * 1024,
     parallel_fwdbwd_chunks: bool = true,
+    proto_write_fwdbwd: bool = false,
     proto_compress_fwdbwd: bool = false,
+    fwd_via_fwdbwd: bool = false,
     fwdbwd_max_chunk_len: u32 = 1024,
     fwdbwd_max_chunk_bytes_count: u64 = 5_000_000,
     fwdbwd_dispatch_bytes_semaphore_size: u64 = 50_000_000,
@@ -143,6 +145,17 @@ pub const CreateModelResponse = struct {
     type: []const u8 = "create_model",
 };
 
+pub const CreateModelFutureResponse = struct {
+    request_id: []const u8,
+    model_id: []const u8,
+    type: []const u8 = "create_model",
+};
+
+pub const UnloadModelResponse = struct {
+    model_id: []const u8,
+    type: []const u8 = "unload_model",
+};
+
 pub const ModelData = struct {
     arch: []const u8 = "inkling2_loop",
     model_name: []const u8,
@@ -162,6 +175,7 @@ pub const GetInfoResponse = struct {
     model_data: ModelData,
     is_lora: bool = true,
     lora_rank: ?u32 = null,
+    model_name: []const u8,
     base_model: []const u8,
 };
 
@@ -258,9 +272,9 @@ pub const LossFnOutputDatum = struct {
 pub const ForwardBackwardMetrics = struct {
     @"loss:sum": f64,
     @"loss:mean": f64,
-    num_tokens: f64,
-    grad_norm: f64,
-    step_time_ms: f64,
+    @"num_tokens:sum": f64,
+    @"grad_norm:mean": f64,
+    @"step_time_ms:sum": f64,
 };
 
 pub const ForwardBackwardOutput = struct {
@@ -289,7 +303,9 @@ pub const SampledSequence = struct {
 };
 
 pub const SampleResponse = struct {
+    type: []const u8 = "sample",
     sequences: []const SampledSequence,
+    prompt_logprobs: ?[]const ?f32 = null,
     prompt_cache_hit_tokens: u32 = 0,
     loopcd_used: bool = false,
     num_passes: u32 = 3,
@@ -360,6 +376,7 @@ pub const ParsedDatum = struct {
 pub const ParsedForwardBackwardRequest = struct {
     model_id: []u8,
     seq_id: ?i64 = null,
+    forward_only: bool = false,
     loss_fn: LossFnType = .cross_entropy,
     kl_beta: f32 = 0.01,
     clip_low: f32 = 0.2,
@@ -427,6 +444,7 @@ pub const ParsedSampleRequest = struct {
     top_k: i32 = -1,
     seed: ?u64 = null,
     stop_tokens: []u32,
+    prompt_logprobs: bool = false,
     loopcd: LoopCDParams = .{},
     num_passes: u32 = 0, // 0 => model default
     loop_share_cache: ?bool = null,
@@ -685,8 +703,10 @@ pub fn parseForwardBackwardRequest(allocator: Allocator, body: []const u8) !Pars
     const model_id_str = getJsonString(root, "model_id") orelse return error.MissingModelId;
     const seq_id = getJsonInt(root, "seq_id");
 
-    // Official Tinker wraps in `forward_backward_input`; also allow flat top-level for convenience.
-    const fbi = getJsonObject(root, "forward_backward_input") orelse root;
+    // Official Tinker wraps in `forward_backward_input` or `forward_input`; also allow flat top-level.
+    const fbi = getJsonObject(root, "forward_backward_input") orelse
+        getJsonObject(root, "forward_input") orelse
+        root;
 
     const loss_fn_str = getJsonString(fbi, "loss_fn") orelse "cross_entropy";
     const loss_fn = LossFnType.fromString(loss_fn_str) orelse return error.UnsupportedLossFn;
@@ -890,6 +910,7 @@ pub fn parseSampleRequest(allocator: Allocator, body: []const u8, default_loopcd
         .num_samples = @intCast(@max(getJsonInt(root, "num_samples") orelse 1, 1)),
         .prompt_tokens = prompt_tokens,
         .stop_tokens = try allocator.alloc(u32, 0),
+        .prompt_logprobs = getJsonBool(root, "prompt_logprobs") orelse false,
         .loopcd = .{ .enabled = default_loopcd, .mode = if (default_loopcd) .logits else .none },
     };
     errdefer req.deinit(allocator);

@@ -314,7 +314,8 @@ pub const SafetensorsCollection = struct {
 
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".safetensors")) {
+            const is_file_like = entry.kind == .file or entry.kind == .sym_link;
+            if (is_file_like and std.mem.endsWith(u8, entry.name, ".safetensors") and !std.mem.eql(u8, entry.name, "mtp.safetensors")) {
                 try filenames.append(allocator, try allocator.dupe(u8, entry.name));
             }
         }

@@ -131,6 +131,7 @@ const GpuEngineAdapter = struct {
     ckpt_to_mem: std.StringHashMapUnmanaged([]u8) = .empty,
     mem_mutex: std.Io.Mutex = .init,
     next_mem_seq: u64 = 1,
+    next_sample_seed: u64 = 0x517cc1b727220a95,
 
     fn init(allocator: Allocator, io: std.Io, engine: *model.Inkling2Engine, opts: CliOptions) GpuEngineAdapter {
         return .{
@@ -272,6 +273,40 @@ const GpuEngineAdapter = struct {
         const sp_ptr = self.soft_prompts.getPtr(req.model_id);
         const loss_type = mapLossType(req.loss_fn);
 
+        // If `forward_only` (POST /api/v1/forward), preserve soft-prompt gradients so we don't perturb training state.
+        var saved_grad: ?[]f32 = null;
+        defer if (saved_grad) |sg| {
+            if (sp_ptr) |sp| {
+                if (sp.byteLen() > 0) {
+                    self.engine.hip_ctx.memcpyAsync(
+                        sp.grad_f32,
+                        @ptrCast(sg.ptr),
+                        sp.byteLen(),
+                        .HostToDevice,
+                        self.engine.compute_stream,
+                    ) catch {};
+                    self.engine.hip_ctx.streamSynchronize(self.engine.compute_stream) catch {};
+                }
+            }
+            allocator.free(sg);
+        };
+        if (req.forward_only) {
+            if (sp_ptr) |sp| {
+                if (sp.numElements() > 0) {
+                    const buf = try allocator.alloc(f32, sp.numElements());
+                    try self.engine.hip_ctx.memcpyAsync(
+                        @ptrCast(buf.ptr),
+                        sp.grad_f32,
+                        sp.byteLen(),
+                        .DeviceToHost,
+                        self.engine.compute_stream,
+                    );
+                    try self.engine.hip_ctx.streamSynchronize(self.engine.compute_stream);
+                    saved_grad = buf;
+                }
+            }
+        }
+
         var outputs = try allocator.alloc(types.LossFnOutputDatum, req.data.len);
         var built_outputs: usize = 0;
         errdefer {
@@ -374,9 +409,9 @@ const GpuEngineAdapter = struct {
             .metrics = .{
                 .@"loss:sum" = loss_sum,
                 .@"loss:mean" = mean_loss,
-                .num_tokens = @floatFromInt(total_tokens),
-                .grad_norm = last_grad_norm,
-                .step_time_ms = elapsed_ms,
+                .@"num_tokens:sum" = @floatFromInt(total_tokens),
+                .@"grad_norm:mean" = last_grad_norm,
+                .@"step_time_ms:sum" = elapsed_ms,
             },
         };
         return try std.json.Stringify.valueAlloc(allocator, out, .{});
@@ -486,7 +521,10 @@ const GpuEngineAdapter = struct {
 
         var used_loopcd = false;
         var active_passes: u32 = self.engine.cfg.loop_config.num_passes;
-        const base_seed: u64 = req.seed orelse 42;
+        const base_seed: u64 = req.seed orelse blk: {
+            self.next_sample_seed = self.next_sample_seed *% 6364136223846793005 +% 1442695040888963407;
+            break :blk self.next_sample_seed;
+        };
         const stop_tok: ?u32 = if (req.stop_tokens.len > 0) self.clampToken(req.stop_tokens[0]) else null;
 
         for (0..n_samples) |i| {
@@ -529,8 +567,60 @@ const GpuEngineAdapter = struct {
             allocator.free(seqs);
         }
 
+        var prompt_lps_out: ?[]?f32 = null;
+        defer if (prompt_lps_out) |plp| allocator.free(plp);
+        if (req.prompt_logprobs) {
+            const plp = try allocator.alloc(?f32, prompt_len);
+            plp[0] = null;
+            if (prompt_len > 1) {
+                const n_pred = prompt_len - 1;
+                const tgts = try allocator.alloc(i32, n_pred);
+                defer allocator.free(tgts);
+                const wts = try allocator.alloc(f32, n_pred);
+                defer allocator.free(wts);
+                for (0..n_pred) |t| {
+                    tgts[t] = @intCast(prompt_toks[t + 1]);
+                    wts[t] = 1.0;
+                }
+                const mut_sp = if (resolved_model_id) |mid| self.soft_prompts.getPtr(mid) else null;
+                var saved_g: ?[]f32 = null;
+                defer if (saved_g) |sg| {
+                    if (mut_sp) |sp| {
+                        if (sp.byteLen() > 0) {
+                            self.engine.hip_ctx.memcpyAsync(sp.grad_f32, @ptrCast(sg.ptr), sp.byteLen(), .HostToDevice, self.engine.compute_stream) catch {};
+                            self.engine.hip_ctx.streamSynchronize(self.engine.compute_stream) catch {};
+                        }
+                    }
+                    allocator.free(sg);
+                };
+                if (mut_sp) |sp| {
+                    if (sp.numElements() > 0) {
+                        const buf = try allocator.alloc(f32, sp.numElements());
+                        try self.engine.hip_ctx.memcpyAsync(@ptrCast(buf.ptr), sp.grad_f32, sp.byteLen(), .DeviceToHost, self.engine.compute_stream);
+                        try self.engine.hip_ctx.streamSynchronize(self.engine.compute_stream);
+                        saved_g = buf;
+                    }
+                }
+                var fb_res = try self.engine.forwardBackward(
+                    prompt_toks[0..n_pred],
+                    tgts,
+                    wts,
+                    .cross_entropy,
+                    null,
+                    mut_sp,
+                    req_passes,
+                );
+                defer fb_res.deinit();
+                for (0..n_pred) |t| {
+                    plp[t + 1] = if (t < fb_res.logprobs.len) fb_res.logprobs[t] else 0.0;
+                }
+            }
+            prompt_lps_out = plp;
+        }
+
         const resp: types.SampleResponse = .{
             .sequences = seqs,
+            .prompt_logprobs = prompt_lps_out,
             .prompt_cache_hit_tokens = 0,
             .loopcd_used = used_loopcd,
             .num_passes = active_passes,

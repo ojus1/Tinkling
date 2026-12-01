@@ -225,6 +225,7 @@ pub const Scheduler = struct {
 
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
     shutdown: bool = false,
     worker_thread: ?std.Thread = null,
 
@@ -266,6 +267,7 @@ pub const Scheduler = struct {
         self.mutex.lockUncancelable(self.io);
         self.shutdown = true;
         self.cond.broadcast(self.io);
+        self.done_cond.broadcast(self.io);
         self.mutex.unlock(self.io);
 
         if (self.worker_thread) |t| {
@@ -380,11 +382,13 @@ pub const Scheduler = struct {
         const m = self.models.get(model_id) orelse return null;
         const resp: types.GetInfoResponse = .{
             .model_id = m.model_id,
+            .model_name = m.base_model,
             .base_model = m.base_model,
             .is_lora = true,
             .lora_rank = m.spec.lora_rank,
             .model_data = .{
                 .model_name = m.base_model,
+                .tokenizer_id = m.base_model,
                 .adapter = m.adapter_name,
                 .mode = m.spec.mode.toString(),
                 .num_tokens = m.spec.num_tokens,
@@ -509,6 +513,44 @@ pub const Scheduler = struct {
     // Asynchronous GPU Job Submission (returns UntypedAPIFuture immediately!)
     // -----------------------------------------------------------------------
 
+    /// Registers an already-completed future (used by synchronous endpoints that the
+    /// official Tinker SDK expects to return an `UntypedAPIFuture`, e.g. `create_model`, `unload_model`).
+    pub fn registerCompletedFuture(self: *Scheduler, result_json_slice: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const req_id = try self.allocIdLocked("req");
+        errdefer self.allocator.free(req_id);
+
+        const fut_key = try self.allocator.dupe(u8, req_id);
+        errdefer self.allocator.free(fut_key);
+
+        const json_owned = try self.allocator.dupe(u8, result_json_slice);
+        errdefer self.allocator.free(json_owned);
+
+        self.completion_cursor += 1;
+        const seq = self.completion_cursor;
+
+        try self.futures.put(self.allocator, fut_key, .{
+            .request_id = fut_key,
+            .sampling_session_id = null,
+            .state = .completed,
+            .result_json = json_owned,
+            .completion_seq = seq,
+            .uncompressed_size = json_owned.len,
+        });
+
+        self.completions.append(self.allocator, .{
+            .seq = seq,
+            .request_id = try self.allocator.dupe(u8, req_id),
+            .sampling_session_id = null,
+            .failed = false,
+            .payload_size = json_owned.len,
+        }) catch {};
+
+        return req_id;
+    }
+
     pub fn submitJob(
         self: *Scheduler,
         payload: JobPayload,
@@ -543,32 +585,53 @@ pub const Scheduler = struct {
         return req_id;
     }
 
-    /// Non-blocking future poll used by `/api/v1/retrieve_future`.
+    /// Non-blocking future poll used by unit tests.
     pub fn retrieveFuture(self: *Scheduler, allocator: Allocator, request_id: []const u8) !RetrieveOutcome {
+        return self.retrieveFutureWait(allocator, request_id, 0);
+    }
+
+    /// Long-polling future retrieval used by HTTP `/api/v1/retrieve_future`.
+    /// Waits up to `max_wait_ms` for a pending future to finish before returning `TryAgainResponse`.
+    pub fn retrieveFutureWait(self: *Scheduler, allocator: Allocator, request_id: []const u8, max_wait_ms: u64) !RetrieveOutcome {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const entry = self.futures.get(request_id) orelse return .not_found;
-        switch (entry.state) {
-            .pending => {
-                const resp: types.TryAgainResponse = .{
-                    .request_id = entry.request_id,
-                    .queue_state = "active",
-                    .retry_after_ms = self.config.retry_after_ms,
-                };
-                return .{ .pending = try std.json.Stringify.valueAlloc(allocator, resp, .{}) };
-            },
-            .completed => {
-                const json_bytes = entry.result_json orelse "{}";
-                return .{ .completed = try allocator.dupe(u8, json_bytes) };
-            },
-            .failed => {
-                const resp: types.RequestFailedResponse = .{
-                    .@"error" = entry.error_msg orelse "internal error",
-                    .category = "Server",
-                };
-                return .{ .failed = try std.json.Stringify.valueAlloc(allocator, resp, .{}) };
-            },
+        const deadline_ns: i96 = if (max_wait_ms > 0)
+            std.Io.Timestamp.now(self.io, .awake).nanoseconds + @as(i96, @intCast(max_wait_ms)) * 1_000_000
+        else
+            0;
+
+        while (true) {
+            const entry = self.futures.get(request_id) orelse return .not_found;
+            switch (entry.state) {
+                .pending => {
+                    if (max_wait_ms > 0 and !self.shutdown) {
+                        const now_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+                        if (now_ns < deadline_ns) {
+                            const rem_ns: i64 = @intCast(@min(deadline_ns - now_ns, 250_000_000));
+                            self.done_cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = .{ .nanoseconds = rem_ns }, .clock = .awake } }) catch {};
+                            continue;
+                        }
+                    }
+                    const resp: types.TryAgainResponse = .{
+                        .request_id = entry.request_id,
+                        .queue_state = "active",
+                        .retry_after_ms = self.config.retry_after_ms,
+                    };
+                    return .{ .pending = try std.json.Stringify.valueAlloc(allocator, resp, .{}) };
+                },
+                .completed => {
+                    const json_bytes = entry.result_json orelse "{}";
+                    return .{ .completed = try allocator.dupe(u8, json_bytes) };
+                },
+                .failed => {
+                    const resp: types.RequestFailedResponse = .{
+                        .@"error" = entry.error_msg orelse "internal error",
+                        .category = "Server",
+                    };
+                    return .{ .failed = try std.json.Stringify.valueAlloc(allocator, resp, .{}) };
+                },
+            }
         }
     }
 
@@ -848,6 +911,7 @@ pub const Scheduler = struct {
                 .payload_size = 0,
             }) catch {};
         }
+        self.done_cond.broadcast(self.io);
     }
 
     fn lookupModelSpec(self: *Scheduler, model_id: []const u8) ?types.SoftPromptSpec {
@@ -986,9 +1050,9 @@ pub const MockBackend = struct {
             .metrics = .{
                 .@"loss:sum" = loss_sum,
                 .@"loss:mean" = mean_loss,
-                .num_tokens = @floatFromInt(total_tokens),
-                .grad_norm = 0.42,
-                .step_time_ms = 1.5,
+                .@"num_tokens:sum" = @floatFromInt(total_tokens),
+                .@"grad_norm:mean" = 0.42,
+                .@"step_time_ms:sum" = 1.5,
             },
         };
         return try std.json.Stringify.valueAlloc(allocator, out, .{});

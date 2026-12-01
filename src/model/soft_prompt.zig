@@ -56,6 +56,10 @@ pub const SoftPromptState = struct {
         try hip_ctx.memset(g_gpu, 0, bytes);
         try hip_ctx.memset(m_gpu, 0, bytes);
         try hip_ctx.memset(v_gpu, 0, bytes);
+        // `hipMemset` runs on the legacy default stream (0), which does NOT order against
+        // `hipStreamNonBlocking` streams like `compute_stream`. Synchronize stream 0 before
+        // returning so subsequent async H2D uploads never race with zero-initialization.
+        try hip_ctx.streamSynchronize(null);
 
         return .{
             .allocator = allocator,

@@ -670,7 +670,8 @@ pub const ModelWeights = struct {
                     ctx.mw.final_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
                 } else if (std.mem.startsWith(u8, name, "model.llm.attn_res.attn_queries.")) {
                     const idx = std.fmt.parseInt(usize, name["model.llm.attn_res.attn_queries.".len..], 10) catch return;
-                    if (idx < ctx.mw.layers.len) ctx.mw.layers[idx].attn_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
+                    // Layer 0 has no attention_input BlockAttnRes; attn_queries.0..22 map to layers[1..23]
+                    if (idx + 1 < ctx.mw.layers.len) ctx.mw.layers[idx + 1].attn_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
                 } else if (std.mem.startsWith(u8, name, "model.llm.attn_res.mlp_queries.")) {
                     const idx = std.fmt.parseInt(usize, name["model.llm.attn_res.mlp_queries.".len..], 10) catch return;
                     if (idx < ctx.mw.layers.len) ctx.mw.layers[idx].mlp_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
@@ -2127,8 +2128,66 @@ pub const Inkling2Engine = struct {
 
             try self.moe.moeGatherBf16(x_bf16, sorted_toks, gathered, m_chunk, D, self.compute_stream);
 
-            const w13_chunk_bf16 = rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D * @sizeOf(u16));
-            const w2_chunk_bf16 = rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I * @sizeOf(u16));
+            var w13_chunk_bf16: ?*const anyopaque = rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D * @sizeOf(u16));
+            var w2_chunk_bf16: ?*const anyopaque = rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I * @sizeOf(u16));
+            const dq_mark = self.arena.mark();
+            defer self.arena.resetTo(dq_mark);
+
+            if (lw.expert_format == .nvfp4) {
+                const dq_w13 = try self.arena.alloc(cur_chunk * 2 * I * D * @sizeOf(u16));
+                const dq_w2 = try self.arena.alloc(cur_chunk * D * I * @sizeOf(u16));
+                const w13_off = e_start * 2 * I * (D / 2);
+                const w13_sc_off = e_start * 2 * I * (D / 16);
+                const w2_off = e_start * D * (I / 2);
+                const w2_sc_off = e_start * D * (I / 16);
+                try self.moe.dequantNvfp4ToBf16(
+                    rocm.hip.constPtrAdd(lw.w13_data, w13_off),
+                    rocm.hip.constPtrAdd(lw.w13_scales, w13_sc_off),
+                    if (lw.w13_amax != null) rocm.hip.constPtrAdd(lw.w13_amax, e_start * @sizeOf(f32)) else null,
+                    2688.0,
+                    dq_w13,
+                    cur_chunk,
+                    2 * I,
+                    D,
+                    self.compute_stream,
+                );
+                try self.moe.dequantNvfp4ToBf16(
+                    rocm.hip.constPtrAdd(lw.w2_data, w2_off),
+                    rocm.hip.constPtrAdd(lw.w2_scales, w2_sc_off),
+                    if (lw.w2_amax != null) rocm.hip.constPtrAdd(lw.w2_amax, e_start * @sizeOf(f32)) else null,
+                    2688.0,
+                    dq_w2,
+                    cur_chunk,
+                    D,
+                    I,
+                    self.compute_stream,
+                );
+                w13_chunk_bf16 = dq_w13;
+                w2_chunk_bf16 = dq_w2;
+            } else if (lw.expert_format == .mxfp8) {
+                const dq_w13 = try self.arena.alloc(cur_chunk * 2 * I * D * @sizeOf(u16));
+                const dq_w2 = try self.arena.alloc(cur_chunk * D * I * @sizeOf(u16));
+                try self.moe.dequantMxfp8ToBf16(
+                    rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D),
+                    rocm.hip.constPtrAdd(lw.w13_scales, e_start * ((2 * I + 31) / 32) * ((D + 31) / 32)),
+                    dq_w13,
+                    cur_chunk,
+                    2 * I,
+                    D,
+                    self.compute_stream,
+                );
+                try self.moe.dequantMxfp8ToBf16(
+                    rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I),
+                    rocm.hip.constPtrAdd(lw.w2_scales, e_start * ((D + 31) / 32) * ((I + 31) / 32)),
+                    dq_w2,
+                    cur_chunk,
+                    D,
+                    I,
+                    self.compute_stream,
+                );
+                w13_chunk_bf16 = dq_w13;
+                w2_chunk_bf16 = dq_w2;
+            }
 
             // Recompute expert forward for this chunk
             for (0..cur_chunk) |le| {

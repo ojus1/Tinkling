@@ -121,11 +121,17 @@ pub fn dispatch(
         if (std.mem.eql(u8, path, "/api/v1/create_model")) {
             return handleCreateModel(allocator, scheduler, body);
         }
+        if (std.mem.eql(u8, path, "/api/v1/unload_model")) {
+            return handleUnloadModel(allocator, scheduler, body);
+        }
         if (std.mem.eql(u8, path, "/api/v1/get_info")) {
             return handleGetInfo(allocator, scheduler, body);
         }
         if (std.mem.eql(u8, path, "/api/v1/copy_weights")) {
             return handleCopyWeights(allocator, scheduler, body);
+        }
+        if (std.mem.eql(u8, path, "/api/v1/forward")) {
+            return handleForward(allocator, scheduler, body);
         }
         if (std.mem.eql(u8, path, "/api/v1/forward_backward")) {
             return handleForwardBackward(allocator, scheduler, body);
@@ -228,7 +234,40 @@ fn handleCreateModel(allocator: Allocator, scheduler: *Scheduler, body: []const 
     };
     defer scheduler.allocator.free(mid);
 
-    return jsonOk(allocator, types.CreateModelResponse{
+    const resolved_json = try std.json.Stringify.valueAlloc(allocator, types.CreateModelResponse{
+        .model_id = mid,
+    }, .{});
+    defer allocator.free(resolved_json);
+
+    const req_id = try scheduler.registerCompletedFuture(resolved_json);
+    defer scheduler.allocator.free(req_id);
+
+    return jsonOk(allocator, types.CreateModelFutureResponse{
+        .request_id = req_id,
+        .model_id = mid,
+    });
+}
+
+fn handleUnloadModel(allocator: Allocator, scheduler: *Scheduler, body: []const u8) !RouteResponse {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return jsonError(allocator, .bad_request, "invalid JSON in unload_model");
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return jsonError(allocator, .bad_request, "expected JSON object");
+    const mid = types.getJsonString(parsed.value.object, "model_id") orelse
+        return jsonError(allocator, .bad_request, "missing model_id");
+
+    const resolved_json = try std.json.Stringify.valueAlloc(allocator, types.UnloadModelResponse{
+        .model_id = mid,
+    }, .{});
+    defer allocator.free(resolved_json);
+
+    const req_id = try scheduler.registerCompletedFuture(resolved_json);
+    defer scheduler.allocator.free(req_id);
+
+    return jsonOk(allocator, types.UntypedAPIFuture{
+        .request_id = req_id,
         .model_id = mid,
     });
 }
@@ -263,6 +302,26 @@ fn handleCopyWeights(allocator: Allocator, scheduler: *Scheduler, body: []const 
     defer scheduler.allocator.free(dest);
 
     return jsonOk(allocator, types.CopyWeightsResponse{ .tinker_path = dest });
+}
+
+fn handleForward(allocator: Allocator, scheduler: *Scheduler, body: []const u8) !RouteResponse {
+    var req = types.parseForwardBackwardRequest(scheduler.allocator, body) catch {
+        return jsonError(allocator, .bad_request, "invalid forward payload");
+    };
+    req.forward_only = true;
+    const model_id_copy = try allocator.dupe(u8, req.model_id);
+    defer allocator.free(model_id_copy);
+
+    const req_id = scheduler.submitJob(.{ .forward_backward = req }, null) catch {
+        req.deinit(scheduler.allocator);
+        return jsonError(allocator, .internal_server_error, "failed to enqueue forward");
+    };
+    defer scheduler.allocator.free(req_id);
+
+    return jsonOk(allocator, types.UntypedAPIFuture{
+        .request_id = req_id,
+        .model_id = model_id_copy,
+    });
 }
 
 fn handleForwardBackward(allocator: Allocator, scheduler: *Scheduler, body: []const u8) !RouteResponse {
@@ -313,7 +372,7 @@ fn handleRetrieveFuture(allocator: Allocator, scheduler: *Scheduler, body: []con
     const request_id = types.getJsonString(parsed.value.object, "request_id") orelse
         return jsonError(allocator, .bad_request, "missing request_id");
 
-    const outcome = try scheduler.retrieveFuture(allocator, request_id);
+    const outcome = try scheduler.retrieveFutureWait(allocator, request_id, 1500);
     return switch (outcome) {
         .pending => |bytes| .{ .status = .ok, .body = bytes },
         .completed => |bytes| .{ .status = .ok, .body = bytes },
