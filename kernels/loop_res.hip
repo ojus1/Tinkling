@@ -576,3 +576,448 @@ extern "C" __global__ void message_gate_down_bwd(
         row_dm[d] += inv_rms_m * (reg_dvm[k] - c_m * vm);
     }
 }
+
+// ============================================================================
+// 3. Vectorized BF16-WMMA Helper Kernels for Rank-64 Loop Message Gate
+// ============================================================================
+// Used with hipBLASLt BF16 WMMA GEMMs (chunked over T) to replace scalar dot loops.
+
+struct __attribute__((aligned(16))) f32x4 {
+    float x, y, z, w;
+};
+
+struct __attribute__((aligned(8))) u16x4 {
+    unsigned short x, y, z, w;
+};
+
+__device__ __forceinline__ u16x4 pack_f32x4_to_u16x4(float a, float b, float c, float d) {
+    u16x4 r;
+    r.x = f32_to_bf16(a);
+    r.y = f32_to_bf16(b);
+    r.z = f32_to_bf16(c);
+    r.w = f32_to_bf16(d);
+    return r;
+}
+
+__device__ __forceinline__ void block_reduce_sum2_256(
+    float& v0,
+    float& v1,
+    float sh_warp[2][8]
+) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    v0 = warp_reduce_sum_32(v0);
+    v1 = warp_reduce_sum_32(v1);
+    if (lane == 0) {
+        sh_warp[0][wid] = v0;
+        sh_warp[1][wid] = v1;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float s0 = (lane < 8) ? sh_warp[0][lane] : 0.0f;
+        float s1 = (lane < 8) ? sh_warp[1][lane] : 0.0f;
+        s0 = warp_reduce_sum_32(s0);
+        s1 = warp_reduce_sum_32(s1);
+        if (lane == 0) {
+            sh_warp[0][0] = s0;
+            sh_warp[1][0] = s1;
+        }
+    }
+    __syncthreads();
+    v0 = sh_warp[0][0];
+    v1 = sh_warp[1][0];
+    __syncthreads();
+}
+
+__device__ __forceinline__ void block_reduce_sum4_256(
+    float& v0,
+    float& v1,
+    float& v2,
+    float& v3,
+    float sh_warp[4][8]
+) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    v0 = warp_reduce_sum_32(v0);
+    v1 = warp_reduce_sum_32(v1);
+    v2 = warp_reduce_sum_32(v2);
+    v3 = warp_reduce_sum_32(v3);
+    if (lane == 0) {
+        sh_warp[0][wid] = v0;
+        sh_warp[1][wid] = v1;
+        sh_warp[2][wid] = v2;
+        sh_warp[3][wid] = v3;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float s0 = (lane < 8) ? sh_warp[0][lane] : 0.0f;
+        float s1 = (lane < 8) ? sh_warp[1][lane] : 0.0f;
+        float s2 = (lane < 8) ? sh_warp[2][lane] : 0.0f;
+        float s3 = (lane < 8) ? sh_warp[3][lane] : 0.0f;
+        s0 = warp_reduce_sum_32(s0);
+        s1 = warp_reduce_sum_32(s1);
+        s2 = warp_reduce_sum_32(s2);
+        s3 = warp_reduce_sum_32(s3);
+        if (lane == 0) {
+            sh_warp[0][0] = s0;
+            sh_warp[1][0] = s1;
+            sh_warp[2][0] = s2;
+            sh_warp[3][0] = s3;
+        }
+    }
+    __syncthreads();
+    v0 = sh_warp[0][0];
+    v1 = sh_warp[1][0];
+    v2 = sh_warp[2][0];
+    v3 = sh_warp[3][0];
+    __syncthreads();
+}
+
+// Kernel 3a: Single-pass Unweighted RMSNorm(h) & RMSNorm(m) -> packed BF16 [T, 2*D].
+// Register-caches h and m across the block reduction so each row is read ONCE from VRAM.
+// Launch: gridDim.x = T, blockDim.x = 256.
+extern "C" __global__ void message_gate_norm_pack_bf16(
+    const float* __restrict__ h,         // [T, D] FP32
+    const float* __restrict__ m,         // [T, D] FP32
+    unsigned short* __restrict__ gate_in,// [T, 2*D] BF16
+    int T,
+    int D,
+    float eps
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+
+    const float* row_h = h + (long long)t * D;
+    const float* row_m = m + (long long)t * D;
+    unsigned short* out_h = gate_in + (long long)t * (2LL * D);
+    unsigned short* out_m = out_h + D;
+    const float inv_D = 1.0f / (float)D;
+
+    __shared__ float sh_warp[2][8];
+
+    const bool can_vec4 =
+        ((D & 3) == 0) &&
+        (D <= 4096) &&
+        ((((unsigned long long)row_h | (unsigned long long)row_m) & 15ULL) == 0ULL) &&
+        ((((unsigned long long)out_h | (unsigned long long)out_m) & 7ULL) == 0ULL);
+
+    if (can_vec4) {
+        const int D4 = D >> 2;
+        const f32x4* row_h4 = (const f32x4*)row_h;
+        const f32x4* row_m4 = (const f32x4*)row_m;
+        u16x4* out_h4 = (u16x4*)out_h;
+        u16x4* out_m4 = (u16x4*)out_m;
+
+        f32x4 reg_h[4];
+        f32x4 reg_m[4];
+        float sq_h = 0.0f;
+        float sq_m = 0.0f;
+
+        int k = 0;
+        for (int i = threadIdx.x; i < D4; i += 256, ++k) {
+            f32x4 vh = row_h4[i];
+            f32x4 vm = row_m4[i];
+            reg_h[k] = vh;
+            reg_m[k] = vm;
+            sq_h += vh.x * vh.x + vh.y * vh.y + vh.z * vh.z + vh.w * vh.w;
+            sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+        }
+
+        block_reduce_sum2_256(sq_h, sq_m, sh_warp);
+        const float ir_h = rsqrtf(sq_h * inv_D + eps);
+        const float ir_m = rsqrtf(sq_m * inv_D + eps);
+
+        k = 0;
+        for (int i = threadIdx.x; i < D4; i += 256, ++k) {
+            f32x4 vh = reg_h[k];
+            f32x4 vm = reg_m[k];
+            out_h4[i] = pack_f32x4_to_u16x4(vh.x * ir_h, vh.y * ir_h, vh.z * ir_h, vh.w * ir_h);
+            out_m4[i] = pack_f32x4_to_u16x4(vm.x * ir_m, vm.y * ir_m, vm.z * ir_m, vm.w * ir_m);
+        }
+        return;
+    }
+
+    float sq_h = 0.0f;
+    float sq_m = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float vh = row_h[d];
+        float vm = row_m[d];
+        sq_h += vh * vh;
+        sq_m += vm * vm;
+    }
+    block_reduce_sum2_256(sq_h, sq_m, sh_warp);
+    const float ir_h = rsqrtf(sq_h * inv_D + eps);
+    const float ir_m = rsqrtf(sq_m * inv_D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        out_h[d] = f32_to_bf16(row_h[d] * ir_h);
+        out_m[d] = f32_to_bf16(row_m[d] * ir_m);
+    }
+}
+
+// Kernel 3b: Fused Forward Gate Mix from GEMM outputs f_raw, g_raw (BF16).
+// Safe when out aliases h or m.
+// Launch: gridDim.x = ceilDiv((N + 3) / 4, 256), blockDim.x = 256.
+extern "C" __global__ void message_gate_apply_mix_bf16_fwd(
+    const float* h,                      // [N] FP32
+    const float* m,                      // [N] FP32
+    const unsigned short* __restrict__ f_raw, // [N] BF16
+    const unsigned short* __restrict__ g_raw, // [N] BF16
+    float* out,                          // [N] FP32 (may alias h or m)
+    long long N
+) {
+    const long long idx4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long base = idx4 << 2;
+    if (base >= N) return;
+
+    const bool can_vec4 =
+        (base + 4 <= N) &&
+        ((((unsigned long long)h | (unsigned long long)m | (unsigned long long)out) & 15ULL) == 0ULL) &&
+        ((((unsigned long long)f_raw | (unsigned long long)g_raw) & 7ULL) == 0ULL);
+
+    if (can_vec4) {
+        f32x4 vh = ((const f32x4*)h)[idx4];
+        f32x4 vm = ((const f32x4*)m)[idx4];
+        u16x4 fr = ((const u16x4*)f_raw)[idx4];
+        u16x4 gr = ((const u16x4*)g_raw)[idx4];
+
+        f32x4 vo;
+        vo.x = (1.0f - tanhf(bf16_to_f32(fr.x))) * vh.x + tanhf(bf16_to_f32(gr.x)) * vm.x;
+        vo.y = (1.0f - tanhf(bf16_to_f32(fr.y))) * vh.y + tanhf(bf16_to_f32(gr.y)) * vm.y;
+        vo.z = (1.0f - tanhf(bf16_to_f32(fr.z))) * vh.z + tanhf(bf16_to_f32(gr.z)) * vm.z;
+        vo.w = (1.0f - tanhf(bf16_to_f32(fr.w))) * vh.w + tanhf(bf16_to_f32(gr.w)) * vm.w;
+        ((f32x4*)out)[idx4] = vo;
+        return;
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        long long idx = base + j;
+        if (idx < N) {
+            float vh = h[idx];
+            float vm = m[idx];
+            float fg = tanhf(bf16_to_f32(f_raw[idx]));
+            float gg = tanhf(bf16_to_f32(g_raw[idx]));
+            out[idx] = (1.0f - fg) * vh + gg * vm;
+        }
+    }
+}
+
+// Kernel 3c: Fused Backward Gate Mix (supports IN-PLACE df_raw == f_raw, dg_raw == g_raw,
+// and aliased d_h == d_out or d_m == d_out).
+// Launch: gridDim.x = ceilDiv((N + 3) / 4, 256), blockDim.x = 256.
+extern "C" __global__ void message_gate_apply_mix_bf16_bwd(
+    const float* h,         // [N] FP32
+    const float* m,         // [N] FP32
+    const float* d_out,     // [N] FP32
+    unsigned short* f_buf,  // [N] BF16 in: f_raw, out: df_raw
+    unsigned short* g_buf,  // [N] BF16 in: g_raw, out: dg_raw
+    float* d_h,             // [N] FP32 (may alias d_out or h)
+    float* d_m,             // [N] FP32 (may alias d_out or m)
+    long long N
+) {
+    const long long idx4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long base = idx4 << 2;
+    if (base >= N) return;
+
+    const bool can_vec4 =
+        (base + 4 <= N) &&
+        ((((unsigned long long)h | (unsigned long long)m | (unsigned long long)d_out |
+           (unsigned long long)d_h | (unsigned long long)d_m) & 15ULL) == 0ULL) &&
+        ((((unsigned long long)f_buf | (unsigned long long)g_buf) & 7ULL) == 0ULL);
+
+    if (can_vec4) {
+        f32x4 vh  = ((const f32x4*)h)[idx4];
+        f32x4 vm  = ((const f32x4*)m)[idx4];
+        f32x4 vdo = ((const f32x4*)d_out)[idx4];
+        u16x4 fr  = ((const u16x4*)f_buf)[idx4];
+        u16x4 gr  = ((const u16x4*)g_buf)[idx4];
+
+        float fg0 = tanhf(bf16_to_f32(fr.x));
+        float fg1 = tanhf(bf16_to_f32(fr.y));
+        float fg2 = tanhf(bf16_to_f32(fr.z));
+        float fg3 = tanhf(bf16_to_f32(fr.w));
+
+        float gg0 = tanhf(bf16_to_f32(gr.x));
+        float gg1 = tanhf(bf16_to_f32(gr.y));
+        float gg2 = tanhf(bf16_to_f32(gr.z));
+        float gg3 = tanhf(bf16_to_f32(gr.w));
+
+        f32x4 vdh;
+        vdh.x = vdo.x * (1.0f - fg0);
+        vdh.y = vdo.y * (1.0f - fg1);
+        vdh.z = vdo.z * (1.0f - fg2);
+        vdh.w = vdo.w * (1.0f - fg3);
+
+        f32x4 vdm;
+        vdm.x = vdo.x * gg0;
+        vdm.y = vdo.y * gg1;
+        vdm.z = vdo.z * gg2;
+        vdm.w = vdo.w * gg3;
+
+        u16x4 vdf = pack_f32x4_to_u16x4(
+            -vdo.x * vh.x * (1.0f - fg0 * fg0),
+            -vdo.y * vh.y * (1.0f - fg1 * fg1),
+            -vdo.z * vh.z * (1.0f - fg2 * fg2),
+            -vdo.w * vh.w * (1.0f - fg3 * fg3)
+        );
+        u16x4 vdg = pack_f32x4_to_u16x4(
+             vdo.x * vm.x * (1.0f - gg0 * gg0),
+             vdo.y * vm.y * (1.0f - gg1 * gg1),
+             vdo.z * vm.z * (1.0f - gg2 * gg2),
+             vdo.w * vm.w * (1.0f - gg3 * gg3)
+        );
+
+        ((f32x4*)d_h)[idx4] = vdh;
+        ((f32x4*)d_m)[idx4] = vdm;
+        ((u16x4*)f_buf)[idx4] = vdf;
+        ((u16x4*)g_buf)[idx4] = vdg;
+        return;
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        long long idx = base + j;
+        if (idx < N) {
+            float vh  = h[idx];
+            float vm  = m[idx];
+            float vdo = d_out[idx];
+            float fg  = tanhf(bf16_to_f32(f_buf[idx]));
+            float gg  = tanhf(bf16_to_f32(g_buf[idx]));
+            d_h[idx]   = vdo * (1.0f - fg);
+            d_m[idx]   = vdo * gg;
+            f_buf[idx] = f32_to_bf16(-vdo * vh * (1.0f - fg * fg));
+            g_buf[idx] = f32_to_bf16( vdo * vm * (1.0f - gg * gg));
+        }
+    }
+}
+
+// Kernel 3d: Single-pass Unweighted RMSNorm backward + accumulate into d_h, d_m
+// from d_gate_in [T, 2*D] BF16 (produced by GEMM d_g_lat @ down_w).
+// Launch: gridDim.x = T, blockDim.x = 256.
+extern "C" __global__ void message_gate_norm_bwd_add_bf16(
+    const float* h,                            // [T, D] FP32
+    const float* m,                            // [T, D] FP32
+    const unsigned short* __restrict__ d_gate, // [T, 2*D] BF16 ([d_vh, d_vm])
+    float* d_h,                                // [T, D] FP32 (in/out: accumulates)
+    float* d_m,                                // [T, D] FP32 (in/out: accumulates)
+    int T,
+    int D,
+    float eps
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+
+    const float* row_h = h + (long long)t * D;
+    const float* row_m = m + (long long)t * D;
+    const unsigned short* row_dvh = d_gate + (long long)t * (2LL * D);
+    const unsigned short* row_dvm = row_dvh + D;
+    float* row_dh = d_h + (long long)t * D;
+    float* row_dm = d_m + (long long)t * D;
+    const float inv_D = 1.0f / (float)D;
+
+    __shared__ float sh_warp[4][8];
+
+    const bool can_vec4 =
+        ((D & 3) == 0) &&
+        (D <= 4096) &&
+        ((((unsigned long long)row_h | (unsigned long long)row_m |
+           (unsigned long long)row_dh | (unsigned long long)row_dm) & 15ULL) == 0ULL) &&
+        ((((unsigned long long)row_dvh | (unsigned long long)row_dvm) & 7ULL) == 0ULL);
+
+    if (can_vec4) {
+        const int D4 = D >> 2;
+        const f32x4* row_h4   = (const f32x4*)row_h;
+        const f32x4* row_m4   = (const f32x4*)row_m;
+        const u16x4* row_dvh4 = (const u16x4*)row_dvh;
+        const u16x4* row_dvm4 = (const u16x4*)row_dvm;
+        f32x4* row_dh4 = (f32x4*)row_dh;
+        f32x4* row_dm4 = (f32x4*)row_dm;
+
+        f32x4 reg_h[4];
+        f32x4 reg_m[4];
+        u16x4 reg_dvh[4];
+        u16x4 reg_dvm[4];
+
+        float sq_h = 0.0f;
+        float sq_m = 0.0f;
+        float raw_dot_h = 0.0f;
+        float raw_dot_m = 0.0f;
+
+        int k = 0;
+        for (int i = threadIdx.x; i < D4; i += 256, ++k) {
+            f32x4 vh = row_h4[i];
+            f32x4 vm = row_m4[i];
+            u16x4 dvh_b = row_dvh4[i];
+            u16x4 dvm_b = row_dvm4[i];
+
+            reg_h[k] = vh;
+            reg_m[k] = vm;
+            reg_dvh[k] = dvh_b;
+            reg_dvm[k] = dvm_b;
+
+            sq_h += vh.x * vh.x + vh.y * vh.y + vh.z * vh.z + vh.w * vh.w;
+            sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+
+            raw_dot_h += bf16_to_f32(dvh_b.x) * vh.x + bf16_to_f32(dvh_b.y) * vh.y
+                       + bf16_to_f32(dvh_b.z) * vh.z + bf16_to_f32(dvh_b.w) * vh.w;
+            raw_dot_m += bf16_to_f32(dvm_b.x) * vm.x + bf16_to_f32(dvm_b.y) * vm.y
+                       + bf16_to_f32(dvm_b.z) * vm.z + bf16_to_f32(dvm_b.w) * vm.w;
+        }
+
+        block_reduce_sum4_256(sq_h, sq_m, raw_dot_h, raw_dot_m, sh_warp);
+
+        const float ir_h = rsqrtf(sq_h * inv_D + eps);
+        const float ir_m = rsqrtf(sq_m * inv_D + eps);
+        const float c_h  = (raw_dot_h * ir_h) * inv_D;
+        const float c_m  = (raw_dot_m * ir_m) * inv_D;
+
+        k = 0;
+        for (int i = threadIdx.x; i < D4; i += 256, ++k) {
+            f32x4 vh = reg_h[k];
+            f32x4 vm = reg_m[k];
+            u16x4 dvh_b = reg_dvh[k];
+            u16x4 dvm_b = reg_dvm[k];
+
+            f32x4 dh_cur = row_dh4[i];
+            f32x4 dm_cur = row_dm4[i];
+
+            dh_cur.x += ir_h * (bf16_to_f32(dvh_b.x) - c_h * (vh.x * ir_h));
+            dh_cur.y += ir_h * (bf16_to_f32(dvh_b.y) - c_h * (vh.y * ir_h));
+            dh_cur.z += ir_h * (bf16_to_f32(dvh_b.z) - c_h * (vh.z * ir_h));
+            dh_cur.w += ir_h * (bf16_to_f32(dvh_b.w) - c_h * (vh.w * ir_h));
+
+            dm_cur.x += ir_m * (bf16_to_f32(dvm_b.x) - c_m * (vm.x * ir_m));
+            dm_cur.y += ir_m * (bf16_to_f32(dvm_b.y) - c_m * (vm.y * ir_m));
+            dm_cur.z += ir_m * (bf16_to_f32(dvm_b.z) - c_m * (vm.z * ir_m));
+            dm_cur.w += ir_m * (bf16_to_f32(dvm_b.w) - c_m * (vm.w * ir_m));
+
+            row_dh4[i] = dh_cur;
+            row_dm4[i] = dm_cur;
+        }
+        return;
+    }
+
+    float sq_h = 0.0f;
+    float sq_m = 0.0f;
+    float raw_dot_h = 0.0f;
+    float raw_dot_m = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float vh = row_h[d];
+        float vm = row_m[d];
+        sq_h += vh * vh;
+        sq_m += vm * vm;
+        raw_dot_h += bf16_to_f32(row_dvh[d]) * vh;
+        raw_dot_m += bf16_to_f32(row_dvm[d]) * vm;
+    }
+    block_reduce_sum4_256(sq_h, sq_m, raw_dot_h, raw_dot_m, sh_warp);
+    const float ir_h = rsqrtf(sq_h * inv_D + eps);
+    const float ir_m = rsqrtf(sq_m * inv_D + eps);
+    const float c_h  = (raw_dot_h * ir_h) * inv_D;
+    const float c_m  = (raw_dot_m * ir_m) * inv_D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float vh = row_h[d] * ir_h;
+        float vm = row_m[d] * ir_m;
+        row_dh[d] += ir_h * (bf16_to_f32(row_dvh[d]) - c_h * vh);
+        row_dm[d] += ir_m * (bf16_to_f32(row_dvm[d]) - c_m * vm);
+    }
+}

@@ -2,12 +2,37 @@ const std = @import("std");
 const rocm = @import("rocm");
 const hip_mod = rocm.hip;
 const hiprtc_mod = rocm.hiprtc;
+const hipblaslt_mod = rocm.hipblaslt;
 
 const Hip = hip_mod.Hip;
 const HipRtc = hiprtc_mod.HipRtc;
+const HipBlasLt = hipblaslt_mod.HipBlasLt;
 const hipStream_t = hip_mod.hipStream_t;
 const hipModule_t = hip_mod.hipModule_t;
 const hipFunction_t = hip_mod.hipFunction_t;
+
+const MSG_GATE_BLAS_MIN_T: usize = 32;
+const MSG_GATE_BLAS_MIN_D: usize = 512;
+const MSG_GATE_BLAS_MIN_R: usize = 16;
+const MSG_GATE_CHUNK_T: usize = 4096;
+const MSG_GATE_BLAS_WS_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+const MsgGateBlasState = struct {
+    allocator: std.mem.Allocator,
+    blas: ?HipBlasLt = null,
+    scratch_main: ?*anyopaque = null, // [chunk_t, 2*D] BF16 (shared across gate_in, [f_raw, g_raw], [df_raw, dg_raw], d_gate_in)
+    scratch_main_bytes: usize = 0,
+    scratch_lat: ?*anyopaque = null, // [chunk_t, R] BF16 (shared for g_lat_bf16 & d_g_lat_bf16)
+    scratch_lat_bytes: usize = 0,
+    warmed_chunk_t: usize = 0,
+    warmed_d: usize = 0,
+    warmed_r: usize = 0,
+    disabled: bool = false,
+};
+
+inline fn alignUp(n: usize, alignment: usize) usize {
+    return (n + alignment - 1) & ~(alignment - 1);
+}
 
 extern "c" fn close(fd: c_int) c_int;
 
@@ -170,6 +195,11 @@ pub const MoeLossKernels = struct {
     fn_msg_gate_mix_fwd: hipFunction_t,
     fn_msg_gate_mix_bwd: hipFunction_t,
     fn_msg_gate_down_bwd: hipFunction_t,
+    fn_msg_gate_norm_pack_bf16: hipFunction_t,
+    fn_msg_gate_apply_mix_bf16_fwd: hipFunction_t,
+    fn_msg_gate_apply_mix_bf16_bwd: hipFunction_t,
+    fn_msg_gate_norm_bwd_add_bf16: hipFunction_t,
+    msg_blas: *MsgGateBlasState,
 
     // loss_optim.hip
     fn_softcap_ce_fused: hipFunction_t,
@@ -210,6 +240,10 @@ pub const MoeLossKernels = struct {
         const mod_loss = try hiprtc.compileAndLoad(hip, allocator, src_loss, "loss_optim.hip", &.{});
         errdefer hip.moduleUnload(mod_loss) catch {};
 
+        const msg_blas = try allocator.create(MsgGateBlasState);
+        errdefer allocator.destroy(msg_blas);
+        msg_blas.* = .{ .allocator = allocator };
+
         return MoeLossKernels{
             .hip = hip,
             .mod_moe_quant = mod_moe,
@@ -238,6 +272,11 @@ pub const MoeLossKernels = struct {
             .fn_msg_gate_mix_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_mix_fwd"),
             .fn_msg_gate_mix_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_mix_bwd"),
             .fn_msg_gate_down_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_down_bwd"),
+            .fn_msg_gate_norm_pack_bf16 = try hip.moduleGetFunction(mod_loop, "message_gate_norm_pack_bf16"),
+            .fn_msg_gate_apply_mix_bf16_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_apply_mix_bf16_fwd"),
+            .fn_msg_gate_apply_mix_bf16_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_apply_mix_bf16_bwd"),
+            .fn_msg_gate_norm_bwd_add_bf16 = try hip.moduleGetFunction(mod_loop, "message_gate_norm_bwd_add_bf16"),
+            .msg_blas = msg_blas,
 
             .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
             .fn_softcap_logprobs_fwd = try hip.moduleGetFunction(mod_loss, "softcap_logprobs_fwd"),
@@ -255,6 +294,15 @@ pub const MoeLossKernels = struct {
     }
 
     pub fn deinit(self: *MoeLossKernels) void {
+        const st = self.msg_blas;
+        if (st.scratch_lat) |p| self.hip.free(p) catch {};
+        if (st.scratch_main) |p| self.hip.free(p) catch {};
+        if (st.blas) |*b| {
+            b.hip_ctx = self.hip;
+            b.deinit();
+        }
+        st.allocator.destroy(st);
+
         self.hip.moduleUnload(self.mod_loss_optim) catch {};
         self.hip.moduleUnload(self.mod_loop_res) catch {};
         self.hip.moduleUnload(self.mod_moe_quant) catch {};
@@ -751,6 +799,235 @@ pub const MoeLossKernels = struct {
     // 5. Rank-64 Loop Message Gate Fwd + Bwd
     // ========================================================================
 
+    fn ensureMsgGateBlas(
+        self: *const MoeLossKernels,
+        chunk_t: usize,
+        D: usize,
+        R: usize,
+        stream: hipStream_t,
+    ) ?*MsgGateBlasState {
+        const st = self.msg_blas;
+        if (st.disabled) return null;
+
+        if (st.blas == null) {
+            st.blas = HipBlasLt.init(st.allocator, self.hip, MSG_GATE_BLAS_WS_BYTES) catch {
+                st.disabled = true;
+                return null;
+            };
+        }
+        // Always refresh hip_ctx in case parent moved Hip after MoeLossKernels.init()
+        st.blas.?.hip_ctx = self.hip;
+
+        const half_bytes = alignUp(chunk_t * D * @sizeOf(u16), 256);
+        const need_main = @max(chunk_t * 2 * D * @sizeOf(u16), half_bytes * 2);
+        const need_lat = alignUp(chunk_t * R * @sizeOf(u16), 256);
+
+        if (need_main > st.scratch_main_bytes) {
+            if (st.scratch_main) |old| {
+                self.hip.streamSynchronize(stream) catch {};
+                self.hip.free(old) catch {};
+                st.scratch_main = null;
+                st.scratch_main_bytes = 0;
+            }
+            st.scratch_main = self.hip.malloc(need_main) catch return null;
+            st.scratch_main_bytes = need_main;
+            self.hip.memsetAsync(st.scratch_main, 0, need_main, stream) catch {};
+        }
+
+        if (need_lat > st.scratch_lat_bytes) {
+            if (st.scratch_lat) |old| {
+                self.hip.streamSynchronize(stream) catch {};
+                self.hip.free(old) catch {};
+                st.scratch_lat = null;
+                st.scratch_lat_bytes = 0;
+            }
+            st.scratch_lat = self.hip.malloc(need_lat) catch return null;
+            st.scratch_lat_bytes = need_lat;
+            self.hip.memsetAsync(st.scratch_lat, 0, need_lat, stream) catch {};
+        }
+
+        return st;
+    }
+
+    fn messageGateFwdBlas(
+        self: *const MoeLossKernels,
+        h_fp32: ?*const anyopaque,
+        m_fp32: ?*const anyopaque,
+        down_w_bf16: ?*const anyopaque,
+        forget_w_bf16: ?*const anyopaque,
+        gain_w_bf16: ?*const anyopaque,
+        g_lat_fp32: ?*anyopaque,
+        out_fp32: ?*anyopaque,
+        T: usize,
+        D: usize,
+        R: usize,
+        eps: f32,
+        stream: hipStream_t,
+    ) Error!bool {
+        const chunk_cap = @min(T, MSG_GATE_CHUNK_T);
+        const st = self.ensureMsgGateBlas(chunk_cap, D, R, stream) orelse return false;
+        const blas = &st.blas.?;
+
+        // One-time pre-warm of backward-only hipBLASLt heuristic plans during fwd warmup
+        // (writes only into scratch_main and g_lat_fp32, both immediately overwritten below).
+        if (st.warmed_chunk_t != chunk_cap or st.warmed_d != D or st.warmed_r != R) {
+            blas.gemmBf16ToF32(chunk_cap, R, D, 1.0, st.scratch_main, false, forget_w_bf16, false, 0.0, g_lat_fp32, stream) catch return false;
+            blas.gemmBf16(chunk_cap, 2 * D, R, 1.0, st.scratch_lat, false, down_w_bf16, false, 0.0, st.scratch_main, stream) catch return false;
+            st.warmed_chunk_t = chunk_cap;
+            st.warmed_d = D;
+            st.warmed_r = R;
+        }
+
+        var t_off: usize = 0;
+        while (t_off < T) : (t_off += chunk_cap) {
+            const cur_t = @min(T - t_off, chunk_cap);
+            const h_c = hip_mod.constPtrAdd(h_fp32, t_off * D * @sizeOf(f32));
+            const m_c = hip_mod.constPtrAdd(m_fp32, t_off * D * @sizeOf(f32));
+            const g_lat_c = hip_mod.ptrAdd(g_lat_fp32, t_off * R * @sizeOf(f32));
+            const out_c = hip_mod.ptrAdd(out_fp32, t_off * D * @sizeOf(f32));
+
+            const half_off = alignUp(cur_t * D * @sizeOf(u16), 256);
+            const f_raw_bf16 = st.scratch_main;
+            const g_raw_bf16 = hip_mod.ptrAdd(st.scratch_main, half_off);
+
+            // 1. Single-pass Unweighted RMSNorm([h, m]) -> gate_in_bf16 [cur_t, 2*D]
+            {
+                var p_h = h_c;
+                var p_m = m_c;
+                var p_gi = st.scratch_main;
+                var t_i: i32 = @intCast(cur_t);
+                var d_i: i32 = @intCast(D);
+                var e_f = eps;
+                var params = [_]?*anyopaque{
+                    @ptrCast(&p_h), @ptrCast(&p_m), @ptrCast(&p_gi),
+                    @ptrCast(&t_i), @ptrCast(&d_i), @ptrCast(&e_f),
+                };
+                try self.hip.launchKernel(self.fn_msg_gate_norm_pack_bf16, .{ @intCast(cur_t), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            }
+
+            // 2. g_lat_c [cur_t, R] FP32 = gate_in_bf16 [cur_t, 2*D] @ down_w^T [2*D, R]
+            blas.gemmBf16ToF32(cur_t, R, 2 * D, 1.0, st.scratch_main, false, down_w_bf16, true, 0.0, g_lat_c, stream) catch return false;
+
+            // 3. Cast g_lat_c [cur_t, R] -> scratch_lat [cur_t, R] BF16
+            try self.fp32ToBf16(g_lat_c, st.scratch_lat, cur_t * R, stream);
+
+            // 4. f_raw [cur_t, D] & g_raw [cur_t, D] BF16 via WMMA GEMMs (reusing scratch_main)
+            blas.gemmBf16(cur_t, D, R, 1.0, st.scratch_lat, false, forget_w_bf16, true, 0.0, f_raw_bf16, stream) catch return false;
+            blas.gemmBf16(cur_t, D, R, 1.0, st.scratch_lat, false, gain_w_bf16, true, 0.0, g_raw_bf16, stream) catch return false;
+
+            // 5. Fused tanh mix: out = (1 - tanh(f_raw)) * h + tanh(g_raw) * m
+            {
+                const n_elems = cur_t * D;
+                var p_h = h_c;
+                var p_m = m_c;
+                var p_fr: ?*const anyopaque = f_raw_bf16;
+                var p_gr: ?*const anyopaque = g_raw_bf16;
+                var p_out = out_c;
+                var n_ll: i64 = @intCast(n_elems);
+                var params = [_]?*anyopaque{
+                    @ptrCast(&p_h),  @ptrCast(&p_m),   @ptrCast(&p_fr),
+                    @ptrCast(&p_gr), @ptrCast(&p_out), @ptrCast(&n_ll),
+                };
+                const n_vec4 = (n_elems + 3) / 4;
+                try self.hip.launchKernel(self.fn_msg_gate_apply_mix_bf16_fwd, .{ ceilDiv(n_vec4, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            }
+        }
+        return true;
+    }
+
+    fn messageGateBwdBlas(
+        self: *const MoeLossKernels,
+        h_fp32: ?*const anyopaque,
+        m_fp32: ?*const anyopaque,
+        g_lat_fp32: ?*const anyopaque,
+        down_w_bf16: ?*const anyopaque,
+        forget_w_bf16: ?*const anyopaque,
+        gain_w_bf16: ?*const anyopaque,
+        d_out_fp32: ?*const anyopaque,
+        d_g_lat_scratch_fp32: ?*anyopaque,
+        d_h_fp32: ?*anyopaque,
+        d_m_fp32: ?*anyopaque,
+        T: usize,
+        D: usize,
+        R: usize,
+        eps: f32,
+        stream: hipStream_t,
+    ) Error!bool {
+        const chunk_cap = @min(T, MSG_GATE_CHUNK_T);
+        const st = self.ensureMsgGateBlas(chunk_cap, D, R, stream) orelse return false;
+        const blas = &st.blas.?;
+
+        var t_off: usize = 0;
+        while (t_off < T) : (t_off += chunk_cap) {
+            const cur_t = @min(T - t_off, chunk_cap);
+            const h_c = hip_mod.constPtrAdd(h_fp32, t_off * D * @sizeOf(f32));
+            const m_c = hip_mod.constPtrAdd(m_fp32, t_off * D * @sizeOf(f32));
+            const g_lat_c = hip_mod.constPtrAdd(g_lat_fp32, t_off * R * @sizeOf(f32));
+            const d_out_c = hip_mod.constPtrAdd(d_out_fp32, t_off * D * @sizeOf(f32));
+            const d_g_lat_c = hip_mod.ptrAdd(d_g_lat_scratch_fp32, t_off * R * @sizeOf(f32));
+            const d_h_c = hip_mod.ptrAdd(d_h_fp32, t_off * D * @sizeOf(f32));
+            const d_m_c = hip_mod.ptrAdd(d_m_fp32, t_off * D * @sizeOf(f32));
+
+            const half_off = alignUp(cur_t * D * @sizeOf(u16), 256);
+            const f_buf = st.scratch_main;
+            const g_buf = hip_mod.ptrAdd(st.scratch_main, half_off);
+
+            // 1. Cast g_lat_c [cur_t, R] -> scratch_lat [cur_t, R] BF16
+            try self.fp32ToBf16(g_lat_c, st.scratch_lat, cur_t * R, stream);
+
+            // 2. Recompute f_raw, g_raw [cur_t, D] BF16 via WMMA GEMMs
+            blas.gemmBf16(cur_t, D, R, 1.0, st.scratch_lat, false, forget_w_bf16, true, 0.0, f_buf, stream) catch return false;
+            blas.gemmBf16(cur_t, D, R, 1.0, st.scratch_lat, false, gain_w_bf16, true, 0.0, g_buf, stream) catch return false;
+
+            // 3. Fused mix backward: direct d_h, d_m + in-place df_raw (f_buf), dg_raw (g_buf)
+            {
+                const n_elems = cur_t * D;
+                var p_h = h_c;
+                var p_m = m_c;
+                var p_do = d_out_c;
+                var p_fb = f_buf;
+                var p_gb = g_buf;
+                var p_dh = d_h_c;
+                var p_dm = d_m_c;
+                var n_ll: i64 = @intCast(n_elems);
+                var params = [_]?*anyopaque{
+                    @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_do),
+                    @ptrCast(&p_fb), @ptrCast(&p_gb), @ptrCast(&p_dh),
+                    @ptrCast(&p_dm), @ptrCast(&n_ll),
+                };
+                const n_vec4 = (n_elems + 3) / 4;
+                try self.hip.launchKernel(self.fn_msg_gate_apply_mix_bf16_bwd, .{ ceilDiv(n_vec4, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            }
+
+            // 4. d_g_lat_c [cur_t, R] FP32 = df_raw @ forget_w + dg_raw @ gain_w
+            blas.gemmBf16ToF32(cur_t, R, D, 1.0, f_buf, false, forget_w_bf16, false, 0.0, d_g_lat_c, stream) catch return false;
+            blas.gemmBf16ToF32(cur_t, R, D, 1.0, g_buf, false, gain_w_bf16, false, 1.0, d_g_lat_c, stream) catch return false;
+
+            // 5. Cast d_g_lat_c -> scratch_lat BF16, then d_gate_in [cur_t, 2*D] = d_g_lat @ down_w
+            try self.fp32ToBf16(d_g_lat_c, st.scratch_lat, cur_t * R, stream);
+            blas.gemmBf16(cur_t, 2 * D, R, 1.0, st.scratch_lat, false, down_w_bf16, false, 0.0, st.scratch_main, stream) catch return false;
+
+            // 6. Single-pass Unweighted RMSNorm backward + accumulate into d_h_c, d_m_c
+            {
+                var p_h = h_c;
+                var p_m = m_c;
+                var p_dg: ?*const anyopaque = st.scratch_main;
+                var p_dh = d_h_c;
+                var p_dm = d_m_c;
+                var t_i: i32 = @intCast(cur_t);
+                var d_i: i32 = @intCast(D);
+                var e_f = eps;
+                var params = [_]?*anyopaque{
+                    @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_dg),
+                    @ptrCast(&p_dh), @ptrCast(&p_dm), @ptrCast(&t_i),
+                    @ptrCast(&d_i),  @ptrCast(&e_f),
+                };
+                try self.hip.launchKernel(self.fn_msg_gate_norm_bwd_add_bf16, .{ @intCast(cur_t), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            }
+        }
+        return true;
+    }
+
     /// Forward `Inkling2LoopMessageGate`: `out = (1 - tanh(forget)) * h + tanh(gain) * m`.
     /// `g_lat_fp32` is a tiny `[T, R]` FP32 buffer saved for backward (16 MiB at T=65536, R=64).
     pub fn messageGateFwd(
@@ -770,6 +1047,25 @@ pub const MoeLossKernels = struct {
     ) Error!void {
         if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
         if (T == 0) return;
+
+        if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and R >= MSG_GATE_BLAS_MIN_R) {
+            if (try self.messageGateFwdBlas(
+                h_fp32,
+                m_fp32,
+                down_w_bf16,
+                forget_w_bf16,
+                gain_w_bf16,
+                g_lat_fp32,
+                out_fp32,
+                T,
+                D,
+                R,
+                eps,
+                stream,
+            )) {
+                return;
+            }
+        }
 
         {
             var p_h = h_fp32;
@@ -826,6 +1122,28 @@ pub const MoeLossKernels = struct {
     ) Error!void {
         if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
         if (T == 0) return;
+
+        if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and R >= MSG_GATE_BLAS_MIN_R) {
+            if (try self.messageGateBwdBlas(
+                h_fp32,
+                m_fp32,
+                g_lat_fp32,
+                down_w_bf16,
+                forget_w_bf16,
+                gain_w_bf16,
+                d_out_fp32,
+                d_g_lat_scratch_fp32,
+                d_h_fp32,
+                d_m_fp32,
+                T,
+                D,
+                R,
+                eps,
+                stream,
+            )) {
+                return;
+            }
+        }
 
         {
             var p_h = h_fp32;
