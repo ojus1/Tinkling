@@ -82,7 +82,7 @@ Measured live via `zig build bench-64k -Doptimize=ReleaseFast` on RX 7900 XTX (`
 | Tier-0 Double-Buffered Checkpoint Staging (`2 x 288 MiB`) | RX 7900 XTX VRAM | `0.563 GiB` (`576.0 MiB`) | Allocated |
 | Static 64K Workspace `VramArena` (reused via scoped reset across Attn / MoE / CE — **0 runtime `hipMalloc`**) | RX 7900 XTX VRAM | `2.500 GiB` (`2,560 MiB`; HWM `2,456.00 MiB`) | Allocated |
 | `hipBLASLt` Workspace + HIP Runtime Overhead | RX 7900 XTX VRAM | `~0.352 GiB` | Allocated |
-| **Measured Peak VRAM (`hipMemGetInfo`)** | **RX 7900 XTX VRAM** | **`20.145 GiB / 23.984 GiB` (`3.84 GiB` free)** | **PASS (`< 22.5 GiB`)** |
+| **Measured Peak VRAM (`hipMemGetInfo`)** | **RX 7900 XTX VRAM** | **`20.263 GiB / 23.984 GiB` (`3.72 GiB` free)** | **PASS (`< 22.5 GiB`)** |
 | Tier-1 Activation Checkpoint Pool (`48 x 288 MiB`) | Pinned DDR4 Host RAM (`hipHostMalloc`) | `13.500 GiB` | Allocated |
 | 64K Hybrid KV Cache (Inference — Stock `P=3` vs VarLoop Shared KV) | RX 7900 XTX VRAM | `2.160 GiB` (Stock) / `1.082 GiB` (`-49.9%` Shared) | Verified |
 
@@ -90,47 +90,54 @@ Measured live via `zig build bench-64k -Doptimize=ReleaseFast` on RX 7900 XTX (`
 
 | Metric | Real Measured Value |
 | :--- | :--- |
-| `288 MiB` Checkpoint Offload (D2H, `copy_stream`) | `22.06 ms` (**`13.69 GB/s`**) |
-| `288 MiB` Checkpoint Prefetch (H2D, `copy_stream`) | `21.88 ms` (**`13.80 GB/s`**) |
-| Solo Compute (`64K` SWA-1024 Fwd on `compute_stream`) | `229.16 ms` |
-| Solo Round-Trip DMA (`576 MiB` D2H+H2D on `copy_stream`) | `44.08 ms` |
-| Overlapped Concurrent Wall-Clock (`compute_stream` + `copy_stream`) | `229.86 ms` |
-| **PCIe 3.0 Async Overlap Ratio** | **`98.4%` (`0.984`) — only `0.70 ms` exposed DMA overhead** |
+| `288 MiB` Checkpoint Offload (D2H, `copy_stream`) | `22.30 ms` (**`13.54 GB/s`**) |
+| `288 MiB` Checkpoint Prefetch (H2D, `copy_stream`) | `22.75 ms` (**`13.27 GB/s`**) |
+| Solo Compute (`64K` SWA-1024 Fwd on `compute_stream`) | `78.36 ms` |
+| Solo Round-Trip DMA (`576 MiB` D2H+H2D on `copy_stream`) | `45.28 ms` |
+| Overlapped Concurrent Wall-Clock (`compute_stream` + `copy_stream`) | `77.73 ms` |
+| **PCIe 3.0 Async Overlap Ratio** | **`100.0%` (`1.000`) — `0.00 ms` exposed DMA overhead** |
 
-### 5.3 Real `gfx1100` 64K (`T = 65,536`) Kernel & Sublayer Timings
+### 5.3 Real `gfx1100` 64K (`T = 65,536`) Kernel & Sublayer Timings (After RDNA3 `v_wmma_f32_16x16x16_bf16` Upgrade)
 
-| Kernel / Sublayer (`T = 65,536`, `D = 2304`, `H_q = 24`, `H_kv = 8`, `D_h = 128`) | Forward (ms) | Backward (ms) | Total (ms) | Notes / Effective Throughput |
+| Kernel / Sublayer (`T = 65,536`, `D = 2304`, `H_q = 24`, `H_kv = 8`, `D_h = 128`) | Forward (ms) | Backward (ms) | Total (ms) | Speedup vs Scalar / Throughput |
 | :--- | ---: | ---: | ---: | :--- |
-| **SWA-1024 FlashAttention-2 (Stock, `pin=0`)** | `454.02` | `1,077.01` | **`1,531.03`** | Fused low-rank `d_rel=16`, `rel_extent=1024`, `sink` |
-| **SWA-1024 FlashAttention-2 (ELM `pin=20`)** | — | — | **`1,808.93`** | `+18.2%` vs stock; O(1) middle-tile skip |
-| **SWA-1024 FlashAttention-2 (CSPD `pin=256`)** | — | — | **`2,011.00`** | `+31.3%` vs stock; O(1) middle-tile skip |
-| **Global Full Causal FlashAttention-2 (`T=65,536`)** | `7,448.53` | `24,067.00` | **`31,515.53`** | `3.54 TFLOP/s` fwd (scalar FMA Wave32; fused `d_rel=16` + `sink`) |
-| **Attention Linear + Ops (QKV/O/Gate/Rel/Sink + L2Clip + sconv)** | — | — | **`163.53`** | `hipBLASLt` BF16 WMMA + `attn_ops.hip` |
-| **NVFP4 Dequant (16 experts, `w13 + w2`)** | `1.345` | — | **`1.345`** | `189.4 GB/s` BF16 output |
+| **SWA-1024 FlashAttention-2 (Stock, `pin=0`)** | `119.39` | `281.34` | **`400.73`** | **3.82× faster** (was `1,531.03 ms`) |
+| **SWA-1024 FlashAttention-2 (ELM `pin=20`)** | — | — | **`456.15`** | **3.97× faster** (was `1,808.93 ms`) |
+| **SWA-1024 FlashAttention-2 (CSPD `pin=256`)** | — | — | **`450.47`** | **4.46× faster** (was `2,011.00 ms`) |
+| **Global Full Causal FlashAttention-2 (`T=65,536`)** | `971.43` | `3,888.80` | **`4,860.24`** | **6.48× faster** (`27.16 TFLOP/s` fwd, **7.67×** fwd / **6.19×** bwd) |
+| **Attention Linear + Ops (QKV/O/Gate/Rel/Sink + L2Clip + sconv)** | — | — | **`165.14`** | `hipBLASLt` BF16 WMMA + `attn_ops.hip` |
+| **NVFP4 Dequant (16 experts, `w13 + w2`)** | `1.348` | — | **`1.348`** | `189.0 GB/s` BF16 output |
 | **MXFP8 Dequant (16 experts, `w13 + w2`)** | `1.432` | — | **`1.432`** | `177.9 GB/s` BF16 output |
-| **MoE-128 Chunk-16 NVFP4 (all 8 chunks, Top-8, `4096 tok/exp`)** | `132.29` | `238.78` | **`371.08`** | **`63.11 eff. TFLOP/s`** fwd incl. dequant+router+gather/scatter+SwiGLU |
-| **MoE-128 Chunk-16 MXFP8 (all 8 chunks, Top-8, `4096 tok/exp`)** | `132.72` | `240.24` | **`372.96`** | Bwd includes full chunk activation recomputation |
-| **Block AttnRes (`N_blocks=2, Q=1`)** | — | — | **`13.83`** | Depth-wise RMSNorm + softmax |
-| **Rank-64 Loop MessageGate (1 gate)** | — | — | **`258.70`** | 2-pass fused kernel (`16 MiB` `[T, 64]` scratch) |
-| **Chunked Softcap-30 CE (`chunk=1024`, 64 chunks, `V=201,024`)** | — | — | **`6,469.88`** | `101.09 ms/chunk` (`hipBLASLt` + fused CE + `dH` GEMM; finite NLL `10.653`) |
-| **Muon Optimizer (5x Newton-Schulz, `K=256 x 2304`)** | — | — | **`1.593`** | GPU-resident soft-prompt update |
-| **ELM Memory Retrieve (`4096 x 2304` cosine similarity)** | `28.95` (iGPU) | `2.24` (AVX2) | — | Intel UHD 630 Vulkan (`active=true`, zero PCIe copy) vs AVX2 CPU |
+| **MoE-128 Chunk-16 NVFP4 (all 8 chunks, Top-8, `4096 tok/exp`)** | `133.33` | `238.89` | **`372.21`** | **`62.62 eff. TFLOP/s`** fwd incl. dequant+router+gather/scatter+SwiGLU |
+| **MoE-128 Chunk-16 MXFP8 (all 8 chunks, Top-8, `4096 tok/exp`)** | `132.70` | `239.41` | **`372.11`** | Bwd includes full chunk activation recomputation |
+| **Block AttnRes (`N_blocks=2, Q=1`)** | — | — | **`13.82`** | Depth-wise RMSNorm + softmax |
+| **Rank-64 Loop MessageGate (1 gate)** | — | — | **`267.43`** | 2-pass fused kernel (`16 MiB` `[T, 64]` scratch) |
+| **Chunked Softcap-30 CE (`chunk=1024`, 64 chunks, `V=201,024`)** | — | — | **`6,504.33`** | `101.63 ms/chunk` (`hipBLASLt` + fused CE + `dH` GEMM; finite NLL `10.653`) |
+| **Muon Optimizer (5x Newton-Schulz, `K=256 x 2304`)** | — | — | **`1.602`** | GPU-resident soft-prompt update |
+| **ELM Memory Retrieve (`4096 x 2304` cosine similarity)** | `29.70` (iGPU) | `2.60` (AVX2) | — | Intel UHD 630 Vulkan (`active=true`, zero PCIe copy) vs AVX2 CPU |
 
 ### 5.4 Per-Layer Totals & Projected Full 64K Training Step Time
 
-| Layer / Configuration | Measured / Projected Time | Throughput |
-| :--- | ---: | :--- |
-| **SWA-1024 + NVFP4 MoE Layer** (Fwd + Bwd @ 64K) | `2,093.29 ms / layer` | — |
-| **Global Causal + NVFP4 MoE Layer** (Fwd + Bwd @ 64K) | `32,077.79 ms / layer` | — |
-| **SWA-1024 + MXFP8 MoE Layer** (Fwd + Bwd @ 64K) | `2,095.18 ms / layer` | — |
-| **Global Causal + MXFP8 MoE Layer** (Fwd + Bwd @ 64K) | `32,079.68 ms / layer` | — |
-| **Full 64K Step — Inkling-2-Mini (`P=3`, 48 passes: 37 SWA+NV, 7 Glob+NV, 3 SWA+MX, 1 Glob+MX + 96 MsgGates + 64K CE + Muon + 48x DMA)** | **`371.70 s / step`** | **`176 tok/s`** |
-| **Full 64K Step — VarLoop (`P=1`, 24 passes: 17 SWA+NV, 3 Glob+NV, 3 SWA+MX, 1 Glob+MX + 64K CE + Muon + 24x DMA)** | **`176.67 s / step`** | **`371 tok/s`** |
+| Layer / Configuration | Measured / Projected Time | Throughput | Speedup vs Scalar |
+| :--- | ---: | :--- | ---: |
+| **SWA-1024 + NVFP4 MoE Layer** (Fwd + Bwd @ 64K) | `965.72 ms / layer` | — | **2.17×** |
+| **Global Causal + NVFP4 MoE Layer** (Fwd + Bwd @ 64K) | `5,425.23 ms / layer` | — | **5.91×** |
+| **SWA-1024 + MXFP8 MoE Layer** (Fwd + Bwd @ 64K) | `965.62 ms / layer` | — | **2.17×** |
+| **Global Causal + MXFP8 MoE Layer** (Fwd + Bwd @ 64K) | `5,425.13 ms / layer` | — | **5.91×** |
+| **Full 64K Step — Inkling-2-Mini (`P=3`, 48 passes)** | **`114.21 s / step`** | **`574 tok/s`** | **3.25×** (was `371.70 s`) |
+| **Full 64K Step — VarLoop (`P=1`, 24 passes)** | **`47.52 s / step`** | **`1,379 tok/s`** | **3.72×** (was `176.67 s`) |
 
 ---
 
-## 6. Bottleneck Analysis & Future Optimization Notes
+## 6. Bottleneck Analysis & Next Optimization Targets
 
-1. **VRAM Headroom & PCIe Overlap Are Solved:** At `T = 65,536`, total peak VRAM with the full `16.73 GiB` resident quantized weight pool and static `2.50 GiB` workspace is **`20.145 GiB`** (`3.84 GiB` below the `23.984 GiB` ceiling), and `TierCache` hides **`98.4%`** of the `48 x 288 MiB` PCIe 3.0 x16 checkpoint traffic.
-2. **Primary Compute Bottleneck (Global FlashAttention-2):** The 8 Global Causal FlashAttention-2 passes account for `252.1 s` (**`67.8%`** of the `371.7 s` `P=3` step time) because `kernels/flash_attn_inkling.hip` currently uses Wave32 scalar FMA (`3.54 TFLOP/s`) rather than RDNA3 matrix intrinsics (`__builtin_amdgcn_wmma_f32_16x16x16_bf16`). Replacing the inner `QK^T` and `PV` tile loops with WMMA (targeting ~30–40 TFLOP/s, comparable to `hipBLASLt`'s `99.25 TFLOP/s`) would reduce Global 64K attention by **~8–10×** and bring a full 64K `P=3` step down to **~120–145 s** (and further converting `MessageGate` projections to `hipBLASLt` GEMMs would trim another `~24 s`).
-3. **Heterogeneous iGPU Sweet Spot:** Intel UHD 630 Vulkan 1.4 (`0x8086:0x9bc5`) works cleanly with zero PCIe copy and `1.19e-7` accuracy vs AVX2 CPU; for small/medium ELM pools (`N <= 4096`), AVX2 CPU (`2.24 ms`) beats single-shot Vulkan dispatch overhead (`28.95 ms`), making persistent mapped Vulkan buffers or larger pools (`N >= 16K`) the optimal threshold for iGPU offload.
+1. **VRAM Headroom & PCIe Overlap Are Solved:** At `T = 65,536`, total peak VRAM with the full `16.73 GiB` resident quantized weight pool and static `2.50 GiB` workspace is **`20.263 GiB`** (`3.72 GiB` free), and `TierCache` hides **`100.0%`** of the `48 x 288 MiB` PCIe 3.0 x16 checkpoint traffic (`0.00 ms` exposed).
+2. **RDNA3 `v_wmma_f32_16x16x16_bf16` FlashAttention-2 Impact:** Upgrading `kernels/flash_attn_inkling.hip` to Wave32 hardware BF16 WMMA + `Bc=64` fwd + transposed LDS (`sV_T`/`sQ_T`/`sdO_T`/`sK_T`) + register-resident `Q`/`dO`/`K` + hardware `exp2f` + reverse causal scheduling accelerated Global 64K FlashAttention-2 by **6.48×** (`31.52 s -> 4.86 s`, hitting `27.16 TFLOP/s` fwd) and cut full 64K training time by **3.25×** (`P=3`: `371.7 s -> 114.2 s`) / **3.72×** (`P=1`: `176.7 s -> 47.5 s`).
+3. **Remaining Top Compute Breakdown at `P=3` (`114.2 s`):**
+   - `8` Global FA2 passes: `38.9 s` (`34%`)
+   - `96` Rank-64 `MessageGate` calls: `25.7 s` (`22%`) — next easiest win! Replacing the fused scalar `MessageGate` projections with `hipBLASLt` BF16 WMMA GEMMs (`[65536, 4608] x [4608, 64]` + `[65536, 64] x [64, 2304]`) drops `267 ms -> ~20 ms` (**saves ~23 s → `P=3` drops under `91 s`!**).
+   - `48` MoE-128 Chunk-16 layers: `17.9 s` (`16%`, already `62.6 TFLOP/s`!)
+   - `40` SWA-1024 FA2 passes: `16.0 s` (`14%`)
+   - `48` Attn Linear+Ops: `7.9 s` (`7%`)
+   - `64K` Chunked Softcap-30 CE: `6.5 s` (`6%`)
+4. **Heterogeneous iGPU Sweet Spot:** Intel UHD 630 Vulkan 1.4 (`0x8086:0x9bc5`) works cleanly with zero PCIe copy and `1.19e-7` accuracy vs AVX2 CPU; for small/medium ELM pools (`N <= 4096`), AVX2 CPU (`2.60 ms`) beats single-shot Vulkan dispatch overhead (`29.70 ms`), making persistent mapped Vulkan buffers or larger pools (`N >= 16K`) the optimal threshold for iGPU offload.

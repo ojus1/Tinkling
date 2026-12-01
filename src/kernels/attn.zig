@@ -903,7 +903,7 @@ pub const AttnKernels = struct {
             @ptrCast(&a_pp),
             @ptrCast(&a_sc),
         };
-        const q_blocks = ceilDiv(cfg.T, 32);
+        const q_blocks = ceilDiv(cfg.T, 128);
         try self.hip_ctx.launchKernel(self.fn_fa_fwd, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -994,7 +994,7 @@ pub const AttnKernels = struct {
                 @ptrCast(&a_pp),
                 @ptrCast(&a_sc),
             };
-            const k_blocks = ceilDiv(cfg.T, 32);
+            const k_blocks = ceilDiv(cfg.T, 128);
             try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv, .{ k_blocks, cfg.H_kv, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
 
@@ -1044,7 +1044,7 @@ pub const AttnKernels = struct {
                 @ptrCast(&a_pp),
                 @ptrCast(&a_sc),
             };
-            const q_blocks = ceilDiv(cfg.T, 32);
+            const q_blocks = ceilDiv(cfg.T, 128);
             try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
     }
