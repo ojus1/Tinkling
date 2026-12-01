@@ -1,0 +1,446 @@
+const std = @import("std");
+const rocm = @import("rocm");
+const kernels_attn = @import("kernels_attn");
+const kernels_moe = @import("kernels_moe");
+const hetero = @import("hetero");
+const model = @import("model");
+
+test "1. config.json parsing (Inkling-2-Mini + TML-d24-varloop-research + LoopCD validation)" {
+    const alloc = std.testing.allocator;
+
+    // Parse real docs/config.json
+    const cfg = try model.ModelConfig.fromJsonFile(alloc, "docs/config.json");
+    try std.testing.expectEqual(@as(u32, 2304), cfg.hidden_size);
+    try std.testing.expectEqual(@as(u32, 24), cfg.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 201024), cfg.vocab_size);
+    try std.testing.expectEqual(@as(u32, 200058), cfg.unpadded_vocab_size);
+    try std.testing.expectEqual(@as(u32, 24), cfg.num_attention_heads);
+    try std.testing.expectEqual(@as(u32, 8), cfg.num_key_value_heads);
+    try std.testing.expectEqual(@as(u32, 128), cfg.head_dim);
+    try std.testing.expectEqual(@as(u32, 16), cfg.d_rel);
+    try std.testing.expectEqual(@as(u32, 1024), cfg.rel_extent);
+    try std.testing.expectEqual(@as(u32, 1024), cfg.sliding_window_size);
+    try std.testing.expectEqual(@as(u32, 128), cfg.n_routed_experts);
+    try std.testing.expectEqual(@as(u32, 8), cfg.num_experts_per_tok);
+    try std.testing.expectEqual(@as(u32, 1152), cfg.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 6), cfg.loop_config.core_start);
+    try std.testing.expectEqual(@as(u32, 18), cfg.loop_config.core_end);
+    try std.testing.expectEqual(@as(u32, 3), cfg.loop_config.num_passes);
+    try std.testing.expectEqual(@as(u32, 64), cfg.loop_config.gate_rank);
+    try std.testing.expect(!cfg.loop_config.is_varloop);
+
+    // 24 physical -> 48 logical visits (8 global + 40 SWA)
+    try std.testing.expectEqual(@as(u32, 48), cfg.numLayerVisits(null));
+    try std.testing.expectEqual(@as(u32, 8), cfg.numGlobalLogicalLayers(null));
+    try std.testing.expectEqual(@as(u32, 40), cfg.numLocalLogicalLayers(null));
+    try std.testing.expect(cfg.isGlobalLayer(5));
+    try std.testing.expect(cfg.isGlobalLayer(11));
+    try std.testing.expect(cfg.isGlobalLayer(17));
+    try std.testing.expect(cfg.isGlobalLayer(23));
+    try std.testing.expect(cfg.isLocalLayer(0));
+    try std.testing.expect(cfg.isLocalLayer(6));
+
+    // Fixed-loop model rejects num_passes != 3 and loop_share_cache=true
+    try std.testing.expectError(model.config.LoopValidationError.FixedLoopModel, cfg.validateLoopOverride(2, null, null, false));
+    try std.testing.expectError(model.config.LoopValidationError.FixedLoopModel, cfg.validateLoopOverride(null, true, null, false));
+
+    // TML-d24-varloop-research (is_varloop=true, dynamic 1..5 passes, shared KV)
+    const varloop = model.ModelConfig.varloopResearch(2, true);
+    try std.testing.expect(varloop.loop_config.is_varloop);
+    try std.testing.expectEqual(@as(u32, 36), varloop.numLayerVisits(2));
+    try std.testing.expectEqual(@as(u32, 24), varloop.kvCacheLayerCount(2, true));
+    try std.testing.expectEqual(@as(u32, 72), varloop.numLayerVisits(5));
+    try std.testing.expectEqual(@as(u32, 24), varloop.kvCacheLayerCount(5, true));
+    try varloop.validateLoopOverride(2, true, .{ .enabled = true, .mode = .hidden, .alpha = 0.35, .contrast_pass = 1 }, false);
+    try varloop.validateLoopOverride(4, true, .{ .enabled = true, .mode = .logits, .alpha = 0.25, .contrast_pass = 1, .adaptive_margin = true, .omega_max = 0.8, .apc_beta = 0.1 }, false);
+    try std.testing.expectError(
+        model.config.LoopValidationError.UnsupportedAdaptiveHidden,
+        varloop.validateLoopOverride(3, true, .{ .enabled = true, .mode = .hidden, .adaptive_margin = true, .contrast_pass = 1 }, false),
+    );
+
+    // Verify 64K KV Cache VRAM sizing (stock ~2.16 GiB vs varloop shared ~1.08 GiB)
+    const kv_stock_64k = model.HybridKvCache.estimateVramBytes(cfg, 65536, 3, false);
+    const kv_shared_64k = model.HybridKvCache.estimateVramBytes(varloop, 65536, 3, true);
+    const gib: f64 = 1024.0 * 1024.0 * 1024.0;
+    std.debug.print("[test-model] 64K KV VRAM: stock={d:.3} GiB, varloop_shared={d:.3} GiB\n", .{
+        @as(f64, @floatFromInt(kv_stock_64k)) / gib,
+        @as(f64, @floatFromInt(kv_shared_64k)) / gib,
+    });
+    try std.testing.expect(kv_stock_64k > 2_250_000_000 and kv_stock_64k < 2_400_000_000);
+    try std.testing.expect(kv_shared_64k > 1_100_000_000 and kv_shared_64k < 1_200_000_000);
+}
+
+test "2. safetensors zero-copy mmap parser & CPU/GPU placement streaming" {
+    const alloc = std.testing.allocator;
+    const tmp_path = "/tmp/test_inkling_model_hetero.safetensors";
+    defer {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    }
+
+    var embed_vals = [_]u16{ rocm.f32ToBf16(1.25), rocm.f32ToBf16(-0.5), rocm.f32ToBf16(2.0), rocm.f32ToBf16(0.75) };
+    var gate_vals = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
+    var nvfp4_vals = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0 };
+    var vis_vals = [_]u16{ 0x3F80, 0x3F80 };
+
+    const specs = [_]model.safetensors.WriteTensorSpec{
+        .{ .name = "model.llm.embed.weight", .dtype = .BF16, .shape = &.{ 2, 2 }, .bytes = std.mem.sliceAsBytes(&embed_vals) },
+        .{ .name = "model.llm.layers.0.mlp.gate.bias", .dtype = .F32, .shape = &.{4}, .bytes = std.mem.sliceAsBytes(&gate_vals) },
+        .{ .name = "model.llm.layers.0.mlp.experts.w13_weight", .dtype = .U8, .shape = &.{ 1, 1, 8 }, .bytes = &nvfp4_vals },
+        .{ .name = "model.visual.backbone.ln_pre.weight", .dtype = .BF16, .shape = &.{2}, .bytes = std.mem.sliceAsBytes(&vis_vals) },
+    };
+    try model.safetensors.writeSafetensorsFile(alloc, tmp_path, &specs);
+
+    var col = try model.SafetensorsCollection.openFile(alloc, tmp_path);
+    defer col.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), col.count());
+
+    const emb_view = col.get("model.llm.embed.weight").?;
+    try std.testing.expectEqual(model.safetensors.DType.BF16, emb_view.meta.dtype);
+    try std.testing.expectEqualSlices(u16, &embed_vals, emb_view.asSlice(u16));
+
+    const gate_view = col.get("model.llm.layers.0.mlp.gate.bias").?;
+    try std.testing.expectEqualSlices(f32, &gate_vals, gate_view.asSlice(f32));
+
+    const stats = try col.streamAll({}, struct {
+        fn cb(_: void, _: model.safetensors.TensorView, _: model.safetensors.TensorPlacement) !void {}
+    }.cb);
+    try std.testing.expectEqual(@as(usize, 1), stats.cpu_tensors);
+    try std.testing.expectEqual(@as(usize, 2), stats.gpu_tensors);
+    try std.testing.expectEqual(@as(usize, 1), stats.skipped_tensors);
+}
+
+test "3. AVX2 multithreaded CPU embed gather, soft-prompt init & mean key" {
+    const alloc = std.testing.allocator;
+    const V: usize = 256;
+    const D: usize = 256;
+    var embed = try hetero.CpuEmbedTable.initSynthetic(alloc, V, D, 42, 1e-6);
+    defer embed.deinit();
+
+    const T: usize = 96;
+    const tokens = try alloc.alloc(u32, T);
+    defer alloc.free(tokens);
+    for (0..T) |i| tokens[i] = @intCast((i * 17 + 3) % V);
+
+    const out_st = try alloc.alloc(u16, T * D);
+    defer alloc.free(out_st);
+    const out_mt = try alloc.alloc(u16, T * D);
+    defer alloc.free(out_mt);
+
+    embed.gatherToBf16(tokens, out_st, true, 1);
+    embed.gatherToBf16(tokens, out_mt, true, 4);
+    try std.testing.expectEqualSlices(u16, out_st, out_mt);
+
+    // Verify RMSNorm unit variance on row 0
+    var sum_sq: f64 = 0.0;
+    for (0..D) |d| {
+        const f = hetero.cpu_embed.bf16ToF32(out_mt[d]);
+        sum_sq += @as(f64, f) * @as(f64, f);
+    }
+    const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(D)));
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), rms, 0.02);
+
+    // ELM input init & CSPD vocab init
+    const sp_elm = try alloc.alloc(f32, 20 * D);
+    defer alloc.free(sp_elm);
+    embed.initSoftPromptFromTokens(tokens, sp_elm, 20, true);
+
+    const sp_cspd = try alloc.alloc(f32, 16 * D);
+    defer alloc.free(sp_cspd);
+    embed.initSoftPromptFromVocab(sp_cspd, 16, 99, true);
+
+    const key = try alloc.alloc(f32, D);
+    defer alloc.free(key);
+    const scratch = try alloc.alloc(f32, D);
+    defer alloc.free(scratch);
+    embed.computeMeanEmbeddingKey(tokens, key, true, scratch);
+    const self_sim = hetero.cpu_embed.cosineSimilarityAvx2(key, key);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), self_sim, 1e-4);
+}
+
+test "4. Intel UHD 630 Vulkan 1.4 iGPU probe, batch cosine similarity & BF16->FP8 + fallback" {
+    const alloc = std.testing.allocator;
+
+    var igpu = hetero.IgpuVulkan.init(true);
+    defer igpu.deinit();
+
+    std.debug.print("[test-model] Vulkan iGPU available={} vendor=0x{x} device=0x{x} name=\"{s}\"\n", .{
+        igpu.available,
+        igpu.device_info.vendor_id,
+        igpu.device_info.device_id,
+        igpu.device_info.name(),
+    });
+    // This machine has Intel UHD Graphics 630 (vendorID == 0x8086)!
+    try std.testing.expect(igpu.available);
+    try std.testing.expectEqual(@as(u32, 0x8086), igpu.device_info.vendor_id);
+
+    // Batch cosine similarity on Intel UHD 630 vs AVX2 CPU
+    const num_keys: usize = 128;
+    const dim: usize = 256;
+    const query = try alloc.alloc(f32, dim);
+    defer alloc.free(query);
+    const keys = try alloc.alloc(f32, num_keys * dim);
+    defer alloc.free(keys);
+    const scores_igpu = try alloc.alloc(f32, num_keys);
+    defer alloc.free(scores_igpu);
+    const scores_cpu = try alloc.alloc(f32, num_keys);
+    defer alloc.free(scores_cpu);
+
+    var prng = std.Random.DefaultPrng.init(1234);
+    const rng = prng.random();
+    for (query) |*q| q.* = rng.float(f32) * 2.0 - 1.0;
+    for (keys) |*k| k.* = rng.float(f32) * 2.0 - 1.0;
+    // Plant exact match at index 73
+    @memcpy(keys[73 * dim .. 74 * dim], query);
+
+    const ran_on_igpu = igpu.batchCosineSimilarity(query, keys, num_keys, dim, scores_igpu);
+    try std.testing.expect(ran_on_igpu);
+
+    var igpu_off = hetero.IgpuVulkan.init(false);
+    defer igpu_off.deinit();
+    const ran_fallback = igpu_off.batchCosineSimilarity(query, keys, num_keys, dim, scores_cpu);
+    try std.testing.expect(!ran_fallback);
+
+    var max_diff: f32 = 0.0;
+    for (0..num_keys) |i| {
+        const diff = @abs(scores_igpu[i] - scores_cpu[i]);
+        if (diff > max_diff) max_diff = diff;
+    }
+    std.debug.print("[test-model] Intel UHD 630 cosine max_diff vs AVX2 CPU = {e:.3}, planted[73]={d:.6}\n", .{ max_diff, scores_igpu[73] });
+    try std.testing.expect(max_diff < 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), scores_igpu[73], 1e-4);
+
+    // BF16 -> FP8 E4M3 compression on Intel UHD 630 vs CPU
+    const n_elems: usize = 1024;
+    const src_bf16 = try alloc.alloc(u16, n_elems);
+    defer alloc.free(src_bf16);
+    const dst_igpu = try alloc.alloc(u8, n_elems);
+    defer alloc.free(dst_igpu);
+    const dst_cpu = try alloc.alloc(u8, n_elems);
+    defer alloc.free(dst_cpu);
+    for (src_bf16) |*b| b.* = hetero.cpu_embed.f32ToBf16((rng.float(f32) * 2.0 - 1.0) * 10.0);
+
+    var scale_igpu: f32 = 0.0;
+    var scale_cpu: f32 = 0.0;
+    try std.testing.expect(igpu.compressBf16ToFp8E4M3(src_bf16, dst_igpu, &scale_igpu));
+    try std.testing.expect(!igpu_off.compressBf16ToFp8E4M3(src_bf16, dst_cpu, &scale_cpu));
+    try std.testing.expectEqualSlices(u8, dst_cpu, dst_igpu);
+}
+
+test "5. ELM + CSPD modular memory pool (Tier-1 RAM, Tier-2 disk, iGPU retrieve, compose)" {
+    const alloc = std.testing.allocator;
+    const mem_dir = "/tmp/test_inkling_elm_pool";
+    const D: u32 = 256;
+
+    var igpu = hetero.IgpuVulkan.init(true);
+    defer igpu.deinit();
+
+    var pool = try hetero.ElmMemoryPool.init(alloc, D, mem_dir, &igpu);
+    defer pool.deinit();
+
+    const p1 = try alloc.alloc(f32, 4 * D);
+    defer alloc.free(p1);
+    @memset(p1, 1.0);
+    const p2 = try alloc.alloc(f32, 6 * D);
+    defer alloc.free(p2);
+    @memset(p2, -2.0);
+
+    const k1 = try alloc.alloc(f32, D);
+    defer alloc.free(k1);
+    @memset(k1, 0.0);
+    k1[0] = 1.0;
+    const k2 = try alloc.alloc(f32, D);
+    defer alloc.free(k2);
+    @memset(k2, 0.0);
+    k2[1] = 1.0;
+
+    try pool.put("mem_math", 4, p1, k1, null, 0, "{\"domain\":\"math\"}", true);
+    try pool.put("mem_code", 6, p2, k2, null, 0, "{\"domain\":\"code\"}", true);
+
+    var used_igpu = false;
+    const hits = try pool.retrieve(alloc, k2, 2, &used_igpu);
+    defer alloc.free(hits);
+    try std.testing.expect(used_igpu);
+    try std.testing.expectEqualStrings("mem_code", hits[0].id);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), hits[0].score, 1e-4);
+
+    // Zero-training CSPD concatenation compose([mem_math, mem_code]) -> [10, D]
+    var composed = try pool.compose(alloc, &.{ "mem_math", "mem_code" });
+    defer composed.deinit();
+    try std.testing.expectEqual(@as(u32, 10), composed.total_tokens);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), composed.data[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), composed.data[4 * D], 1e-6);
+
+    // Reload from Tier-2 disk into a fresh pool
+    var pool2 = try hetero.ElmMemoryPool.init(alloc, D, mem_dir, null);
+    defer pool2.deinit();
+    const loaded = try pool2.loadAllFromDisk();
+    try std.testing.expect(loaded >= 2);
+    try std.testing.expect(pool2.get("mem_math") != null);
+    try std.testing.expect(pool2.get("mem_code") != null);
+}
+
+test "6. End-to-end RX 7900 XTX synthetic Inkling-2: forwardBackward + AdamW/Muon + sample + LoopCD + varloop" {
+    const alloc = std.testing.allocator;
+
+    // Micro Inkling-2-Mini (D=256, L=6 -> 10 logical visits, E=8, top_k=2, varloop=true for pass tests)
+    var cfg = model.ModelConfig.syntheticMicro();
+    cfg.loop_config.is_varloop = true;
+
+    const eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, true, null);
+    defer eng.deinit();
+
+    const tokens = [_]u32{ 5, 12, 33, 47, 88, 19, 101, 42, 7, 15, 64, 99 };
+    const targets = [_]i32{ 12, 33, 47, 88, 19, 101, 42, 7, 15, 64, 99, 2 };
+
+    // A) ELM Soft Prompt (K=8, AdamW, pinned_prefix_swa=true) -> verify loss strictly decreases!
+    var sp_elm = try eng.createSoftPrompt("elm_test", .{
+        .mode = .elm,
+        .num_tokens = 8,
+        .optimizer = .adamw,
+        .pinned_prefix_swa = true,
+        .init_strategy = .input_embed,
+        .learning_rate = 5e-2,
+    }, &tokens, 77);
+    defer sp_elm.deinit();
+
+    var loss0: f32 = 0.0;
+    var loss_last: f32 = 0.0;
+    for (0..4) |step| {
+        var fb = try eng.forwardBackward(&tokens, &targets, null, .cross_entropy, null, &sp_elm, 3);
+        defer fb.deinit();
+        try std.testing.expect(std.math.isFinite(fb.loss));
+        try std.testing.expect(fb.grad_norm > 0.0);
+        try std.testing.expect(fb.tier_cache_bytes_offloaded > 0);
+        try std.testing.expect(fb.tier_cache_bytes_prefetched > 0);
+        if (step == 0) loss0 = fb.loss;
+        loss_last = fb.loss;
+
+        const opt = try eng.optimStep(&sp_elm, null, null);
+        std.debug.print("[test-model] ELM-AdamW step {d}: loss={d:.4} grad_norm={d:.4} param_norm={d:.4}\n", .{
+            opt.step, fb.loss, opt.grad_norm, opt.param_norm,
+        });
+    }
+    try std.testing.expect(loss_last < loss0);
+
+    // B) CSPD Soft Prompt (K=16, Muon 5x Newton-Schulz) + DR-GRPO RL loss!
+    var sp_cspd = try eng.createSoftPrompt("cspd_test", .{
+        .mode = .cspd,
+        .num_tokens = 16,
+        .optimizer = .muon,
+        .pinned_prefix_swa = false,
+        .init_strategy = .vocab_sample,
+        .learning_rate = 5e-2,
+    }, null, 88);
+    defer sp_cspd.deinit();
+
+    const adv = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    var fb_rl = try eng.forwardBackward(&tokens, &targets, null, .dr_grpo, .{ .advantages = &adv }, &sp_cspd, 3);
+    defer fb_rl.deinit();
+    try std.testing.expect(std.math.isFinite(fb_rl.loss));
+    try std.testing.expect(fb_rl.grad_norm > 0.0);
+    const opt_muon = try eng.optimStep(&sp_cspd, null, .muon);
+    std.debug.print("[test-model] CSPD-Muon DR-GRPO step {d}: loss={d:.4} grad_norm={d:.4} param_norm={d:.4}\n", .{
+        opt_muon.step, fb_rl.loss, opt_muon.grad_norm, opt_muon.param_norm,
+    });
+
+    // C) Sampling: standard P=3, Varloop P=2 + shared KV + LoopCD-Hidden, and LoopCD-Logits (adaptive + APC)
+    var s_base = try eng.sample(tokens[0..6], .{
+        .max_tokens = 6,
+        .temperature = 0.0,
+        .num_passes = 3,
+        .loop_share_cache = false,
+        .loopcd = .{ .enabled = false },
+    }, &sp_elm, null);
+    defer s_base.deinit();
+    try std.testing.expect(s_base.tokens.len >= 1);
+    try std.testing.expect(!s_base.loopcd_applied);
+
+    var s_hidden = try eng.sample(tokens[0..6], .{
+        .max_tokens = 6,
+        .temperature = 0.0,
+        .num_passes = 2,
+        .loop_share_cache = true,
+        .loopcd = .{ .enabled = true, .mode = .hidden, .alpha = 0.35, .contrast_pass = 1 },
+    }, &sp_elm, null);
+    defer s_hidden.deinit();
+    try std.testing.expect(s_hidden.tokens.len >= 1);
+    try std.testing.expect(s_hidden.loopcd_applied);
+    try std.testing.expect(s_hidden.loop_share_cache);
+    try std.testing.expectEqual(@as(u32, 2), s_hidden.active_passes);
+
+    var s_logits = try eng.sample(tokens[0..6], .{
+        .max_tokens = 6,
+        .temperature = 0.7,
+        .seed = 42,
+        .num_passes = 3,
+        .loop_share_cache = true,
+        .loopcd = .{
+            .enabled = true,
+            .mode = .logits,
+            .alpha = 0.25,
+            .contrast_pass = 1,
+            .adaptive_margin = true,
+            .omega_max = 0.8,
+            .apc_beta = 0.1,
+        },
+    }, &sp_elm, null);
+    defer s_logits.deinit();
+    try std.testing.expect(s_logits.tokens.len >= 1);
+    try std.testing.expect(s_logits.loopcd_applied);
+    for (s_logits.logprobs) |lp| {
+        try std.testing.expect(std.math.isFinite(lp) and lp <= 0.0);
+    }
+
+    std.debug.print("[test-model] Sample OK: base={d} toks, varloop+LoopCD-Hidden={d} toks, LoopCD-Logits={d} toks\n", .{
+        s_base.tokens.len,
+        s_hidden.tokens.len,
+        s_logits.tokens.len,
+    });
+}
+
+test "7. HybridKvCache prefix snapshot rewind & SoftPromptState clone" {
+    const alloc = std.testing.allocator;
+    const cfg = model.ModelConfig.syntheticMicro();
+
+    var hip = try rocm.Hip.init();
+    defer hip.deinit();
+    try hip.initDevice(0);
+    const stream = try hip.streamCreate(rocm.hip.hipStreamNonBlocking);
+    defer hip.streamDestroy(stream) catch {};
+
+    // HybridKvCache prefix snapshot & rewind
+    var kvc = try model.HybridKvCache.init(alloc, &hip, cfg, 128, 3, false);
+    defer kvc.deinit();
+    try std.testing.expectEqual(@as(usize, 10), kvc.kv_slots.len);
+    try std.testing.expectEqual(@as(usize, 10), kvc.conv_slots.len);
+
+    kvc.seq_len = 8; // Simulate 8-token soft prompt prefilled
+    try kvc.savePrefixSnapshot(stream);
+    kvc.seq_len = 42; // Simulate rollout generation
+    try kvc.restorePrefixSnapshot(stream);
+    try std.testing.expectEqual(@as(u32, 8), kvc.seq_len);
+
+    // Varloop shared-KV mode collapses KV slots to 6 physical layers while keeping 10 per-visit SConv slots!
+    var kvc_shared = try model.HybridKvCache.init(alloc, &hip, cfg, 128, 3, true);
+    defer kvc_shared.deinit();
+    try std.testing.expectEqual(@as(usize, 6), kvc_shared.kv_slots.len);
+    try std.testing.expectEqual(@as(usize, 10), kvc_shared.conv_slots.len);
+
+    // SoftPromptState upload/clone/download round-trip
+    var sp = try model.SoftPromptState.init(alloc, &hip, "sp_src", .{ .num_tokens = 8 }, cfg.hidden_size);
+    defer sp.deinit();
+    const init_vals = try alloc.alloc(f32, sp.numElements());
+    defer alloc.free(init_vals);
+    for (init_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 17)) * 0.1;
+    try sp.uploadFromHost(init_vals, stream);
+
+    var sp_copy = try sp.clone("sp_dst", stream);
+    defer sp_copy.deinit();
+    const out_vals = try alloc.alloc(f32, sp_copy.numElements());
+    defer alloc.free(out_vals);
+    try sp_copy.downloadToHost(out_vals, stream);
+    try std.testing.expectEqualSlices(f32, init_vals, out_vals);
+}
+

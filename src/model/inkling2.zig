@@ -1,0 +1,3215 @@
+const std = @import("std");
+const rocm = @import("rocm");
+const kernels_attn = @import("kernels_attn");
+const kernels_moe = @import("kernels_moe");
+const hetero = @import("hetero");
+
+const config = @import("config.zig");
+const safetensors = @import("safetensors.zig");
+const soft_prompt_mod = @import("soft_prompt.zig");
+const kv_cache_mod = @import("kv_cache.zig");
+
+pub const ModelConfig = config.ModelConfig;
+pub const SoftPromptConfig = config.SoftPromptConfig;
+pub const SoftPromptState = soft_prompt_mod.SoftPromptState;
+pub const HybridKvCache = kv_cache_mod.HybridKvCache;
+pub const LoopCDConfig = config.LoopCDConfig;
+pub const LossFnType = kernels_moe.LossFnType;
+
+// Tiny self-contained HIP helper kernels for residual ops, block-state slices, sink transpose,
+// LoopCD hidden extrapolation, and soft-prompt gradient accumulation (compiles via hipRTC, cached).
+const HELPER_KERNELS_SRC =
+    \\typedef unsigned short u16;
+    \\typedef unsigned int u32;
+    \\typedef unsigned long long u64;
+    \\
+    \\__device__ __forceinline__ float bf16_to_f32(u16 b) {
+    \\    return __uint_as_float(((u32)b) << 16);
+    \\}
+    \\__device__ __forceinline__ u16 f32_to_bf16(float f) {
+    \\    u32 u = __float_as_uint(f);
+    \\    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u16)((u >> 16) | 0x0040u);
+    \\    u32 lsb = (u >> 16) & 1u;
+    \\    return (u16)((u + 0x7FFFu + lsb) >> 16);
+    \\}
+    \\
+    \\extern "C" __global__ void add_f32_inplace(float* __restrict__ a, const float* __restrict__ b, u64 n) {
+    \\    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < n) a[i] += b[i];
+    \\}
+    \\
+    \\extern "C" __global__ void add_bf16_to_f32(float* __restrict__ dst, const u16* __restrict__ src, u64 n) {
+    \\    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < n) dst[i] += bf16_to_f32(src[i]);
+    \\}
+    \\
+    \\extern "C" __global__ void add_f32_and_bf16_to_f32(float* __restrict__ out, const float* __restrict__ a, const u16* __restrict__ b, u64 n) {
+    \\    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < n) out[i] = a[i] + bf16_to_f32(b[i]);
+    \\}
+    \\
+    \\extern "C" __global__ void add_bf16_inplace(u16* __restrict__ a, const u16* __restrict__ b, u64 n) {
+    \\    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < n) a[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+    \\}
+    \\
+    \\// Append `vec[T, D]` FP32 into `blocks[T, max_blocks, D]` at slot `slot_idx`.
+    \\// `packed_blocks[T, cur_blocks, D]` is compacted on the fly when stride == cur_blocks.
+    \\extern "C" __global__ void pack_block_states(
+    \\    const float* __restrict__ src_blocks, // [T, old_n, D] (nullable if old_n==0)
+    \\    const float* __restrict__ new_vec,    // [T, D]
+    \\    float* __restrict__ dst_blocks,       // [T, old_n + 1, D]
+    \\    u32 T, u32 old_n, u32 D
+    \\) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u32 new_n = old_n + 1u;
+    \\    u64 total = (u64)T * new_n * D;
+    \\    if (idx >= total) return;
+    \\    u32 d = (u32)(idx % D);
+    \\    u64 tmp = idx / D;
+    \\    u32 b = (u32)(tmp % new_n);
+    \\    u32 t = (u32)(tmp / new_n);
+    \\    if (b < old_n) {
+    \\        dst_blocks[idx] = src_blocks[((u64)t * old_n + b) * D + d];
+    \\    } else {
+    \\        dst_blocks[idx] = new_vec[(u64)t * D + d];
+    \\    }
+    \\}
+    \\
+    \\// Slice `[T, src_n, D]` -> `[T, slice_n, D]` starting at block offset `start_b`.
+    \\extern "C" __global__ void slice_block_states(
+    \\    const float* __restrict__ src,
+    \\    float* __restrict__ dst,
+    \\    u32 T, u32 src_n, u32 start_b, u32 slice_n, u32 D
+    \\) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u64 total = (u64)T * slice_n * D;
+    \\    if (idx >= total) return;
+    \\    u32 d = (u32)(idx % D);
+    \\    u64 tmp = idx / D;
+    \\    u32 b = (u32)(tmp % slice_n);
+    \\    u32 t = (u32)(tmp / slice_n);
+    \\    dst[idx] = src[((u64)t * src_n + (start_b + b)) * D + d];
+    \\}
+    \\
+    \\// Add `d_slice[T, slice_n, D]` back into `d_dst[T, dst_n, D]` at block offset `start_b`.
+    \\extern "C" __global__ void add_block_slice_grad(
+    \\    const float* __restrict__ d_slice,
+    \\    float* __restrict__ d_dst,
+    \\    u32 T, u32 dst_n, u32 start_b, u32 slice_n, u32 D
+    \\) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u64 total = (u64)T * slice_n * D;
+    \\    if (idx >= total) return;
+    \\    u32 d = (u32)(idx % D);
+    \\    u64 tmp = idx / D;
+    \\    u32 b = (u32)(tmp % slice_n);
+    \\    u32 t = (u32)(tmp / slice_n);
+    \\    d_dst[((u64)t * dst_n + (start_b + b)) * D + d] += d_slice[idx];
+    \\}
+    \\
+    \\// Extract query slice `q_idx` from `[T, Q, D]` FP32 -> `[T, D]` FP32
+    \\extern "C" __global__ void extract_q_slice(
+    \\    const float* __restrict__ src, float* __restrict__ dst,
+    \\    u32 T, u32 Q, u32 q_idx, u32 D
+    \\) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u64 total = (u64)T * D;
+    \\    if (idx >= total) return;
+    \\    u32 t = (u32)(idx / D);
+    \\    u32 d = (u32)(idx % D);
+    \\    dst[idx] = src[((u64)t * Q + q_idx) * D + d];
+    \\}
+    \\
+    \\// Insert `[T, D]` FP32 into `[T, Q, D]` FP32 at `q_idx`
+    \\extern "C" __global__ void insert_q_slice(
+    \\    const float* __restrict__ src, float* __restrict__ dst,
+    \\    u32 T, u32 Q, u32 q_idx, u32 D
+    \\) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u64 total = (u64)T * D;
+    \\    if (idx >= total) return;
+    \\    u32 t = (u32)(idx / D);
+    \\    u32 d = (u32)(idx % D);
+    \\    dst[((u64)t * Q + q_idx) * D + d] = src[idx];
+    \\}
+    \\
+    \\// Transpose `[T, H]` FP32 -> `[H, T]` FP32 (for attention sinks)
+    \\extern "C" __global__ void transpose_th_to_ht(const float* __restrict__ src, float* __restrict__ dst, u32 T, u32 H) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u64 total = (u64)T * H;
+    \\    if (idx >= total) return;
+    \\    u32 t = (u32)(idx / H);
+    \\    u32 h = (u32)(idx % H);
+    \\    dst[(u64)h * T + t] = src[idx];
+    \\}
+    \\
+    \\// Transpose `[H, T]` FP32 -> `[T, H]` BF16 (for backward d_sink -> sink_proj backward)
+    \\extern "C" __global__ void transpose_ht_to_th_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 T, u32 H) {
+    \\    u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    u64 total = (u64)T * H;
+    \\    if (idx >= total) return;
+    \\    u32 t = (u32)(idx / H);
+    \\    u32 h = (u32)(idx % H);
+    \\    dst[idx] = f32_to_bf16(src[(u64)h * T + t]);
+    \\}
+    \\
+    \\// LoopCD-Hidden extrapolation: dst = expert + alpha * (expert - amateur)
+    \\extern "C" __global__ void loopcd_extrapolate_f32(
+    \\    float* __restrict__ dst,
+    \\    const float* __restrict__ expert,
+    \\    const float* __restrict__ amateur,
+    \\    float alpha,
+    \\    u64 n
+    \\) {
+    \\    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < n) {
+    \\        float e = expert[i];
+    \\        float a = amateur[i];
+    \\        dst[i] = e + alpha * (e - a);
+    \\    }
+    \\}
+    \\
+    \\// Pack `[T, D]` FP32 -> BF16 while replacing rows `[0..K)` with FP32 soft prompt `P[K, D]`
+    \\extern "C" __global__ void splice_soft_prompt_bf16(
+    \\    const float* __restrict__ sp_f32,
+    \\    u16* __restrict__ hidden_bf16,
+    \\    u64 k_elems
+    \\) {
+    \\    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (i < k_elems) hidden_bf16[i] = f32_to_bf16(sp_f32[i]);
+    \\}
+;
+
+const HelperKernels = struct {
+    hip_ctx: *const rocm.Hip,
+    mod: rocm.hip.hipModule_t,
+    fn_add_f32_inplace: rocm.hip.hipFunction_t,
+    fn_add_bf16_to_f32: rocm.hip.hipFunction_t,
+    fn_add_f32_and_bf16_to_f32: rocm.hip.hipFunction_t,
+    fn_add_bf16_inplace: rocm.hip.hipFunction_t,
+    fn_pack_block_states: rocm.hip.hipFunction_t,
+    fn_slice_block_states: rocm.hip.hipFunction_t,
+    fn_add_block_slice_grad: rocm.hip.hipFunction_t,
+    fn_extract_q_slice: rocm.hip.hipFunction_t,
+    fn_insert_q_slice: rocm.hip.hipFunction_t,
+    fn_transpose_th_to_ht: rocm.hip.hipFunction_t,
+    fn_transpose_ht_to_th_bf16: rocm.hip.hipFunction_t,
+    fn_loopcd_extrapolate_f32: rocm.hip.hipFunction_t,
+    fn_splice_soft_prompt_bf16: rocm.hip.hipFunction_t,
+
+    fn init(hip_ctx: *const rocm.Hip, rtc: *const rocm.HipRtc, allocator: std.mem.Allocator) !HelperKernels {
+        const mod = try rtc.compileAndLoad(hip_ctx, allocator, HELPER_KERNELS_SRC, "inkling2_helpers.hip", &.{});
+        errdefer hip_ctx.moduleUnload(mod) catch {};
+        return .{
+            .hip_ctx = hip_ctx,
+            .mod = mod,
+            .fn_add_f32_inplace = try hip_ctx.moduleGetFunction(mod, "add_f32_inplace"),
+            .fn_add_bf16_to_f32 = try hip_ctx.moduleGetFunction(mod, "add_bf16_to_f32"),
+            .fn_add_f32_and_bf16_to_f32 = try hip_ctx.moduleGetFunction(mod, "add_f32_and_bf16_to_f32"),
+            .fn_add_bf16_inplace = try hip_ctx.moduleGetFunction(mod, "add_bf16_inplace"),
+            .fn_pack_block_states = try hip_ctx.moduleGetFunction(mod, "pack_block_states"),
+            .fn_slice_block_states = try hip_ctx.moduleGetFunction(mod, "slice_block_states"),
+            .fn_add_block_slice_grad = try hip_ctx.moduleGetFunction(mod, "add_block_slice_grad"),
+            .fn_extract_q_slice = try hip_ctx.moduleGetFunction(mod, "extract_q_slice"),
+            .fn_insert_q_slice = try hip_ctx.moduleGetFunction(mod, "insert_q_slice"),
+            .fn_transpose_th_to_ht = try hip_ctx.moduleGetFunction(mod, "transpose_th_to_ht"),
+            .fn_transpose_ht_to_th_bf16 = try hip_ctx.moduleGetFunction(mod, "transpose_ht_to_th_bf16"),
+            .fn_loopcd_extrapolate_f32 = try hip_ctx.moduleGetFunction(mod, "loopcd_extrapolate_f32"),
+            .fn_splice_soft_prompt_bf16 = try hip_ctx.moduleGetFunction(mod, "splice_soft_prompt_bf16"),
+        };
+    }
+
+    fn deinit(self: *HelperKernels) void {
+        self.hip_ctx.moduleUnload(self.mod) catch {};
+    }
+
+    inline fn grid1d(n: u64) u32 {
+        return @intCast((n + 255) / 256);
+    }
+
+    fn addF32Inplace(self: *const HelperKernels, a: ?*anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
+        if (n == 0) return;
+        var p_a = a;
+        var p_b = b;
+        var p_n = n;
+        var params = [_]?*anyopaque{ @ptrCast(&p_a), @ptrCast(&p_b), @ptrCast(&p_n) };
+        try self.hip_ctx.launchKernel(self.fn_add_f32_inplace, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn addBf16ToF32(self: *const HelperKernels, dst: ?*anyopaque, src: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
+        if (n == 0) return;
+        var p_d = dst;
+        var p_s = src;
+        var p_n = n;
+        var params = [_]?*anyopaque{ @ptrCast(&p_d), @ptrCast(&p_s), @ptrCast(&p_n) };
+        try self.hip_ctx.launchKernel(self.fn_add_bf16_to_f32, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn addF32AndBf16ToF32(self: *const HelperKernels, out: ?*anyopaque, a: ?*const anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
+        if (n == 0) return;
+        var p_o = out;
+        var p_a = a;
+        var p_b = b;
+        var p_n = n;
+        var params = [_]?*anyopaque{ @ptrCast(&p_o), @ptrCast(&p_a), @ptrCast(&p_b), @ptrCast(&p_n) };
+        try self.hip_ctx.launchKernel(self.fn_add_f32_and_bf16_to_f32, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn addBf16Inplace(self: *const HelperKernels, a: ?*anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
+        if (n == 0) return;
+        var p_a = a;
+        var p_b = b;
+        var p_n = n;
+        var params = [_]?*anyopaque{ @ptrCast(&p_a), @ptrCast(&p_b), @ptrCast(&p_n) };
+        try self.hip_ctx.launchKernel(self.fn_add_bf16_inplace, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn packBlockStates(self: *const HelperKernels, src_blocks: ?*const anyopaque, new_vec: ?*const anyopaque, dst_blocks: ?*anyopaque, T: u32, old_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * (old_n + 1) * D;
+        if (total == 0) return;
+        var p_s = src_blocks;
+        var p_v = new_vec;
+        var p_d = dst_blocks;
+        var a_t = T;
+        var a_o = old_n;
+        var a_d = D;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_v), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_o), @ptrCast(&a_d) };
+        try self.hip_ctx.launchKernel(self.fn_pack_block_states, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn sliceBlockStates(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, src_n: u32, start_b: u32, slice_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * slice_n * D;
+        if (total == 0) return;
+        var p_s = src;
+        var p_d = dst;
+        var a_t = T;
+        var a_sn = src_n;
+        var a_sb = start_b;
+        var a_ln = slice_n;
+        var a_d = D;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_sn), @ptrCast(&a_sb), @ptrCast(&a_ln), @ptrCast(&a_d) };
+        try self.hip_ctx.launchKernel(self.fn_slice_block_states, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn addBlockSliceGrad(self: *const HelperKernels, d_slice: ?*const anyopaque, d_dst: ?*anyopaque, T: u32, dst_n: u32, start_b: u32, slice_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * slice_n * D;
+        if (total == 0) return;
+        var p_s = d_slice;
+        var p_d = d_dst;
+        var a_t = T;
+        var a_dn = dst_n;
+        var a_sb = start_b;
+        var a_ln = slice_n;
+        var a_d = D;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_dn), @ptrCast(&a_sb), @ptrCast(&a_ln), @ptrCast(&a_d) };
+        try self.hip_ctx.launchKernel(self.fn_add_block_slice_grad, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn extractQSlice(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, Q: u32, q_idx: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * D;
+        if (total == 0) return;
+        var p_s = src;
+        var p_d = dst;
+        var a_t = T;
+        var a_q = Q;
+        var a_qi = q_idx;
+        var a_d = D;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_q), @ptrCast(&a_qi), @ptrCast(&a_d) };
+        try self.hip_ctx.launchKernel(self.fn_extract_q_slice, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn insertQSlice(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, Q: u32, q_idx: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * D;
+        if (total == 0) return;
+        var p_s = src;
+        var p_d = dst;
+        var a_t = T;
+        var a_q = Q;
+        var a_qi = q_idx;
+        var a_d = D;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_q), @ptrCast(&a_qi), @ptrCast(&a_d) };
+        try self.hip_ctx.launchKernel(self.fn_insert_q_slice, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn transposeTHtoHT(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, H: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * H;
+        if (total == 0) return;
+        var p_s = src;
+        var p_d = dst;
+        var a_t = T;
+        var a_h = H;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_h) };
+        try self.hip_ctx.launchKernel(self.fn_transpose_th_to_ht, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn transposeHTtoTHBf16(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, H: u32, stream: rocm.hip.hipStream_t) !void {
+        const total = @as(u64, T) * H;
+        if (total == 0) return;
+        var p_s = src;
+        var p_d = dst;
+        var a_t = T;
+        var a_h = H;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_d), @ptrCast(&a_t), @ptrCast(&a_h) };
+        try self.hip_ctx.launchKernel(self.fn_transpose_ht_to_th_bf16, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn loopcdExtrapolateF32(self: *const HelperKernels, dst: ?*anyopaque, expert: ?*const anyopaque, amateur: ?*const anyopaque, alpha: f32, n: u64, stream: rocm.hip.hipStream_t) !void {
+        if (n == 0) return;
+        var p_d = dst;
+        var p_e = expert;
+        var p_a = amateur;
+        var a_al = alpha;
+        var a_n = n;
+        var params = [_]?*anyopaque{ @ptrCast(&p_d), @ptrCast(&p_e), @ptrCast(&p_a), @ptrCast(&a_al), @ptrCast(&a_n) };
+        try self.hip_ctx.launchKernel(self.fn_loopcd_extrapolate_f32, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn spliceSoftPromptBf16(self: *const HelperKernels, sp_f32: ?*const anyopaque, hidden_bf16: ?*anyopaque, k_elems: u64, stream: rocm.hip.hipStream_t) !void {
+        if (k_elems == 0) return;
+        var p_s = sp_f32;
+        var p_h = hidden_bf16;
+        var a_k = k_elems;
+        var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_h), @ptrCast(&a_k) };
+        try self.hip_ctx.launchKernel(self.fn_splice_soft_prompt_bf16, .{ grid1d(k_elems), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+};
+
+pub const ExpertFormat = enum {
+    bf16,
+    nvfp4,
+    mxfp8,
+};
+
+pub const MessageGateWeights = struct {
+    /// `[R, 2*D]` BF16
+    down_w: ?*anyopaque = null,
+    /// `[D, R]` BF16
+    forget_w: ?*anyopaque = null,
+    /// `[D, R]` BF16
+    gain_w: ?*anyopaque = null,
+};
+
+pub const LayerWeights = struct {
+    is_local: bool,
+    is_loop: bool,
+    expert_format: ExpertFormat = .bf16,
+
+    // Block AttnRes queries (FP32)
+    /// `[1, D]` for sliding layers, `[3, D]` for global layers (null for layer 0)
+    attn_query_f32: ?*anyopaque = null,
+    /// `[1, D]` FP32
+    mlp_query_f32: ?*anyopaque = null,
+
+    // Input RMSNorm weights (BF16 `[D]`)
+    attn_norm_w: ?*anyopaque = null, // sliding layers
+    q_input_norm_w: ?*anyopaque = null, // global layers
+    k_input_norm_w: ?*anyopaque = null, // global layers
+    v_input_norm_w: ?*anyopaque = null, // global layers
+    mlp_norm_w: ?*anyopaque = null,
+
+    // Attention projections (BF16 row-major `[out, in]`)
+    wq: ?*anyopaque = null, // [H_q * D_h, D]
+    wk: ?*anyopaque = null, // [H_kv * D_h, D]
+    wv: ?*anyopaque = null, // [H_kv * D_h, D]
+    wo: ?*anyopaque = null, // [D, H_q * D_h]
+    gate_attn: ?*anyopaque = null, // [H_q * D_h, D]
+    sink_proj: ?*anyopaque = null, // [H_q, D]
+    wr: ?*anyopaque = null, // [H_q * d_rel, D]
+    rel_proj: ?*anyopaque = null, // [d_rel, rel_extent] BF16
+
+    // L2Clip scales (BF16)
+    q_l2_scale: ?*anyopaque = null, // [H_q, D_h]
+    rel_l2_scale: ?*anyopaque = null, // [H_q, d_rel]
+
+    // Short Convolutions (BF16)
+    k_sconv_w: ?*anyopaque = null, // sliding: [H_kv*D_h, K]; global: static_w [K, H_kv*D_h]
+    k_sconv_dyn_proj: ?*anyopaque = null, // global only: [H_kv * K, D]
+    v_sconv_w: ?*anyopaque = null,
+    v_sconv_dyn_proj: ?*anyopaque = null,
+    attn_sconv_w: ?*anyopaque = null, // [D, K]
+    mlp_sconv_w: ?*anyopaque = null, // [D, K]
+
+    // MoE Router (BF16 weight `[E, D]` + FP32 bias `[E]`)
+    router_w: ?*anyopaque = null,
+    router_bias_f32: ?*anyopaque = null,
+
+    // MoE Experts: either BF16 (`w13_bf16 [E, 2*I, D]`, `w2_bf16 [E, D, I]`) or quantized NVFP4/MXFP8
+    w13_data: ?*anyopaque = null,
+    w13_scales: ?*anyopaque = null,
+    w13_amax: ?*anyopaque = null,
+    w2_data: ?*anyopaque = null,
+    w2_scales: ?*anyopaque = null,
+    w2_amax: ?*anyopaque = null,
+
+    // Loop Controllers (only populated when `is_loop == true`: Q, K, V, MLP)
+    controllers: [4]MessageGateWeights = @splat(.{}),
+};
+
+pub const ModelWeights = struct {
+    allocator: std.mem.Allocator,
+    hip_ctx: *const rocm.Hip,
+    cfg: ModelConfig,
+    layers: []LayerWeights,
+    /// Cross-pass MessageAttentionResidual queries `[core_len, 4, D]` FP32.
+    cross_pass_queries_f32: ?*anyopaque = null,
+    /// Final BlockAttnRes query `[1, D]` FP32.
+    final_query_f32: ?*anyopaque = null,
+    /// Final RMSNorm weight `[D]` BF16.
+    final_norm_w: ?*anyopaque = null,
+    /// Unembed / LM head weight `[unpadded_vocab_size, D]` BF16.
+    lm_head_w: ?*anyopaque = null,
+    /// Tracks all GPU allocations owned by `ModelWeights` for clean teardown.
+    owned_allocs: std.ArrayList(?*anyopaque) = .empty,
+    total_vram_bytes: usize = 0,
+
+    fn allocGpu(self: *ModelWeights, bytes: usize) !?*anyopaque {
+        const req = @max(bytes, 256);
+        const ptr = try self.hip_ctx.malloc(req);
+        try self.owned_allocs.append(self.allocator, ptr);
+        self.total_vram_bytes += req;
+        return ptr;
+    }
+
+    fn uploadBf16Random(self: *ModelWeights, rng: std.Random, elems: usize, scale: f32) !?*anyopaque {
+        const host = try self.allocator.alloc(u16, elems);
+        defer self.allocator.free(host);
+        for (host) |*x| {
+            const v = (rng.float(f32) * 2.0 - 1.0) * scale;
+            x.* = rocm.f32ToBf16(v);
+        }
+        const ptr = try self.allocGpu(elems * @sizeOf(u16));
+        try self.hip_ctx.memcpyHtoD(ptr, std.mem.sliceAsBytes(host));
+        return ptr;
+    }
+
+    fn uploadBf16Const(self: *ModelWeights, elems: usize, val: f32) !?*anyopaque {
+        const host = try self.allocator.alloc(u16, elems);
+        defer self.allocator.free(host);
+        @memset(host, rocm.f32ToBf16(val));
+        const ptr = try self.allocGpu(elems * @sizeOf(u16));
+        try self.hip_ctx.memcpyHtoD(ptr, std.mem.sliceAsBytes(host));
+        return ptr;
+    }
+
+    fn uploadF32Const(self: *ModelWeights, elems: usize, val: f32) !?*anyopaque {
+        const host = try self.allocator.alloc(f32, elems);
+        defer self.allocator.free(host);
+        @memset(host, val);
+        const ptr = try self.allocGpu(elems * @sizeOf(f32));
+        try self.hip_ctx.memcpyHtoD(ptr, std.mem.sliceAsBytes(host));
+        return ptr;
+    }
+
+    pub fn initSynthetic(allocator: std.mem.Allocator, hip_ctx: *const rocm.Hip, cfg: ModelConfig, seed: u64) !ModelWeights {
+        const layers = try allocator.alloc(LayerWeights, cfg.num_hidden_layers);
+        errdefer allocator.free(layers);
+
+        var self = ModelWeights{
+            .allocator = allocator,
+            .hip_ctx = hip_ctx,
+            .cfg = cfg,
+            .layers = layers,
+        };
+        errdefer self.deinit();
+
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+
+        const D: usize = cfg.hidden_size;
+        const I: usize = cfg.intermediate_size;
+        const E: usize = cfg.n_routed_experts;
+        const K_conv: usize = cfg.sconv_kernel_size;
+        const R: usize = cfg.loop_config.gate_rank;
+        const d_rel: usize = cfg.d_rel;
+        const w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D))) * 0.5;
+
+        for (0..cfg.num_hidden_layers) |l_usize| {
+            const l: u32 = @intCast(l_usize);
+            const is_local = cfg.isLocalLayer(l);
+            const is_loop = cfg.isLoopLayer(l);
+            const H_q: usize = cfg.numHeads(l);
+            const H_kv: usize = cfg.numKvHeads(l);
+            const D_h: usize = cfg.headDim(l);
+            const rel_ext: usize = cfg.relExtentForLayer(l);
+
+            var lw = LayerWeights{
+                .is_local = is_local,
+                .is_loop = is_loop,
+                .expert_format = .bf16,
+            };
+
+            if (l > 0) {
+                const nq: usize = if (is_local) 1 else 3;
+                lw.attn_query_f32 = try self.uploadF32Const(nq * D, 0.0);
+            }
+            lw.mlp_query_f32 = try self.uploadF32Const(D, 0.0);
+
+            if (is_local) {
+                lw.attn_norm_w = try self.uploadBf16Const(D, 1.0);
+            } else {
+                lw.q_input_norm_w = try self.uploadBf16Const(D, 1.0);
+                lw.k_input_norm_w = try self.uploadBf16Const(D, 1.0);
+                lw.v_input_norm_w = try self.uploadBf16Const(D, 1.0);
+            }
+            lw.mlp_norm_w = try self.uploadBf16Const(D, 1.0);
+
+            lw.wq = try self.uploadBf16Random(rng, H_q * D_h * D, w_scale);
+            lw.wk = try self.uploadBf16Random(rng, H_kv * D_h * D, w_scale);
+            lw.wv = try self.uploadBf16Random(rng, H_kv * D_h * D, w_scale);
+            lw.wo = try self.uploadBf16Random(rng, D * H_q * D_h, w_scale);
+            lw.gate_attn = try self.uploadBf16Random(rng, H_q * D_h * D, w_scale);
+            lw.sink_proj = try self.uploadBf16Random(rng, H_q * D, w_scale * 0.25);
+            lw.wr = try self.uploadBf16Random(rng, H_q * d_rel * D, w_scale);
+            lw.rel_proj = try self.uploadBf16Random(rng, d_rel * rel_ext, 0.02);
+
+            lw.q_l2_scale = try self.uploadBf16Const(H_q * D_h, 1.0);
+            lw.rel_l2_scale = try self.uploadBf16Const(H_q * d_rel, 1.0);
+
+            lw.k_sconv_w = try self.uploadBf16Const(K_conv * H_kv * D_h, 0.05);
+            lw.v_sconv_w = try self.uploadBf16Const(K_conv * H_kv * D_h, 0.05);
+            if (!is_local) {
+                lw.k_sconv_dyn_proj = try self.uploadBf16Random(rng, H_kv * K_conv * D, 0.01);
+                lw.v_sconv_dyn_proj = try self.uploadBf16Random(rng, H_kv * K_conv * D, 0.01);
+            }
+            lw.attn_sconv_w = try self.uploadBf16Const(D * K_conv, 0.05);
+            lw.mlp_sconv_w = try self.uploadBf16Const(D * K_conv, 0.05);
+
+            lw.router_w = try self.uploadBf16Random(rng, E * D, w_scale);
+            lw.router_bias_f32 = try self.uploadF32Const(E, 0.0);
+
+            lw.w13_data = try self.uploadBf16Random(rng, E * 2 * I * D, w_scale);
+            lw.w2_data = try self.uploadBf16Random(rng, E * D * I, w_scale);
+
+            if (is_loop) {
+                for (0..4) |ci| {
+                    lw.controllers[ci] = .{
+                        .down_w = try self.uploadBf16Random(rng, R * 2 * D, w_scale * 0.5),
+                        .forget_w = try self.uploadBf16Random(rng, D * R, w_scale * 0.25),
+                        .gain_w = try self.uploadBf16Random(rng, D * R, w_scale * 0.25),
+                    };
+                }
+            }
+
+            self.layers[l_usize] = lw;
+        }
+
+        const core_len: usize = cfg.loop_config.coreLayerCount();
+        self.cross_pass_queries_f32 = try self.uploadF32Const(@max(core_len, 1) * 4 * D, 0.0);
+        self.final_query_f32 = try self.uploadF32Const(D, 0.0);
+        self.final_norm_w = try self.uploadBf16Const(D, 1.0);
+        self.lm_head_w = try self.uploadBf16Random(rng, @as(usize, cfg.unpadded_vocab_size) * D, w_scale);
+
+        return self;
+    }
+
+    fn uploadRawBytes(self: *ModelWeights, bytes: []const u8) !?*anyopaque {
+        const ptr = try self.allocGpu(bytes.len);
+        if (bytes.len > 0) {
+            try self.hip_ctx.memcpyHtoD(ptr, bytes);
+        }
+        return ptr;
+    }
+
+    /// Stream model weights from a zero-copy `SafetensorsCollection` into RX 7900 XTX VRAM,
+    /// leaving `model.llm.embed.weight` in CPU RAM and skipping vision/MTP tensors.
+    pub fn loadFromSafetensors(
+        allocator: std.mem.Allocator,
+        hip_ctx: *const rocm.Hip,
+        cfg: ModelConfig,
+        col: *const safetensors.SafetensorsCollection,
+    ) !ModelWeights {
+        const layers = try allocator.alloc(LayerWeights, cfg.num_hidden_layers);
+        errdefer allocator.free(layers);
+        for (0..cfg.num_hidden_layers) |l| {
+            layers[l] = .{
+                .is_local = cfg.isLocalLayer(@intCast(l)),
+                .is_loop = cfg.isLoopLayer(@intCast(l)),
+            };
+        }
+
+        var self = ModelWeights{
+            .allocator = allocator,
+            .hip_ctx = hip_ctx,
+            .cfg = cfg,
+            .layers = layers,
+        };
+        errdefer self.deinit();
+
+        const D: usize = cfg.hidden_size;
+        const core_len: usize = cfg.loop_config.coreLayerCount();
+
+        // Interleave `middle_cycle_cross_pass_queries` + `middle_cycle_cross_pass_kv_queries`
+        // per verified SGLang layout: (Q_attn, Q_k, Q_v, Q_mlp) = (cpq[2c], cpkv[2c], cpkv[2c+1], cpq[2c+1]).
+        if (col.get("model.llm.middle_cycle_cross_pass_queries")) |cpq| {
+            if (col.get("model.llm.middle_cycle_cross_pass_kv_queries")) |cpkv| {
+                const cpq_f = cpq.asSlice(f32);
+                const cpkv_f = cpkv.asSlice(f32);
+                const packed_q = try allocator.alloc(f32, core_len * 4 * D);
+                defer allocator.free(packed_q);
+                for (0..core_len) |c| {
+                    @memcpy(packed_q[(c * 4 + 0) * D .. (c * 4 + 1) * D], cpq_f[(2 * c) * D .. (2 * c + 1) * D]);
+                    @memcpy(packed_q[(c * 4 + 1) * D .. (c * 4 + 2) * D], cpkv_f[(2 * c) * D .. (2 * c + 1) * D]);
+                    @memcpy(packed_q[(c * 4 + 2) * D .. (c * 4 + 3) * D], cpkv_f[(2 * c + 1) * D .. (2 * c + 2) * D]);
+                    @memcpy(packed_q[(c * 4 + 3) * D .. (c * 4 + 4) * D], cpq_f[(2 * c + 1) * D .. (2 * c + 2) * D]);
+                }
+                self.cross_pass_queries_f32 = try self.uploadRawBytes(std.mem.sliceAsBytes(packed_q));
+            }
+        }
+
+        const LoaderCtx = struct { mw: *ModelWeights };
+        _ = try col.streamAll(LoaderCtx{ .mw = &self }, struct {
+            fn onTensor(ctx: LoaderCtx, view: safetensors.TensorView, placement: safetensors.TensorPlacement) !void {
+                if (placement != .gpu_vram) return;
+                const name = view.meta.name;
+                if (std.mem.eql(u8, name, "model.llm.norm.weight")) {
+                    ctx.mw.final_norm_w = try ctx.mw.uploadRawBytes(view.bytes);
+                } else if (std.mem.eql(u8, name, "model.llm.unembed.weight")) {
+                    ctx.mw.lm_head_w = try ctx.mw.uploadRawBytes(view.bytes);
+                } else if (std.mem.eql(u8, name, "model.llm.attn_res.output_query")) {
+                    ctx.mw.final_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
+                } else if (std.mem.startsWith(u8, name, "model.llm.attn_res.attn_queries.")) {
+                    const idx = std.fmt.parseInt(usize, name["model.llm.attn_res.attn_queries.".len..], 10) catch return;
+                    if (idx < ctx.mw.layers.len) ctx.mw.layers[idx].attn_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
+                } else if (std.mem.startsWith(u8, name, "model.llm.attn_res.mlp_queries.")) {
+                    const idx = std.fmt.parseInt(usize, name["model.llm.attn_res.mlp_queries.".len..], 10) catch return;
+                    if (idx < ctx.mw.layers.len) ctx.mw.layers[idx].mlp_query_f32 = try ctx.mw.uploadRawBytes(view.bytes);
+                } else if (std.mem.startsWith(u8, name, "model.llm.layers.")) {
+                    const rest = name["model.llm.layers.".len..];
+                    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return;
+                    const idx = std.fmt.parseInt(usize, rest[0..dot], 10) catch return;
+                    if (idx >= ctx.mw.layers.len) return;
+                    const sub = rest[dot + 1 ..];
+                    const lw = &ctx.mw.layers[idx];
+                    if (std.mem.eql(u8, sub, "attn_norm.weight")) {
+                        lw.attn_norm_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "q_input_norm.weight")) {
+                        lw.q_input_norm_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "k_input_norm.weight")) {
+                        lw.k_input_norm_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "v_input_norm.weight")) {
+                        lw.v_input_norm_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp_norm.weight")) {
+                        lw.mlp_norm_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.wq_du.weight")) {
+                        lw.wq = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.wk_dv.weight")) {
+                        lw.wk = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.wv_dv.weight")) {
+                        lw.wv = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.wo_ud.weight")) {
+                        lw.wo = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.gate_attn.weight")) {
+                        lw.gate_attn = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.attn_sink_proj.weight")) {
+                        lw.sink_proj = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.wr_du.weight")) {
+                        lw.wr = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.rel_logits_proj.proj")) {
+                        lw.rel_proj = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.q_l2_clip.scale")) {
+                        lw.q_l2_scale = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.rel_l2_clip.scale")) {
+                        lw.rel_l2_scale = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.k_sconv.weight") or std.mem.eql(u8, sub, "attn.k_sconv.static_w")) {
+                        lw.k_sconv_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.k_sconv.weight_proj")) {
+                        lw.k_sconv_dyn_proj = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.v_sconv.weight") or std.mem.eql(u8, sub, "attn.v_sconv.static_w")) {
+                        lw.v_sconv_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn.v_sconv.weight_proj")) {
+                        lw.v_sconv_dyn_proj = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "attn_sconv.weight")) {
+                        lw.attn_sconv_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp_sconv.weight")) {
+                        lw.mlp_sconv_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.gate.weight")) {
+                        lw.router_w = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.gate.bias")) {
+                        lw.router_bias_f32 = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.experts.w13_weight")) {
+                        lw.w13_data = try ctx.mw.uploadRawBytes(view.bytes);
+                        lw.expert_format = switch (view.meta.dtype) {
+                            .U8 => .nvfp4,
+                            .F8_E4M3 => .mxfp8,
+                            else => .bf16,
+                        };
+                    } else if (std.mem.eql(u8, sub, "mlp.experts.w13_weight_scale")) {
+                        lw.w13_scales = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.experts.w13_weight_scale_2") or std.mem.eql(u8, sub, "mlp.experts.w13_weight_amax")) {
+                        lw.w13_amax = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.experts.w2_weight")) {
+                        lw.w2_data = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.experts.w2_weight_scale")) {
+                        lw.w2_scales = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.eql(u8, sub, "mlp.experts.w2_weight_scale_2") or std.mem.eql(u8, sub, "mlp.experts.w2_weight_amax")) {
+                        lw.w2_amax = try ctx.mw.uploadRawBytes(view.bytes);
+                    } else if (std.mem.startsWith(u8, sub, "controllers.")) {
+                        const crel = sub["controllers.".len..];
+                        const cdot = std.mem.indexOfScalar(u8, crel, '.') orelse return;
+                        const cname = crel[0..cdot];
+                        const cfield = crel[cdot + 1 ..];
+                        const ci: usize = if (std.mem.eql(u8, cname, "attn")) 0 else if (std.mem.eql(u8, cname, "k")) 1 else if (std.mem.eql(u8, cname, "v")) 2 else if (std.mem.eql(u8, cname, "mlp")) 3 else return;
+                        if (std.mem.eql(u8, cfield, "down_weight")) {
+                            lw.controllers[ci].down_w = try ctx.mw.uploadRawBytes(view.bytes);
+                        } else if (std.mem.eql(u8, cfield, "forget_weight")) {
+                            lw.controllers[ci].forget_w = try ctx.mw.uploadRawBytes(view.bytes);
+                        } else if (std.mem.eql(u8, cfield, "gain_weight")) {
+                            lw.controllers[ci].gain_w = try ctx.mw.uploadRawBytes(view.bytes);
+                        }
+                    }
+                }
+            }
+        }.onTensor);
+
+        return self;
+    }
+
+    pub fn deinit(self: *ModelWeights) void {
+        for (self.owned_allocs.items) |p| {
+            if (p != null) self.hip_ctx.free(p) catch {};
+        }
+        self.owned_allocs.deinit(self.allocator);
+        self.allocator.free(self.layers);
+    }
+};
+
+pub const RlLossInputs = struct {
+    old_logprobs: ?[]const f32 = null,
+    ref_logprobs: ?[]const f32 = null,
+    advantages: ?[]const f32 = null,
+    clip_low: f32 = 0.8,
+    clip_high: f32 = 1.2,
+    kl_beta: f32 = 0.0,
+};
+
+pub const ForwardBackwardResult = struct {
+    allocator: std.mem.Allocator,
+    loss: f32,
+    logprobs: []f32,
+    grad_norm: f32,
+    num_tokens: usize,
+    active_passes: u32,
+    tier_cache_bytes_offloaded: usize = 0,
+    tier_cache_bytes_prefetched: usize = 0,
+
+    pub fn deinit(self: *ForwardBackwardResult) void {
+        self.allocator.free(self.logprobs);
+    }
+};
+
+pub const OptimStepResult = struct {
+    step: u32,
+    grad_norm: f32,
+    param_norm: f32,
+    optimizer: config.OptimizerType,
+};
+
+pub const SamplingParams = struct {
+    max_tokens: u32 = 32,
+    temperature: f32 = 0.0,
+    top_p: f32 = 1.0,
+    top_k: u32 = 0,
+    seed: u64 = 42,
+    stop_token_id: ?u32 = null,
+    /// Optional per-request pass override (validated against `is_varloop`).
+    num_passes: ?u32 = null,
+    /// Optional per-request shared KV override (validated against `is_varloop`).
+    loop_share_cache: ?bool = null,
+    /// Optional LoopCD configuration.
+    loopcd: LoopCDConfig = .{},
+};
+
+pub const SampleResult = struct {
+    allocator: std.mem.Allocator,
+    tokens: []u32,
+    /// Guided behavior `log_softmax(z')` at sampled tokens (unbiased for Tinker off-policy RL!).
+    logprobs: []f32,
+    active_passes: u32,
+    loop_share_cache: bool,
+    loopcd_applied: bool,
+
+    pub fn deinit(self: *SampleResult) void {
+        self.allocator.free(self.tokens);
+        self.allocator.free(self.logprobs);
+    }
+};
+
+/// Full Inkling-2-Mini & TML-d24-varloop-research GPU + Heterogeneous CPU/iGPU Engine.
+pub const Inkling2Engine = struct {
+    allocator: std.mem.Allocator,
+    cfg: ModelConfig,
+
+    hip_ctx: rocm.Hip,
+    hiprtc: rocm.HipRtc,
+    blas: rocm.HipBlasLt,
+    attn: kernels_attn.AttnKernels,
+    moe: kernels_moe.MoeLossKernels,
+    helpers: HelperKernels,
+    compute_stream: rocm.hip.hipStream_t,
+
+    weights: ModelWeights,
+    embed: hetero.CpuEmbedTable,
+    igpu: hetero.IgpuVulkan,
+    memory_pool: hetero.ElmMemoryPool,
+
+    /// Reusable VRAM scratch arena (zero hipMalloc inside training/decode steps).
+    arena: rocm.VramArena,
+    /// Pinned host staging buffer for CPU AVX2 embedding gather -> async H2D.
+    pinned_embed_host: ?*anyopaque = null,
+    pinned_embed_cap_bytes: usize = 0,
+    /// Optional safetensors collection (kept open when loaded from disk for zero-copy CPU embed).
+    safetensors_col: ?safetensors.SafetensorsCollection = null,
+    /// Muon optimizer scratch buffer on GPU (lazily sized to max K x D).
+    muon_scratch: ?kernels_moe.MuonScratch = null,
+    /// Scalar GPU scratch buffer `[1]` float for AdamW grad-norm clipping.
+    norm_sq_gpu: ?*anyopaque = null,
+
+    pub fn initSynthetic(
+        allocator: std.mem.Allocator,
+        cfg: ModelConfig,
+        enable_igpu: bool,
+        memory_dir: ?[]const u8,
+    ) !*Inkling2Engine {
+        var eng = try allocator.create(Inkling2Engine);
+        errdefer allocator.destroy(eng);
+
+        var hip_ctx = try rocm.Hip.init();
+        errdefer hip_ctx.deinit();
+        try hip_ctx.initDevice(0);
+
+        var hiprtc = try rocm.HipRtc.init();
+        errdefer hiprtc.deinit();
+
+        var blas = try rocm.HipBlasLt.init(allocator, &hip_ctx, 32 * 1024 * 1024);
+        errdefer blas.deinit();
+
+        const compute_stream = try hip_ctx.streamCreate(rocm.hip.hipStreamNonBlocking);
+        errdefer hip_ctx.streamDestroy(compute_stream) catch {};
+
+        var attn = try kernels_attn.AttnKernels.init(&hip_ctx, &hiprtc, allocator);
+        errdefer attn.deinit();
+
+        var moe = try kernels_moe.MoeLossKernels.init(&hip_ctx, &hiprtc, allocator);
+        errdefer moe.deinit();
+
+        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, allocator);
+        errdefer helpers.deinit();
+
+        var weights = try ModelWeights.initSynthetic(allocator, &hip_ctx, cfg, 0x1337_C0DE);
+        errdefer weights.deinit();
+
+        var embed = try hetero.CpuEmbedTable.initSynthetic(allocator, cfg.vocab_size, cfg.hidden_size, 0xCAFE_BABE, cfg.rms_norm_eps);
+        errdefer embed.deinit();
+
+        var igpu = hetero.IgpuVulkan.init(enable_igpu);
+        errdefer igpu.deinit();
+
+        // 128 MiB deterministic scratch arena for micro/medium runs (expandable)
+        const arena_bytes: usize = if (cfg.hidden_size <= 512) 128 * 1024 * 1024 else 1536 * 1024 * 1024;
+        var arena = try rocm.VramArena.init(&hip_ctx, arena_bytes);
+        errdefer arena.deinit();
+
+        const norm_sq_gpu = try hip_ctx.malloc(256);
+        errdefer hip_ctx.free(norm_sq_gpu) catch {};
+
+        eng.* = .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .hip_ctx = hip_ctx,
+            .hiprtc = hiprtc,
+            .blas = blas,
+            .attn = attn,
+            .moe = moe,
+            .helpers = helpers,
+            .compute_stream = compute_stream,
+            .weights = weights,
+            .embed = embed,
+            .igpu = igpu,
+            .memory_pool = undefined,
+            .arena = arena,
+            .norm_sq_gpu = norm_sq_gpu,
+        };
+        // Fix up interior pointers after struct placement
+        eng.blas.hip_ctx = &eng.hip_ctx;
+        eng.attn.hip_ctx = &eng.hip_ctx;
+        eng.moe.hip = &eng.hip_ctx;
+        eng.helpers.hip_ctx = &eng.hip_ctx;
+        eng.weights.hip_ctx = &eng.hip_ctx;
+        eng.arena.hip_ctx = &eng.hip_ctx;
+
+        eng.memory_pool = try hetero.ElmMemoryPool.init(allocator, cfg.hidden_size, memory_dir, &eng.igpu);
+        _ = eng.memory_pool.loadAllFromDisk() catch 0;
+
+        return eng;
+    }
+
+    /// Initialize engine directly from a real HuggingFace Inkling-2-Mini or TML-d24-varloop-research
+    /// checkpoint directory (`config.json` + `*.safetensors`), keeping `embed.weight` in CPU RAM
+    /// and streaming all text-model GPU tensors into RX 7900 XTX VRAM.
+    pub fn initFromCheckpoint(
+        allocator: std.mem.Allocator,
+        model_dir: []const u8,
+        enable_igpu: bool,
+        memory_dir: ?[]const u8,
+    ) !*Inkling2Engine {
+        const cfg_path = try std.Io.Dir.path.join(allocator, &.{ model_dir, "config.json" });
+        defer allocator.free(cfg_path);
+        const cfg = try ModelConfig.fromJsonFile(allocator, cfg_path);
+
+        var col = try safetensors.SafetensorsCollection.openDir(allocator, model_dir);
+        errdefer col.deinit();
+
+        const embed_view = col.get("model.llm.embed.weight") orelse return error.MissingEmbedWeight;
+        const norm_view = col.get("model.llm.embed_norm.weight");
+        var embed = try hetero.CpuEmbedTable.initBorrowed(
+            allocator,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            embed_view.asSlice(u16),
+            if (norm_view) |nv| nv.asSlice(u16) else null,
+            cfg.rms_norm_eps,
+        );
+        errdefer embed.deinit();
+
+        var eng = try allocator.create(Inkling2Engine);
+        errdefer allocator.destroy(eng);
+
+        var hip_ctx = try rocm.Hip.init();
+        errdefer hip_ctx.deinit();
+        try hip_ctx.initDevice(0);
+
+        var hiprtc = try rocm.HipRtc.init();
+        errdefer hiprtc.deinit();
+
+        var blas = try rocm.HipBlasLt.init(allocator, &hip_ctx, 32 * 1024 * 1024);
+        errdefer blas.deinit();
+
+        const compute_stream = try hip_ctx.streamCreate(rocm.hip.hipStreamNonBlocking);
+        errdefer hip_ctx.streamDestroy(compute_stream) catch {};
+
+        var attn = try kernels_attn.AttnKernels.init(&hip_ctx, &hiprtc, allocator);
+        errdefer attn.deinit();
+
+        var moe = try kernels_moe.MoeLossKernels.init(&hip_ctx, &hiprtc, allocator);
+        errdefer moe.deinit();
+
+        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, allocator);
+        errdefer helpers.deinit();
+
+        var weights = try ModelWeights.loadFromSafetensors(allocator, &hip_ctx, cfg, &col);
+        errdefer weights.deinit();
+
+        var igpu = hetero.IgpuVulkan.init(enable_igpu);
+        errdefer igpu.deinit();
+
+        var arena = try rocm.VramArena.init(&hip_ctx, 1024 * 1024 * 1024);
+        errdefer arena.deinit();
+
+        const norm_sq_gpu = try hip_ctx.malloc(256);
+        errdefer hip_ctx.free(norm_sq_gpu) catch {};
+
+        eng.* = .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .hip_ctx = hip_ctx,
+            .hiprtc = hiprtc,
+            .blas = blas,
+            .attn = attn,
+            .moe = moe,
+            .helpers = helpers,
+            .compute_stream = compute_stream,
+            .weights = weights,
+            .embed = embed,
+            .igpu = igpu,
+            .memory_pool = undefined,
+            .arena = arena,
+            .safetensors_col = col,
+            .norm_sq_gpu = norm_sq_gpu,
+        };
+        eng.blas.hip_ctx = &eng.hip_ctx;
+        eng.attn.hip_ctx = &eng.hip_ctx;
+        eng.moe.hip = &eng.hip_ctx;
+        eng.helpers.hip_ctx = &eng.hip_ctx;
+        eng.weights.hip_ctx = &eng.hip_ctx;
+        eng.arena.hip_ctx = &eng.hip_ctx;
+
+        eng.memory_pool = try hetero.ElmMemoryPool.init(allocator, cfg.hidden_size, memory_dir, &eng.igpu);
+        _ = eng.memory_pool.loadAllFromDisk() catch 0;
+
+        return eng;
+    }
+
+    pub fn deinit(self: *Inkling2Engine) void {
+        self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
+        if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
+        if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.pinned_embed_host) |p| self.hip_ctx.hostFree(p) catch {};
+        self.memory_pool.deinit();
+        self.igpu.deinit();
+        self.embed.deinit();
+        if (self.safetensors_col) |*col| col.deinit();
+        self.arena.deinit();
+        self.weights.deinit();
+        self.helpers.deinit();
+        self.moe.deinit();
+        self.attn.deinit();
+        self.hip_ctx.streamDestroy(self.compute_stream) catch {};
+        self.blas.deinit();
+        self.hiprtc.deinit();
+        self.hip_ctx.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn ensurePinnedEmbedBuffer(self: *Inkling2Engine, needed_bytes: usize) ![]u16 {
+        const req = @max(needed_bytes, 4096);
+        if (self.pinned_embed_cap_bytes < req or self.pinned_embed_host == null) {
+            if (self.pinned_embed_host) |old| self.hip_ctx.hostFree(old) catch {};
+            self.pinned_embed_host = try self.hip_ctx.hostMalloc(req, rocm.hip.hipHostMallocDefault);
+            self.pinned_embed_cap_bytes = req;
+        }
+        const ptr: [*]u16 = @ptrCast(@alignCast(self.pinned_embed_host.?));
+        return ptr[0 .. req / @sizeOf(u16)];
+    }
+
+    pub fn createSoftPrompt(
+        self: *Inkling2Engine,
+        id: []const u8,
+        sp_cfg: SoftPromptConfig,
+        init_tokens: ?[]const u32,
+        seed: u64,
+    ) !SoftPromptState {
+        var sp = try SoftPromptState.init(self.allocator, &self.hip_ctx, id, sp_cfg, self.cfg.hidden_size);
+        errdefer sp.deinit();
+        switch (sp_cfg.init_strategy) {
+            .input_embed => {
+                if (init_tokens) |toks| {
+                    try sp.initFromTokens(&self.embed, toks, true, self.compute_stream);
+                } else {
+                    try sp.initFromVocab(&self.embed, seed, true, self.compute_stream);
+                }
+            },
+            .vocab_sample => try sp.initFromVocab(&self.embed, seed, true, self.compute_stream),
+            .normal => {
+                var prng = std.Random.DefaultPrng.init(seed);
+                const rng = prng.random();
+                for (sp.host_params_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.02;
+                try sp.uploadFromHost(sp.host_params_f32, self.compute_stream);
+            },
+            .zero => {},
+        }
+        try self.hip_ctx.streamSynchronize(self.compute_stream);
+        return sp;
+    }
+
+    /// Execute one physical decoder layer forward (supporting both training/prefill `T >= 1`
+    /// and single-token cached decode `T == 1` with `HybridKvCache` + `readonly_cache`).
+    fn runLayerForward(
+        self: *Inkling2Engine,
+        layer_idx: u32,
+        pass_idx: u32,
+        T: u32,
+        pos_offset: u32,
+        pinned_prefix_len: u32,
+        hidden_in_f32: ?*const anyopaque, // [T, D] FP32
+        block_states_f32: ?*const anyopaque, // [T, n_blocks, D] FP32
+        n_blocks: u32,
+        messages_f32: ?*const anyopaque, // [T, 4, D] FP32 (loop passes >= 1 only)
+        hidden_out_f32: ?*anyopaque, // [T, D] FP32
+        kv_cache: ?*HybridKvCache,
+        readonly_cache: bool,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const lw = &self.weights.layers[layer_idx];
+        const D: u32 = self.cfg.hidden_size;
+        const H_q: u32 = self.cfg.numHeads(layer_idx);
+        const H_kv: u32 = self.cfg.numKvHeads(layer_idx);
+        const D_h: u32 = self.cfg.headDim(layer_idx);
+        const d_rel: u32 = self.cfg.d_rel;
+        const rel_ext: u32 = self.cfg.relExtentForLayer(layer_idx);
+        const K_conv: u32 = self.cfg.sconv_kernel_size;
+        const R: u32 = self.cfg.loop_config.gate_rank;
+        const eps: f32 = self.cfg.rms_norm_eps;
+        const is_boundary = self.cfg.isBlockBoundary(layer_idx);
+
+        const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
+        const td_bf16: usize = @as(usize, T) * D * @sizeOf(u16);
+
+        // 1. Attention Input BlockAttnRes
+        var q_in_f32: ?*const anyopaque = hidden_in_f32;
+        var k_in_f32: ?*const anyopaque = hidden_in_f32;
+        var v_in_f32: ?*const anyopaque = hidden_in_f32;
+        if (lw.attn_query_f32) |aq| {
+            const nq: u32 = if (lw.is_local) 1 else 3;
+            const res_out = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
+            try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, res_out, T, n_blocks, nq, D, eps, self.compute_stream);
+            if (lw.is_local) {
+                q_in_f32 = res_out;
+                k_in_f32 = res_out;
+                v_in_f32 = res_out;
+            } else {
+                const qb = try self.arena.alloc(td_f32);
+                const kb = try self.arena.alloc(td_f32);
+                const vb = try self.arena.alloc(td_f32);
+                try self.helpers.extractQSlice(res_out, qb, T, 3, 0, D, self.compute_stream);
+                try self.helpers.extractQSlice(res_out, kb, T, 3, 1, D, self.compute_stream);
+                try self.helpers.extractQSlice(res_out, vb, T, 3, 2, D, self.compute_stream);
+                q_in_f32 = qb;
+                k_in_f32 = kb;
+                v_in_f32 = vb;
+            }
+        }
+
+        // 2. Optional Cross-Pass MessageGate for Q, K, V (passes >= 1 on loop layers)
+        var mlp_msg_f32: ?*const anyopaque = null;
+        if (messages_f32) |msgs| {
+            const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+            const mq = try self.arena.alloc(td_f32);
+            const mk = try self.arena.alloc(td_f32);
+            const mv = try self.arena.alloc(td_f32);
+            const mm = try self.arena.alloc(td_f32);
+            try self.helpers.extractQSlice(msgs, mq, T, 4, 0, D, self.compute_stream);
+            try self.helpers.extractQSlice(msgs, mk, T, 4, 1, D, self.compute_stream);
+            try self.helpers.extractQSlice(msgs, mv, T, 4, 2, D, self.compute_stream);
+            try self.helpers.extractQSlice(msgs, mm, T, 4, 3, D, self.compute_stream);
+            mlp_msg_f32 = mm;
+
+            const q_mg = try self.arena.alloc(td_f32);
+            const k_mg = try self.arena.alloc(td_f32);
+            const v_mg = try self.arena.alloc(td_f32);
+            try self.moe.messageGateFwd(q_in_f32, mq, lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, g_lat, q_mg, T, D, R, eps, self.compute_stream);
+            try self.moe.messageGateFwd(k_in_f32, mk, lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, g_lat, k_mg, T, D, R, eps, self.compute_stream);
+            try self.moe.messageGateFwd(v_in_f32, mv, lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, g_lat, v_mg, T, D, R, eps, self.compute_stream);
+            q_in_f32 = q_mg;
+            k_in_f32 = k_mg;
+            v_in_f32 = v_mg;
+        }
+
+        // 3. Cast & RMSNorm Q/K/V inputs -> BF16
+        const q_in_bf16 = try self.arena.alloc(td_bf16);
+        const q_norm_bf16 = try self.arena.alloc(td_bf16);
+        try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
+        const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
+        try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, null, T, D, eps, self.compute_stream);
+
+        var k_norm_bf16: *anyopaque = q_norm_bf16;
+        var v_norm_bf16: *anyopaque = q_norm_bf16;
+        if (!lw.is_local or messages_f32 != null) {
+            const kb_raw = try self.arena.alloc(td_bf16);
+            const vb_raw = try self.arena.alloc(td_bf16);
+            k_norm_bf16 = try self.arena.alloc(td_bf16);
+            v_norm_bf16 = try self.arena.alloc(td_bf16);
+            try self.moe.fp32ToBf16(k_in_f32, kb_raw, @as(usize, T) * D, self.compute_stream);
+            try self.moe.fp32ToBf16(v_in_f32, vb_raw, @as(usize, T) * D, self.compute_stream);
+            const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+            const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+            try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, null, T, D, eps, self.compute_stream);
+            try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
+        }
+
+        // 4. Q/K/V/Rel/Sink/Gate linear projections via hipBLASLt BF16 (row-major: X[T, D] @ W^T[D, Out])
+        const q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const k_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const k_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
+        const sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+
+        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
+        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, k_norm_bf16, false, lw.wk, true, 0.0, k_raw, self.compute_stream);
+        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, v_norm_bf16, false, lw.wv, true, 0.0, v_raw, self.compute_stream);
+        try self.blas.gemmBf16(T, H_q * d_rel, D, 1.0, q_norm_bf16, false, lw.wr, true, 0.0, rel_raw, self.compute_stream);
+        try self.blas.gemmBf16ToF32(T, H_q, D, 1.0, q_norm_bf16, false, lw.sink_proj, true, 0.0, sink_th, self.compute_stream);
+        try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+
+        // L2Clip + LogScale (global layers) on Q and Rel
+        try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, .{
+            .T = T,
+            .H = H_q,
+            .D = D_h,
+            .threshold = self.cfg.qk_l2_clip_threshold,
+            .use_log_scale = !lw.is_local,
+            .log_alpha = self.cfg.log_scaling_alpha,
+            .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
+            .pos_offset = pos_offset,
+        }, self.compute_stream);
+        try self.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, .{
+            .T = T,
+            .H = H_q,
+            .D = d_rel,
+            .threshold = self.cfg.rel_l2_clip_threshold,
+            .use_log_scale = !lw.is_local,
+            .log_alpha = self.cfg.log_scaling_alpha,
+            .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
+            .pos_offset = pos_offset,
+        }, self.compute_stream);
+
+        // K/V ShortConv (static on local layers, dynamic on global layers) + K L2Clip + V RMSNorm
+        const conv_slot = if (kv_cache) |kvc| kvc.convSlot(layer_idx, pass_idx) else null;
+        const k_state_in = if (conv_slot) |cs| cs.k_state else null;
+        const v_state_in = if (conv_slot) |cs| cs.v_state else null;
+        const k_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
+        const v_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
+
+        if (lw.is_local) {
+            try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, k_state_in, k_conv, k_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
+            try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, v_state_in, v_conv, v_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
+        } else {
+            const k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            const v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
+            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+            try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, k_state_in, k_conv, k_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
+            try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, v_state_in, v_conv, v_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
+        }
+        if (conv_slot != null and !readonly_cache) {
+            try self.hip_ctx.memcpyAsync(conv_slot.?.k_state, k_state_out, conv_slot.?.kv_state_bytes, .DeviceToDevice, self.compute_stream);
+            try self.hip_ctx.memcpyAsync(conv_slot.?.v_state, v_state_out, conv_slot.?.kv_state_bytes, .DeviceToDevice, self.compute_stream);
+        }
+
+        try self.attn.l2ClipFwd(k_conv, null, null, null, k_clipped, .{
+            .T = T,
+            .H = H_kv,
+            .D = D_h,
+            .threshold = self.cfg.qk_l2_clip_threshold,
+            .use_log_scale = false,
+        }, self.compute_stream);
+        try self.attn.vRmsNormFwd(v_conv, v_normed, null, T * H_kv, D_h, eps, self.compute_stream);
+
+        // 5. Attention (FlashAttention-2 prefill/training OR FlashAttention single-token decode)
+        const attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const swa_win: u32 = if (lw.is_local) self.cfg.sliding_window_size else 0;
+        const pin_len: u32 = if (lw.is_local) pinned_prefix_len else 0;
+
+        if (kv_cache) |kvc| {
+            if (T == 1 and pos_offset > 0) {
+                const slot = kvc.kvSlot(layer_idx, pass_idx);
+                if (!readonly_cache) {
+                    try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, 1, k_clipped, v_normed, false, self.compute_stream);
+                    const total_kv = @min(pos_offset + 1, slot.capacity);
+                    try self.attn.flashAttnDecode(.{
+                        .q = q_clipped,
+                        .k_cache = slot.k_gpu.?,
+                        .v_cache = slot.v_gpu.?,
+                        .rel_states = rel_clipped,
+                        .rel_proj = lw.rel_proj,
+                        .sink = sink_ht,
+                        .o = attn_out,
+                    }, .{
+                        .kv_len = total_kv,
+                        .q_pos = pos_offset,
+                        .H_q = H_q,
+                        .H_kv = H_kv,
+                        .D = D_h,
+                        .rel_extent = rel_ext,
+                        .d_rel = d_rel,
+                        .sliding_window = swa_win,
+                        .pinned_prefix_len = pin_len,
+                    }, self.compute_stream);
+                } else {
+                    // Read-only amateur coda pass (LoopCD-Logits): copy past [0..pos_offset) + current amateur K/V into temp buffer
+                    const total_kv = @min(pos_offset + 1, slot.capacity);
+                    const tok_bytes = @as(usize, H_kv) * D_h * @sizeOf(u16);
+                    const tmp_k = try self.arena.alloc(@as(usize, total_kv) * tok_bytes);
+                    const tmp_v = try self.arena.alloc(@as(usize, total_kv) * tok_bytes);
+                    const past_count = @min(pos_offset, total_kv - 1);
+                    if (past_count > 0) {
+                        try self.hip_ctx.memcpyAsync(tmp_k, slot.k_gpu, @as(usize, past_count) * tok_bytes, .DeviceToDevice, self.compute_stream);
+                        try self.hip_ctx.memcpyAsync(tmp_v, slot.v_gpu, @as(usize, past_count) * tok_bytes, .DeviceToDevice, self.compute_stream);
+                    }
+                    try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(tmp_k, @as(usize, past_count) * tok_bytes), k_clipped, tok_bytes, .DeviceToDevice, self.compute_stream);
+                    try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(tmp_v, @as(usize, past_count) * tok_bytes), v_normed, tok_bytes, .DeviceToDevice, self.compute_stream);
+                    try self.attn.flashAttnDecode(.{
+                        .q = q_clipped,
+                        .k_cache = tmp_k,
+                        .v_cache = tmp_v,
+                        .rel_states = rel_clipped,
+                        .rel_proj = lw.rel_proj,
+                        .sink = sink_ht,
+                        .o = attn_out,
+                    }, .{
+                        .kv_len = past_count + 1,
+                        .q_pos = pos_offset,
+                        .H_q = H_q,
+                        .H_kv = H_kv,
+                        .D = D_h,
+                        .rel_extent = rel_ext,
+                        .d_rel = d_rel,
+                        .sliding_window = swa_win,
+                        .pinned_prefix_len = pin_len,
+                    }, self.compute_stream);
+                }
+            } else {
+                // Prefill path
+                try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
+                try self.attn.flashAttnFwd(.{
+                    .q = q_clipped,
+                    .k = k_clipped,
+                    .v = v_normed,
+                    .rel_states = rel_clipped,
+                    .rel_proj = lw.rel_proj,
+                    .sink = sink_ht,
+                    .o = attn_out,
+                    .lse = null,
+                }, .{
+                    .T = T,
+                    .H_q = H_q,
+                    .H_kv = H_kv,
+                    .D = D_h,
+                    .rel_extent = rel_ext,
+                    .d_rel = d_rel,
+                    .sliding_window = swa_win,
+                    .pinned_prefix_len = pin_len,
+                }, self.compute_stream);
+            }
+        } else {
+            try self.attn.flashAttnFwd(.{
+                .q = q_clipped,
+                .k = k_clipped,
+                .v = v_normed,
+                .rel_states = rel_clipped,
+                .rel_proj = lw.rel_proj,
+                .sink = sink_ht,
+                .o = attn_out,
+                .lse = null,
+            }, .{
+                .T = T,
+                .H_q = H_q,
+                .H_kv = H_kv,
+                .D = D_h,
+                .rel_extent = rel_ext,
+                .d_rel = d_rel,
+                .sliding_window = swa_win,
+                .pinned_prefix_len = pin_len,
+            }, self.compute_stream);
+        }
+
+        // 6. Gated Output Projection + Post-Attention ShortConv
+        const gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const proj_out = try self.arena.alloc(td_bf16);
+        const attn_conv_out = try self.arena.alloc(td_bf16);
+        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
+        try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
+        try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
+
+        const attn_st_in = if (conv_slot) |cs| cs.attn_state else null;
+        const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+        try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, attn_st_in, attn_conv_out, attn_st_out, T, D, K_conv, self.compute_stream);
+        if (conv_slot != null and !readonly_cache) {
+            try self.hip_ctx.memcpyAsync(conv_slot.?.attn_state, attn_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
+        }
+
+        // 7. Mid-layer Block Boundary Residual update + MLP BlockAttnRes
+        const residual_f32 = try self.arena.alloc(td_f32);
+        var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
+        var mlp_n_blocks: u32 = n_blocks;
+        if (is_boundary) {
+            try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
+            const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+            try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+            mlp_blocks_f32 = packed_blocks;
+            mlp_n_blocks = n_blocks + 1;
+        } else {
+            try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+        }
+
+        var mlp_in_f32 = try self.arena.alloc(td_f32);
+        try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32, T, mlp_n_blocks, 1, D, eps, self.compute_stream);
+
+        if (mlp_msg_f32) |mm| {
+            const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+            const mlp_mg = try self.arena.alloc(td_f32);
+            try self.moe.messageGateFwd(mlp_in_f32, mm, lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, g_lat, mlp_mg, T, D, R, eps, self.compute_stream);
+            mlp_in_f32 = mlp_mg;
+        }
+
+        // 8. MLP RMSNorm + Sparse MoE (chunked experts) + Post-MLP ShortConv
+        const mlp_in_bf16 = try self.arena.alloc(td_bf16);
+        const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
+        try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
+        try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, null, T, D, eps, self.compute_stream);
+
+        const moe_out_bf16 = try self.arena.alloc(td_bf16);
+        try self.runSparseMoeForward(lw, mlp_norm_bf16, moe_out_bf16, T);
+
+        const mlp_conv_out = try self.arena.alloc(td_bf16);
+        const mlp_st_in = if (conv_slot) |cs| cs.mlp_state else null;
+        const mlp_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+        try self.attn.sconvStaticFwd(moe_out_bf16, lw.mlp_sconv_w, null, mlp_st_in, mlp_conv_out, mlp_st_out, T, D, K_conv, self.compute_stream);
+        if (conv_slot != null and !readonly_cache) {
+            try self.hip_ctx.memcpyAsync(conv_slot.?.mlp_state, mlp_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
+        }
+
+        // Output residual in FP32
+        try self.helpers.addF32AndBf16ToF32(hidden_out_f32, residual_f32, mlp_conv_out, @as(u64, T) * D, self.compute_stream);
+    }
+
+    fn runSparseMoeForward(
+        self: *Inkling2Engine,
+        lw: *const LayerWeights,
+        x_bf16: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+        T: u32,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const D: usize = self.cfg.hidden_size;
+        const I: usize = self.cfg.intermediate_size;
+        const E: usize = self.cfg.n_routed_experts;
+        const K_top: usize = self.cfg.num_experts_per_tok;
+
+        // Router logits: X[T, D] @ router_w^T[D, E] -> FP32 [T, E]
+        const router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
+        try self.blas.gemmBf16ToF32(T, E, D, 1.0, x_bf16, false, lw.router_w, true, 0.0, router_logits, self.compute_stream);
+
+        const topk_idx = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(i32));
+        const topk_w = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(f32));
+        try self.moe.moeRouterTopkFwd(router_logits, lw.router_bias_f32, topk_idx, topk_w, T, E, K_top, self.cfg.route_scale, self.compute_stream);
+
+        const out_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
+
+        // Process experts in chunks (16 at full scale, or E for small micro models)
+        const e_chunk: usize = @min(E, 16);
+        const max_m: usize = @as(usize, T) * K_top;
+        const counts = try self.arena.alloc(e_chunk * @sizeOf(i32));
+        const offsets = try self.arena.alloc((e_chunk + 1) * @sizeOf(i32));
+        const cursors = try self.arena.alloc(e_chunk * @sizeOf(i32));
+        const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
+        const sorted_kpos = try self.arena.alloc(max_m * @sizeOf(i32));
+        const sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
+        const gathered = try self.arena.alloc(max_m * D * @sizeOf(u16));
+        const gate_up = try self.arena.alloc(max_m * 2 * I * @sizeOf(u16));
+        const act = try self.arena.alloc(max_m * I * @sizeOf(u16));
+        const exp_out = try self.arena.alloc(max_m * D * @sizeOf(u16));
+
+        var host_offsets: [17]i32 = undefined;
+
+        var e_start: usize = 0;
+        while (e_start < E) : (e_start += e_chunk) {
+            const cur_chunk = @min(e_chunk, E - e_start);
+            try self.moe.moeChunkBuildMap(
+                topk_idx,
+                topk_w,
+                counts,
+                offsets,
+                cursors,
+                sorted_toks,
+                sorted_kpos,
+                sorted_w,
+                T,
+                K_top,
+                e_start,
+                cur_chunk,
+                self.compute_stream,
+            );
+            try self.hip_ctx.memcpyAsync(@ptrCast(&host_offsets), offsets, (cur_chunk + 1) * @sizeOf(i32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+
+            const m_chunk: usize = @intCast(host_offsets[cur_chunk]);
+            if (m_chunk == 0) continue;
+
+            try self.moe.moeGatherBf16(x_bf16, sorted_toks, gathered, m_chunk, D, self.compute_stream);
+
+            // Optional dequantize chunk weights if NVFP4/MXFP8
+            var w13_chunk_bf16: ?*const anyopaque = rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D * @sizeOf(u16));
+            var w2_chunk_bf16: ?*const anyopaque = rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I * @sizeOf(u16));
+            const dq_mark = self.arena.mark();
+            defer self.arena.resetTo(dq_mark);
+
+            if (lw.expert_format == .nvfp4) {
+                const dq_w13 = try self.arena.alloc(cur_chunk * 2 * I * D * @sizeOf(u16));
+                const dq_w2 = try self.arena.alloc(cur_chunk * D * I * @sizeOf(u16));
+                const w13_off = e_start * 2 * I * (D / 2);
+                const w13_sc_off = e_start * 2 * I * (D / 16);
+                const w2_off = e_start * D * (I / 2);
+                const w2_sc_off = e_start * D * (I / 16);
+                try self.moe.dequantNvfp4ToBf16(
+                    rocm.hip.constPtrAdd(lw.w13_data, w13_off),
+                    rocm.hip.constPtrAdd(lw.w13_scales, w13_sc_off),
+                    if (lw.w13_amax != null) rocm.hip.constPtrAdd(lw.w13_amax, e_start * @sizeOf(f32)) else null,
+                    2688.0,
+                    dq_w13,
+                    cur_chunk,
+                    2 * I,
+                    D,
+                    self.compute_stream,
+                );
+                try self.moe.dequantNvfp4ToBf16(
+                    rocm.hip.constPtrAdd(lw.w2_data, w2_off),
+                    rocm.hip.constPtrAdd(lw.w2_scales, w2_sc_off),
+                    if (lw.w2_amax != null) rocm.hip.constPtrAdd(lw.w2_amax, e_start * @sizeOf(f32)) else null,
+                    2688.0,
+                    dq_w2,
+                    cur_chunk,
+                    D,
+                    I,
+                    self.compute_stream,
+                );
+                w13_chunk_bf16 = dq_w13;
+                w2_chunk_bf16 = dq_w2;
+            } else if (lw.expert_format == .mxfp8) {
+                const dq_w13 = try self.arena.alloc(cur_chunk * 2 * I * D * @sizeOf(u16));
+                const dq_w2 = try self.arena.alloc(cur_chunk * D * I * @sizeOf(u16));
+                try self.moe.dequantMxfp8ToBf16(
+                    rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D),
+                    rocm.hip.constPtrAdd(lw.w13_scales, e_start * ((2 * I + 31) / 32) * ((D + 31) / 32)),
+                    dq_w13,
+                    cur_chunk,
+                    2 * I,
+                    D,
+                    self.compute_stream,
+                );
+                try self.moe.dequantMxfp8ToBf16(
+                    rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I),
+                    rocm.hip.constPtrAdd(lw.w2_scales, e_start * ((D + 31) / 32) * ((I + 31) / 32)),
+                    dq_w2,
+                    cur_chunk,
+                    D,
+                    I,
+                    self.compute_stream,
+                );
+                w13_chunk_bf16 = dq_w13;
+                w2_chunk_bf16 = dq_w2;
+            }
+
+            // Per-expert GEMM inside the active chunk
+            for (0..cur_chunk) |le| {
+                const off0: usize = @intCast(host_offsets[le]);
+                const off1: usize = @intCast(host_offsets[le + 1]);
+                const m_e = off1 - off0;
+                if (m_e == 0) continue;
+
+                const x_e = rocm.hip.constPtrAdd(gathered, off0 * D * @sizeOf(u16));
+                const gu_e = rocm.hip.ptrAdd(gate_up, off0 * 2 * I * @sizeOf(u16));
+                const act_e = rocm.hip.ptrAdd(act, off0 * I * @sizeOf(u16));
+                const out_e = rocm.hip.ptrAdd(exp_out, off0 * D * @sizeOf(u16));
+                const w13_e = rocm.hip.constPtrAdd(w13_chunk_bf16, le * 2 * I * D * @sizeOf(u16));
+                const w2_e = rocm.hip.constPtrAdd(w2_chunk_bf16, le * D * I * @sizeOf(u16));
+
+                try self.blas.gemmBf16(m_e, 2 * I, D, 1.0, x_e, false, w13_e, true, 0.0, gu_e, self.compute_stream);
+                try self.moe.moeSwigluSoftcapFwd(gu_e, act_e, m_e, I, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, self.compute_stream);
+                try self.blas.gemmBf16(m_e, D, I, 1.0, act_e, false, w2_e, true, 0.0, out_e, self.compute_stream);
+            }
+
+            try self.moe.moeScatterAddFwd(exp_out, sorted_toks, sorted_w, out_f32, m_chunk, D, self.compute_stream);
+        }
+
+        try self.moe.fp32ToBf16(out_f32, out_bf16, @as(usize, T) * D, self.compute_stream);
+    }
+
+    /// Recompute layer forward activations & execute exact reverse-mode backward for one physical layer.
+    /// Accumulates gradients into `d_hidden_in_f32`, `d_block_states_f32`, and optional `d_messages_f32`.
+    fn runLayerBackward(
+        self: *Inkling2Engine,
+        layer_idx: u32,
+        T: u32,
+        pinned_prefix_len: u32,
+        hidden_in_f32: ?*const anyopaque, // [T, D] FP32
+        block_states_f32: ?*const anyopaque, // [T, n_blocks, D] FP32
+        n_blocks: u32,
+        messages_f32: ?*const anyopaque, // [T, 4, D] FP32 (optional)
+        d_hidden_out_f32: ?*const anyopaque, // [T, D] FP32
+        d_hidden_in_f32: ?*anyopaque, // [T, D] FP32 (output)
+        d_block_states_f32: ?*anyopaque, // [T, n_blocks, D] FP32 (accumulated)
+        d_messages_f32: ?*anyopaque, // [T, 4, D] FP32 (optional output)
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const lw = &self.weights.layers[layer_idx];
+        const D: u32 = self.cfg.hidden_size;
+        const H_q: u32 = self.cfg.numHeads(layer_idx);
+        const H_kv: u32 = self.cfg.numKvHeads(layer_idx);
+        const D_h: u32 = self.cfg.headDim(layer_idx);
+        const d_rel: u32 = self.cfg.d_rel;
+        const rel_ext: u32 = self.cfg.relExtentForLayer(layer_idx);
+        const K_conv: u32 = self.cfg.sconv_kernel_size;
+        const R: u32 = self.cfg.loop_config.gate_rank;
+        const eps: f32 = self.cfg.rms_norm_eps;
+        const is_boundary = self.cfg.isBlockBoundary(layer_idx);
+        const swa_win: u32 = if (lw.is_local) self.cfg.sliding_window_size else 0;
+        const pin_len: u32 = if (lw.is_local) pinned_prefix_len else 0;
+
+        const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
+        const td_bf16: usize = @as(usize, T) * D * @sizeOf(u16);
+
+        // --- Recompute Forward intermediates inside arena ---
+        const attn_nq: u32 = if (lw.is_local) 1 else 3;
+        var attn_res_out: ?*anyopaque = null;
+        var q_pre_mg: ?*const anyopaque = hidden_in_f32;
+        var k_pre_mg: ?*const anyopaque = hidden_in_f32;
+        var v_pre_mg: ?*const anyopaque = hidden_in_f32;
+        if (lw.attn_query_f32) |aq| {
+            attn_res_out = try self.arena.alloc(@as(usize, T) * attn_nq * D * @sizeOf(f32));
+            try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, attn_res_out, T, n_blocks, attn_nq, D, eps, self.compute_stream);
+            if (lw.is_local) {
+                q_pre_mg = attn_res_out;
+                k_pre_mg = attn_res_out;
+                v_pre_mg = attn_res_out;
+            } else {
+                const qb = try self.arena.alloc(td_f32);
+                const kb = try self.arena.alloc(td_f32);
+                const vb = try self.arena.alloc(td_f32);
+                try self.helpers.extractQSlice(attn_res_out, qb, T, 3, 0, D, self.compute_stream);
+                try self.helpers.extractQSlice(attn_res_out, kb, T, 3, 1, D, self.compute_stream);
+                try self.helpers.extractQSlice(attn_res_out, vb, T, 3, 2, D, self.compute_stream);
+                q_pre_mg = qb;
+                k_pre_mg = kb;
+                v_pre_mg = vb;
+            }
+        }
+
+        var q_in_f32 = q_pre_mg;
+        var k_in_f32 = k_pre_mg;
+        var v_in_f32 = v_pre_mg;
+        var msg_slices: [4]?*anyopaque = .{ null, null, null, null };
+        var glat_bufs: [4]?*anyopaque = .{ null, null, null, null };
+        if (messages_f32) |msgs| {
+            for (0..4) |ci| {
+                msg_slices[ci] = try self.arena.alloc(td_f32);
+                glat_bufs[ci] = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                try self.helpers.extractQSlice(msgs, msg_slices[ci], T, 4, @intCast(ci), D, self.compute_stream);
+            }
+            const q_mg = try self.arena.alloc(td_f32);
+            const k_mg = try self.arena.alloc(td_f32);
+            const v_mg = try self.arena.alloc(td_f32);
+            try self.moe.messageGateFwd(q_pre_mg, msg_slices[0], lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, glat_bufs[0], q_mg, T, D, R, eps, self.compute_stream);
+            try self.moe.messageGateFwd(k_pre_mg, msg_slices[1], lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, glat_bufs[1], k_mg, T, D, R, eps, self.compute_stream);
+            try self.moe.messageGateFwd(v_pre_mg, msg_slices[2], lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, glat_bufs[2], v_mg, T, D, R, eps, self.compute_stream);
+            q_in_f32 = q_mg;
+            k_in_f32 = k_mg;
+            v_in_f32 = v_mg;
+        }
+
+        const q_in_bf16 = try self.arena.alloc(td_bf16);
+        const q_norm_bf16 = try self.arena.alloc(td_bf16);
+        const q_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+        try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
+        const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
+        try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, q_inv_rms, T, D, eps, self.compute_stream);
+
+        const separate_kv = (!lw.is_local or messages_f32 != null);
+        var k_in_bf16: *anyopaque = q_in_bf16;
+        var v_in_bf16: *anyopaque = q_in_bf16;
+        var k_norm_bf16: *anyopaque = q_norm_bf16;
+        var v_norm_bf16: *anyopaque = q_norm_bf16;
+        var k_inv_rms: *anyopaque = q_inv_rms;
+        var v_inv_rms: *anyopaque = q_inv_rms;
+        if (separate_kv) {
+            k_in_bf16 = try self.arena.alloc(td_bf16);
+            v_in_bf16 = try self.arena.alloc(td_bf16);
+            k_norm_bf16 = try self.arena.alloc(td_bf16);
+            v_norm_bf16 = try self.arena.alloc(td_bf16);
+            k_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+            v_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+            try self.moe.fp32ToBf16(k_in_f32, k_in_bf16, @as(usize, T) * D, self.compute_stream);
+            try self.moe.fp32ToBf16(v_in_f32, v_in_bf16, @as(usize, T) * D, self.compute_stream);
+            const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+            const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+            try self.attn.rmsNormFwd(k_in_bf16, k_nw, null, k_norm_bf16, k_inv_rms, T, D, eps, self.compute_stream);
+            try self.attn.rmsNormFwd(v_in_bf16, v_nw, null, v_norm_bf16, v_inv_rms, T, D, eps, self.compute_stream);
+        }
+
+        const q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const k_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const k_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_inv_rms_h = try self.arena.alloc(@as(usize, T) * H_kv * @sizeOf(f32));
+        const rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
+        const sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+        const attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const lse = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+        const gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const proj_out = try self.arena.alloc(td_bf16);
+        const attn_conv_out = try self.arena.alloc(td_bf16);
+
+        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
+        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, k_norm_bf16, false, lw.wk, true, 0.0, k_raw, self.compute_stream);
+        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, v_norm_bf16, false, lw.wv, true, 0.0, v_raw, self.compute_stream);
+        try self.blas.gemmBf16(T, H_q * d_rel, D, 1.0, q_norm_bf16, false, lw.wr, true, 0.0, rel_raw, self.compute_stream);
+        try self.blas.gemmBf16ToF32(T, H_q, D, 1.0, q_norm_bf16, false, lw.sink_proj, true, 0.0, sink_th, self.compute_stream);
+        try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+
+        const q_clip_cfg = kernels_attn.L2ClipConfig{
+            .T = T,
+            .H = H_q,
+            .D = D_h,
+            .threshold = self.cfg.qk_l2_clip_threshold,
+            .use_log_scale = !lw.is_local,
+            .log_alpha = self.cfg.log_scaling_alpha,
+            .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
+        };
+        const rel_clip_cfg = kernels_attn.L2ClipConfig{
+            .T = T,
+            .H = H_q,
+            .D = d_rel,
+            .threshold = self.cfg.rel_l2_clip_threshold,
+            .use_log_scale = !lw.is_local,
+            .log_alpha = self.cfg.log_scaling_alpha,
+            .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
+        };
+        const k_clip_cfg = kernels_attn.L2ClipConfig{
+            .T = T,
+            .H = H_kv,
+            .D = D_h,
+            .threshold = self.cfg.qk_l2_clip_threshold,
+            .use_log_scale = false,
+        };
+
+        try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, q_clip_cfg, self.compute_stream);
+        try self.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, rel_clip_cfg, self.compute_stream);
+
+        var k_dyn: ?*anyopaque = null;
+        var v_dyn: ?*anyopaque = null;
+        if (lw.is_local) {
+            try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, null, k_conv, null, T, H_kv * D_h, K_conv, self.compute_stream);
+            try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, null, v_conv, null, T, H_kv * D_h, K_conv, self.compute_stream);
+        } else {
+            k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
+            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+            try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, null, k_conv, null, T, H_kv, D_h, K_conv, self.compute_stream);
+            try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, null, v_conv, null, T, H_kv, D_h, K_conv, self.compute_stream);
+        }
+        try self.attn.l2ClipFwd(k_conv, null, null, null, k_clipped, k_clip_cfg, self.compute_stream);
+        try self.attn.vRmsNormFwd(v_conv, v_normed, v_inv_rms_h, T * H_kv, D_h, eps, self.compute_stream);
+
+        try self.attn.flashAttnFwd(.{
+            .q = q_clipped,
+            .k = k_clipped,
+            .v = v_normed,
+            .rel_states = rel_clipped,
+            .rel_proj = lw.rel_proj,
+            .sink = sink_ht,
+            .o = attn_out,
+            .lse = lse,
+        }, .{
+            .T = T,
+            .H_q = H_q,
+            .H_kv = H_kv,
+            .D = D_h,
+            .rel_extent = rel_ext,
+            .d_rel = d_rel,
+            .sliding_window = swa_win,
+            .pinned_prefix_len = pin_len,
+        }, self.compute_stream);
+
+        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
+        try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
+        try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
+        try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, null, attn_conv_out, null, T, D, K_conv, self.compute_stream);
+
+        // Mid-layer residual & MLP BlockAttnRes forward
+        const residual_f32 = try self.arena.alloc(td_f32);
+        var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
+        var mlp_n_blocks: u32 = n_blocks;
+        if (is_boundary) {
+            try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
+            const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+            try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+            mlp_blocks_f32 = packed_blocks;
+            mlp_n_blocks = n_blocks + 1;
+        } else {
+            try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+        }
+
+        const mlp_pre_mg = try self.arena.alloc(td_f32);
+        try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_pre_mg, T, mlp_n_blocks, 1, D, eps, self.compute_stream);
+        var mlp_in_f32: *anyopaque = mlp_pre_mg;
+        if (messages_f32 != null) {
+            mlp_in_f32 = try self.arena.alloc(td_f32);
+            try self.moe.messageGateFwd(mlp_pre_mg, msg_slices[3], lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, glat_bufs[3], mlp_in_f32, T, D, R, eps, self.compute_stream);
+        }
+
+        const mlp_in_bf16 = try self.arena.alloc(td_bf16);
+        const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
+        const mlp_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+        try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
+        try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, mlp_inv_rms, T, D, eps, self.compute_stream);
+
+        // --- Reverse-Mode Backward ---
+        // 1. Residual + Post-MLP ShortConv backward
+        const d_residual_f32 = try self.arena.alloc(td_f32);
+        try self.hip_ctx.memcpyAsync(d_residual_f32, d_hidden_out_f32, td_f32, .DeviceToDevice, self.compute_stream);
+
+        const d_mlp_conv_bf16 = try self.arena.alloc(td_bf16);
+        const d_moe_out_bf16 = try self.arena.alloc(td_bf16);
+        try self.moe.fp32ToBf16(d_hidden_out_f32, d_mlp_conv_bf16, @as(usize, T) * D, self.compute_stream);
+        try self.attn.sconvStaticBwd(d_mlp_conv_bf16, mlp_norm_bf16, lw.mlp_sconv_w, null, d_moe_out_bf16, null, T, D, K_conv, self.compute_stream);
+
+        // 2. Sparse MoE backward -> d_mlp_norm_bf16
+        const d_mlp_norm_bf16 = try self.arena.alloc(td_bf16);
+        try self.runSparseMoeBackward(lw, mlp_norm_bf16, d_moe_out_bf16, d_mlp_norm_bf16, T);
+
+        // 3. MLP RMSNorm backward -> d_mlp_in_f32
+        const d_mlp_in_bf16 = try self.arena.alloc(td_bf16);
+        try self.attn.rmsNormBwd(d_mlp_norm_bf16, mlp_in_bf16, lw.mlp_norm_w, null, mlp_inv_rms, d_mlp_in_bf16, null, T, D, eps, self.compute_stream);
+        var d_mlp_pre_mg = try self.arena.alloc(td_f32);
+        try self.moe.bf16ToFp32(d_mlp_in_bf16, d_mlp_pre_mg, @as(usize, T) * D, self.compute_stream);
+
+        // 4. Optional MLP MessageGate backward
+        if (messages_f32 != null) {
+            const d_glat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+            const dh = try self.arena.alloc(td_f32);
+            const dm = try self.arena.alloc(td_f32);
+            try self.moe.messageGateBwd(mlp_pre_mg, msg_slices[3], glat_bufs[3], lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, d_mlp_pre_mg, d_glat, dh, dm, T, D, R, eps, self.compute_stream);
+            d_mlp_pre_mg = dh;
+            if (d_messages_f32) |dmsgs| {
+                try self.helpers.insertQSlice(dm, dmsgs, T, 4, 3, D, self.compute_stream);
+            }
+        }
+
+        // 5. MLP BlockAttnRes backward -> accumulates into d_residual_f32 and d_block_states
+        const d_res_from_mlp = try self.arena.alloc(td_f32);
+        const d_hidden_in_accum = try self.arena.allocZeroed(td_f32, self.compute_stream);
+        if (is_boundary) {
+            const d_packed_blocks = try self.arena.allocZeroed(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32), self.compute_stream);
+            try self.moe.blockAttnResBwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, d_mlp_pre_mg, d_packed_blocks, d_res_from_mlp, null, T, n_blocks + 1, 1, D, eps, false, self.compute_stream);
+            if (n_blocks > 0) {
+                const d_prev_slice = try self.arena.alloc(@as(usize, T) * n_blocks * D * @sizeOf(f32));
+                try self.helpers.sliceBlockStates(d_packed_blocks, d_prev_slice, T, n_blocks + 1, 0, n_blocks, D, self.compute_stream);
+                try self.helpers.addF32Inplace(d_block_states_f32, d_prev_slice, @as(u64, T) * n_blocks * D, self.compute_stream);
+            }
+            // Slot `n_blocks` in packed_blocks was `hidden_in_f32`!
+            const d_h_boundary = try self.arena.alloc(td_f32);
+            try self.helpers.sliceBlockStates(d_packed_blocks, d_h_boundary, T, n_blocks + 1, n_blocks, 1, D, self.compute_stream);
+            try self.helpers.addF32Inplace(d_hidden_in_accum, d_h_boundary, @as(u64, T) * D, self.compute_stream);
+        } else {
+            try self.moe.blockAttnResBwd(block_states_f32, residual_f32, lw.mlp_query_f32, d_mlp_pre_mg, d_block_states_f32, d_res_from_mlp, null, T, n_blocks, 1, D, eps, true, self.compute_stream);
+        }
+        try self.helpers.addF32Inplace(d_residual_f32, d_res_from_mlp, @as(u64, T) * D, self.compute_stream);
+        if (!is_boundary) {
+            try self.helpers.addF32Inplace(d_hidden_in_accum, d_residual_f32, @as(u64, T) * D, self.compute_stream);
+        }
+
+        // 6. Post-Attention ShortConv + Wo + GatedOutput backward
+        const d_attn_conv_bf16 = try self.arena.alloc(td_bf16);
+        const d_proj_bf16 = try self.arena.alloc(td_bf16);
+        const d_gated_bf16 = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const d_attn_out_bf16 = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const d_gate_pre_bf16 = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+
+        try self.moe.fp32ToBf16(d_residual_f32, d_attn_conv_bf16, @as(usize, T) * D, self.compute_stream);
+        try self.attn.sconvStaticBwd(d_attn_conv_bf16, proj_out, lw.attn_sconv_w, null, d_proj_bf16, null, T, D, K_conv, self.compute_stream);
+        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, d_proj_bf16, false, lw.wo, false, 0.0, d_gated_bf16, self.compute_stream);
+        try self.attn.gatedOutputBwd(d_gated_bf16, attn_out, gate_pre, d_attn_out_bf16, d_gate_pre_bf16, T * H_q * D_h, self.compute_stream);
+
+        // 7. FlashAttention-2 backward -> dQ, dK, dV, d_rel_states, d_sink
+        const d_buf_fa = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+        const dq_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const dk_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const dv_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const d_rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const d_sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+
+        try self.attn.flashAttnBwd(.{
+            .q = q_clipped,
+            .k = k_clipped,
+            .v = v_normed,
+            .o = attn_out,
+            .do = d_attn_out_bf16,
+            .lse = lse,
+            .d_buf = d_buf_fa,
+            .rel_states = rel_clipped,
+            .rel_proj = lw.rel_proj,
+            .sink = sink_ht,
+            .dq = dq_clipped,
+            .dk = dk_clipped,
+            .dv = dv_normed,
+            .d_rel_states = d_rel_clipped,
+            .d_sink = d_sink_ht,
+        }, .{
+            .T = T,
+            .H_q = H_q,
+            .H_kv = H_kv,
+            .D = D_h,
+            .rel_extent = rel_ext,
+            .d_rel = d_rel,
+            .sliding_window = swa_win,
+            .pinned_prefix_len = pin_len,
+        }, self.compute_stream);
+
+        // 8. L2Clip / ShortConv / V-RMSNorm backward -> dQ_raw, dK_raw, dV_raw, dRel_raw, dSink_th
+        const dq_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const d_rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const dk_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const dk_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const dv_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const dv_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const d_sink_th_bf16 = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(u16));
+
+        try self.attn.l2ClipBwd(dq_clipped, q_raw, lw.q_l2_scale, null, null, dq_raw, null, q_clip_cfg, self.compute_stream);
+        try self.attn.l2ClipBwd(d_rel_clipped, rel_raw, lw.rel_l2_scale, null, null, d_rel_raw, null, rel_clip_cfg, self.compute_stream);
+        try self.attn.l2ClipBwd(dk_clipped, k_conv, null, null, null, dk_conv, null, k_clip_cfg, self.compute_stream);
+        try self.attn.vRmsNormBwd(dv_normed, v_conv, v_inv_rms_h, dv_conv, T * H_kv, D_h, eps, self.compute_stream);
+        try self.helpers.transposeHTtoTHBf16(d_sink_ht, d_sink_th_bf16, T, H_q, self.compute_stream);
+
+        var d_k_dyn: ?*anyopaque = null;
+        var d_v_dyn: ?*anyopaque = null;
+        if (lw.is_local) {
+            try self.attn.sconvStaticBwd(dk_conv, k_raw, lw.k_sconv_w, null, dk_raw, null, T, H_kv * D_h, K_conv, self.compute_stream);
+            try self.attn.sconvStaticBwd(dv_conv, v_raw, lw.v_sconv_w, null, dv_raw, null, T, H_kv * D_h, K_conv, self.compute_stream);
+        } else {
+            d_k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            d_v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            try self.attn.sconvDynamicBwd(dk_conv, k_raw, lw.k_sconv_w, null, k_dyn, null, dk_raw, d_k_dyn, null, null, T, H_kv, D_h, K_conv, self.compute_stream);
+            try self.attn.sconvDynamicBwd(dv_conv, v_raw, lw.v_sconv_w, null, v_dyn, null, dv_raw, d_v_dyn, null, null, T, H_kv, D_h, K_conv, self.compute_stream);
+        }
+
+        // 9. Q/K/V/Rel/Sink/Gate linear backward -> d_q_norm, d_k_norm, d_v_norm
+        const d_q_norm = try self.arena.alloc(td_bf16);
+        try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, dq_raw, false, lw.wq, false, 0.0, d_q_norm, self.compute_stream);
+        try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, d_gate_pre_bf16, false, lw.gate_attn, false, 1.0, d_q_norm, self.compute_stream);
+        try self.blas.gemmBf16(T, D, H_q * d_rel, 1.0, d_rel_raw, false, lw.wr, false, 1.0, d_q_norm, self.compute_stream);
+        try self.blas.gemmBf16(T, D, H_q, 1.0, d_sink_th_bf16, false, lw.sink_proj, false, 1.0, d_q_norm, self.compute_stream);
+
+        if (!separate_kv) {
+            // Shared input norm (sliding non-loop or pass-0): accumulate dK and dV into d_q_norm
+            try self.blas.gemmBf16(T, D, H_kv * D_h, 1.0, dk_raw, false, lw.wk, false, 1.0, d_q_norm, self.compute_stream);
+            try self.blas.gemmBf16(T, D, H_kv * D_h, 1.0, dv_raw, false, lw.wv, false, 1.0, d_q_norm, self.compute_stream);
+
+            const d_q_in_bf16 = try self.arena.alloc(td_bf16);
+            try self.attn.rmsNormBwd(d_q_norm, q_in_bf16, q_nw, null, q_inv_rms, d_q_in_bf16, null, T, D, eps, self.compute_stream);
+            const d_attn_res_f32 = try self.arena.alloc(td_f32);
+            try self.moe.bf16ToFp32(d_q_in_bf16, d_attn_res_f32, @as(usize, T) * D, self.compute_stream);
+
+            if (lw.attn_query_f32) |aq| {
+                const d_h_from_attn = try self.arena.alloc(td_f32);
+                try self.moe.blockAttnResBwd(block_states_f32, hidden_in_f32, aq, d_attn_res_f32, d_block_states_f32, d_h_from_attn, null, T, n_blocks, 1, D, eps, true, self.compute_stream);
+                try self.helpers.addF32Inplace(d_hidden_in_accum, d_h_from_attn, @as(u64, T) * D, self.compute_stream);
+            } else {
+                try self.helpers.addF32Inplace(d_hidden_in_accum, d_attn_res_f32, @as(u64, T) * D, self.compute_stream);
+            }
+        } else {
+            const d_k_norm = try self.arena.alloc(td_bf16);
+            const d_v_norm = try self.arena.alloc(td_bf16);
+            try self.blas.gemmBf16(T, D, H_kv * D_h, 1.0, dk_raw, false, lw.wk, false, 0.0, d_k_norm, self.compute_stream);
+            try self.blas.gemmBf16(T, D, H_kv * D_h, 1.0, dv_raw, false, lw.wv, false, 0.0, d_v_norm, self.compute_stream);
+            if (!lw.is_local) {
+                try self.blas.gemmBf16(T, D, H_kv * K_conv, 1.0, d_k_dyn, false, lw.k_sconv_dyn_proj, false, 1.0, d_k_norm, self.compute_stream);
+                try self.blas.gemmBf16(T, D, H_kv * K_conv, 1.0, d_v_dyn, false, lw.v_sconv_dyn_proj, false, 1.0, d_v_norm, self.compute_stream);
+            }
+
+            const d_q_in_bf16 = try self.arena.alloc(td_bf16);
+            const d_k_in_bf16 = try self.arena.alloc(td_bf16);
+            const d_v_in_bf16 = try self.arena.alloc(td_bf16);
+            const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+            const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+            try self.attn.rmsNormBwd(d_q_norm, q_in_bf16, q_nw, null, q_inv_rms, d_q_in_bf16, null, T, D, eps, self.compute_stream);
+            try self.attn.rmsNormBwd(d_k_norm, k_in_bf16, k_nw, null, k_inv_rms, d_k_in_bf16, null, T, D, eps, self.compute_stream);
+            try self.attn.rmsNormBwd(d_v_norm, v_in_bf16, v_nw, null, v_inv_rms, d_v_in_bf16, null, T, D, eps, self.compute_stream);
+
+            var dq_f32 = try self.arena.alloc(td_f32);
+            var dk_f32 = try self.arena.alloc(td_f32);
+            var dv_f32 = try self.arena.alloc(td_f32);
+            try self.moe.bf16ToFp32(d_q_in_bf16, dq_f32, @as(usize, T) * D, self.compute_stream);
+            try self.moe.bf16ToFp32(d_k_in_bf16, dk_f32, @as(usize, T) * D, self.compute_stream);
+            try self.moe.bf16ToFp32(d_v_in_bf16, dv_f32, @as(usize, T) * D, self.compute_stream);
+
+            if (messages_f32 != null) {
+                const d_glat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                const dh0 = try self.arena.alloc(td_f32);
+                const dm0 = try self.arena.alloc(td_f32);
+                const dh1 = try self.arena.alloc(td_f32);
+                const dm1 = try self.arena.alloc(td_f32);
+                const dh2 = try self.arena.alloc(td_f32);
+                const dm2 = try self.arena.alloc(td_f32);
+                try self.moe.messageGateBwd(q_pre_mg, msg_slices[0], glat_bufs[0], lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, dq_f32, d_glat, dh0, dm0, T, D, R, eps, self.compute_stream);
+                try self.moe.messageGateBwd(k_pre_mg, msg_slices[1], glat_bufs[1], lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, dk_f32, d_glat, dh1, dm1, T, D, R, eps, self.compute_stream);
+                try self.moe.messageGateBwd(v_pre_mg, msg_slices[2], glat_bufs[2], lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, dv_f32, d_glat, dh2, dm2, T, D, R, eps, self.compute_stream);
+                dq_f32 = dh0;
+                dk_f32 = dh1;
+                dv_f32 = dh2;
+                if (d_messages_f32) |dmsgs| {
+                    try self.helpers.insertQSlice(dm0, dmsgs, T, 4, 0, D, self.compute_stream);
+                    try self.helpers.insertQSlice(dm1, dmsgs, T, 4, 1, D, self.compute_stream);
+                    try self.helpers.insertQSlice(dm2, dmsgs, T, 4, 2, D, self.compute_stream);
+                }
+            }
+
+            if (lw.attn_query_f32) |aq| {
+                const d_h_from_attn = try self.arena.alloc(td_f32);
+                if (lw.is_local) {
+                    // Q=1 BlockAttnRes: sum dq + dk + dv
+                    try self.helpers.addF32Inplace(dq_f32, dk_f32, @as(u64, T) * D, self.compute_stream);
+                    try self.helpers.addF32Inplace(dq_f32, dv_f32, @as(u64, T) * D, self.compute_stream);
+                    try self.moe.blockAttnResBwd(block_states_f32, hidden_in_f32, aq, dq_f32, d_block_states_f32, d_h_from_attn, null, T, n_blocks, 1, D, eps, true, self.compute_stream);
+                } else {
+                    const d_qkv_packed = try self.arena.alloc(@as(usize, T) * 3 * D * @sizeOf(f32));
+                    try self.helpers.insertQSlice(dq_f32, d_qkv_packed, T, 3, 0, D, self.compute_stream);
+                    try self.helpers.insertQSlice(dk_f32, d_qkv_packed, T, 3, 1, D, self.compute_stream);
+                    try self.helpers.insertQSlice(dv_f32, d_qkv_packed, T, 3, 2, D, self.compute_stream);
+                    try self.moe.blockAttnResBwd(block_states_f32, hidden_in_f32, aq, d_qkv_packed, d_block_states_f32, d_h_from_attn, null, T, n_blocks, 3, D, eps, true, self.compute_stream);
+                }
+                try self.helpers.addF32Inplace(d_hidden_in_accum, d_h_from_attn, @as(u64, T) * D, self.compute_stream);
+            } else {
+                try self.helpers.addF32Inplace(d_hidden_in_accum, dq_f32, @as(u64, T) * D, self.compute_stream);
+                try self.helpers.addF32Inplace(d_hidden_in_accum, dk_f32, @as(u64, T) * D, self.compute_stream);
+                try self.helpers.addF32Inplace(d_hidden_in_accum, dv_f32, @as(u64, T) * D, self.compute_stream);
+            }
+        }
+
+        try self.hip_ctx.memcpyAsync(d_hidden_in_f32, d_hidden_in_accum, td_f32, .DeviceToDevice, self.compute_stream);
+    }
+
+    fn runSparseMoeBackward(
+        self: *Inkling2Engine,
+        lw: *const LayerWeights,
+        x_bf16: ?*const anyopaque,
+        d_out_bf16: ?*const anyopaque,
+        d_x_bf16: ?*anyopaque,
+        T: u32,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const D: usize = self.cfg.hidden_size;
+        const I: usize = self.cfg.intermediate_size;
+        const E: usize = self.cfg.n_routed_experts;
+        const K_top: usize = self.cfg.num_experts_per_tok;
+
+        const router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
+        try self.blas.gemmBf16ToF32(T, E, D, 1.0, x_bf16, false, lw.router_w, true, 0.0, router_logits, self.compute_stream);
+
+        const topk_idx = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(i32));
+        const topk_w = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(f32));
+        try self.moe.moeRouterTopkFwd(router_logits, lw.router_bias_f32, topk_idx, topk_w, T, E, K_top, self.cfg.route_scale, self.compute_stream);
+
+        const d_x_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
+        const d_topk_w = try self.arena.allocZeroed(@as(usize, T) * K_top * @sizeOf(f32), self.compute_stream);
+
+        const e_chunk: usize = @min(E, 16);
+        const max_m: usize = @as(usize, T) * K_top;
+        const counts = try self.arena.alloc(e_chunk * @sizeOf(i32));
+        const offsets = try self.arena.alloc((e_chunk + 1) * @sizeOf(i32));
+        const cursors = try self.arena.alloc(e_chunk * @sizeOf(i32));
+        const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
+        const sorted_kpos = try self.arena.alloc(max_m * @sizeOf(i32));
+        const sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
+        const gathered = try self.arena.alloc(max_m * D * @sizeOf(u16));
+        const gate_up = try self.arena.alloc(max_m * 2 * I * @sizeOf(u16));
+        const act = try self.arena.alloc(max_m * I * @sizeOf(u16));
+        const exp_out = try self.arena.alloc(max_m * D * @sizeOf(u16));
+        const d_exp_out = try self.arena.alloc(max_m * D * @sizeOf(u16));
+        const d_act = try self.arena.alloc(max_m * I * @sizeOf(u16));
+        const d_gate_up = try self.arena.alloc(max_m * 2 * I * @sizeOf(u16));
+        const d_gathered = try self.arena.alloc(max_m * D * @sizeOf(u16));
+
+        var host_offsets: [17]i32 = undefined;
+
+        var e_start: usize = 0;
+        while (e_start < E) : (e_start += e_chunk) {
+            const cur_chunk = @min(e_chunk, E - e_start);
+            try self.moe.moeChunkBuildMap(topk_idx, topk_w, counts, offsets, cursors, sorted_toks, sorted_kpos, sorted_w, T, K_top, e_start, cur_chunk, self.compute_stream);
+            try self.hip_ctx.memcpyAsync(@ptrCast(&host_offsets), offsets, (cur_chunk + 1) * @sizeOf(i32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+
+            const m_chunk: usize = @intCast(host_offsets[cur_chunk]);
+            if (m_chunk == 0) continue;
+
+            try self.moe.moeGatherBf16(x_bf16, sorted_toks, gathered, m_chunk, D, self.compute_stream);
+
+            const w13_chunk_bf16 = rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D * @sizeOf(u16));
+            const w2_chunk_bf16 = rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I * @sizeOf(u16));
+
+            // Recompute expert forward for this chunk
+            for (0..cur_chunk) |le| {
+                const off0: usize = @intCast(host_offsets[le]);
+                const off1: usize = @intCast(host_offsets[le + 1]);
+                const m_e = off1 - off0;
+                if (m_e == 0) continue;
+
+                const x_e = rocm.hip.constPtrAdd(gathered, off0 * D * @sizeOf(u16));
+                const gu_e = rocm.hip.ptrAdd(gate_up, off0 * 2 * I * @sizeOf(u16));
+                const act_e = rocm.hip.ptrAdd(act, off0 * I * @sizeOf(u16));
+                const out_e = rocm.hip.ptrAdd(exp_out, off0 * D * @sizeOf(u16));
+                const w13_e = rocm.hip.constPtrAdd(w13_chunk_bf16, le * 2 * I * D * @sizeOf(u16));
+                const w2_e = rocm.hip.constPtrAdd(w2_chunk_bf16, le * D * I * @sizeOf(u16));
+
+                try self.blas.gemmBf16(m_e, 2 * I, D, 1.0, x_e, false, w13_e, true, 0.0, gu_e, self.compute_stream);
+                try self.moe.moeSwigluSoftcapFwd(gu_e, act_e, m_e, I, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, self.compute_stream);
+                try self.blas.gemmBf16(m_e, D, I, 1.0, act_e, false, w2_e, true, 0.0, out_e, self.compute_stream);
+            }
+
+            try self.moe.moeScatterAddBwd(d_out_bf16, exp_out, sorted_toks, sorted_kpos, sorted_w, d_exp_out, d_topk_w, m_chunk, D, K_top, self.compute_stream);
+
+            // Backward through w2 -> SwiGLU -> w13
+            for (0..cur_chunk) |le| {
+                const off0: usize = @intCast(host_offsets[le]);
+                const off1: usize = @intCast(host_offsets[le + 1]);
+                const m_e = off1 - off0;
+                if (m_e == 0) continue;
+
+                const gu_e = rocm.hip.constPtrAdd(gate_up, off0 * 2 * I * @sizeOf(u16));
+                const d_out_e = rocm.hip.constPtrAdd(d_exp_out, off0 * D * @sizeOf(u16));
+                const d_act_e = rocm.hip.ptrAdd(d_act, off0 * I * @sizeOf(u16));
+                const d_gu_e = rocm.hip.ptrAdd(d_gate_up, off0 * 2 * I * @sizeOf(u16));
+                const d_x_e = rocm.hip.ptrAdd(d_gathered, off0 * D * @sizeOf(u16));
+                const w13_e = rocm.hip.constPtrAdd(w13_chunk_bf16, le * 2 * I * D * @sizeOf(u16));
+                const w2_e = rocm.hip.constPtrAdd(w2_chunk_bf16, le * D * I * @sizeOf(u16));
+
+                try self.blas.gemmBf16(m_e, I, D, 1.0, d_out_e, false, w2_e, false, 0.0, d_act_e, self.compute_stream);
+                try self.moe.moeSwigluSoftcapBwd(gu_e, d_act_e, d_gu_e, m_e, I, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, self.compute_stream);
+                try self.blas.gemmBf16(m_e, D, 2 * I, 1.0, d_gu_e, false, w13_e, false, 0.0, d_x_e, self.compute_stream);
+            }
+
+            try self.moe.moeGatherBwdAdd(d_gathered, sorted_toks, d_x_f32, m_chunk, D, self.compute_stream);
+        }
+
+        // Router backward -> d_router_logits -> add into d_x_f32
+        const d_router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
+        const d_router_bf16 = try self.arena.alloc(@as(usize, T) * E * @sizeOf(u16));
+        const d_x_router_bf16 = try self.arena.alloc(@as(usize, T) * D * @sizeOf(u16));
+        try self.moe.moeRouterTopkBwd(router_logits, topk_idx, topk_w, d_topk_w, d_router_logits, T, E, K_top, self.cfg.route_scale, self.compute_stream);
+        try self.moe.fp32ToBf16(d_router_logits, d_router_bf16, @as(usize, T) * E, self.compute_stream);
+        try self.blas.gemmBf16(T, D, E, 1.0, d_router_bf16, false, lw.router_w, false, 0.0, d_x_router_bf16, self.compute_stream);
+        try self.helpers.addBf16ToF32(d_x_f32, d_x_router_bf16, @as(u64, T) * D, self.compute_stream);
+        try self.moe.fp32ToBf16(d_x_f32, d_x_bf16, @as(usize, T) * D, self.compute_stream);
+    }
+
+    /// Full Inkling-2-Mini / Varloop Forward + Backward pass with 3-tier async activation checkpointing
+    /// (`rocm.TierCache`), chunked Softcap-30 LM head (CE or Tinker RL losses), and exact `dP [K, D]`
+    /// gradient accumulation into `soft_prompt.grad_f32`!
+    pub fn forwardBackward(
+        self: *Inkling2Engine,
+        tokens: []const u32,
+        targets: []const i32,
+        weights_opt: ?[]const f32,
+        loss_type: LossFnType,
+        rl_inputs: ?RlLossInputs,
+        soft_prompt: ?*SoftPromptState,
+        active_passes_opt: ?u32,
+    ) !ForwardBackwardResult {
+        if (tokens.len == 0 or targets.len != tokens.len) return error.InvalidInputLength;
+        const passes = self.cfg.loop_config.clampPasses(active_passes_opt);
+        const D: u32 = self.cfg.hidden_size;
+        const V: u32 = self.cfg.unpadded_vocab_size;
+        const K_sp: u32 = if (soft_prompt) |sp| sp.num_tokens else 0;
+        const pinned_prefix_len: u32 = if (soft_prompt) |sp| sp.pinnedPrefixLen() else 0;
+        const T_tok: u32 = @intCast(tokens.len);
+        const T_total: u32 = K_sp + T_tok;
+        const core_start = self.cfg.loop_config.core_start;
+        const core_end = self.cfg.loop_config.core_end;
+        const core_len = self.cfg.loop_config.coreLayerCount();
+        const n_visits = self.cfg.numLayerVisits(passes);
+
+        self.arena.reset();
+
+        // 1. CPU AVX2 embed gather directly into HIP pinned staging buffer -> async H2D
+        const embed_bytes = @as(usize, T_total) * D * @sizeOf(u16);
+        const pinned_bf16 = try self.ensurePinnedEmbedBuffer(embed_bytes);
+        if (soft_prompt) |sp| {
+            self.embed.gatherWithSoftPromptToBf16(sp.host_params_f32, K_sp, tokens, pinned_bf16, true, 4);
+        } else {
+            self.embed.gatherToBf16(tokens, pinned_bf16, true, 4);
+        }
+
+        const td_f32: usize = @as(usize, T_total) * D * @sizeOf(f32);
+        const hidden_bf16 = try self.arena.alloc(@as(usize, T_total) * D * @sizeOf(u16));
+        try self.hip_ctx.memcpyAsync(hidden_bf16, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+        // Splice live GPU FP32 soft prompt params directly into [0..K) so GPU-only updates are always reflected
+        if (soft_prompt) |sp| {
+            if (K_sp > 0) {
+                try self.helpers.spliceSoftPromptBf16(sp.params_f32, hidden_bf16, @as(u64, K_sp) * D, self.compute_stream);
+            }
+        }
+
+        const cur_h = try self.arena.alloc(td_f32);
+        try self.moe.bf16ToFp32(hidden_bf16, cur_h, @as(usize, T_total) * D, self.compute_stream);
+
+        // Max Block AttnRes summaries <= 12
+        const max_blocks: u32 = 12;
+        const ckpt_slot_bytes: usize = td_f32;
+        var tier_cache = try rocm.TierCache.init(self.allocator, &self.hip_ctx, .{
+            .slot_bytes = ckpt_slot_bytes,
+            .num_slots = n_visits + passes + 4,
+            .tier1_slots = n_visits + passes + 4,
+            .use_vram_staging = true,
+        });
+        defer tier_cache.deinit();
+
+        // Track block_states on GPU for forward + checkpoint metadata per visit
+        const VisitMeta = struct {
+            phys_layer: u32,
+            pass_idx: u32,
+            n_blocks_in: u32,
+            has_messages: bool,
+            prev_n_blocks: u32,
+            prev_blocks_start: u32,
+            ckpt_h_slot: usize,
+        };
+        const visit_metas = try self.allocator.alloc(VisitMeta, n_visits);
+        defer self.allocator.free(visit_metas);
+
+        // Store block states buffer (max_blocks slots) & per-pass snapshots for cross-pass backward
+        const block_buf_a = try self.arena.alloc(@as(usize, T_total) * max_blocks * D * @sizeOf(f32));
+        const block_buf_b = try self.arena.alloc(@as(usize, T_total) * max_blocks * D * @sizeOf(f32));
+        var cur_blocks = block_buf_a;
+        var alt_blocks = block_buf_b;
+        var cur_n_blocks: u32 = 0;
+
+        const next_h = try self.arena.alloc(td_f32);
+        const pre_loop_h = try self.arena.alloc(td_f32);
+        const pre_loop_blocks = try self.arena.alloc(@as(usize, T_total) * max_blocks * D * @sizeOf(f32));
+        var pre_loop_n_blocks: u32 = 0;
+
+        // Per-pass saved end states `(prev_h, prev_blocks)` for loop passes `0 .. passes - 1`
+        const pass_end_h = try self.allocator.alloc(?*anyopaque, passes);
+        defer self.allocator.free(pass_end_h);
+        const pass_end_blocks = try self.allocator.alloc(?*anyopaque, passes);
+        defer self.allocator.free(pass_end_blocks);
+        const pass_end_n_blocks = try self.allocator.alloc(u32, passes);
+        defer self.allocator.free(pass_end_n_blocks);
+        for (0..passes) |p| {
+            pass_end_h[p] = try self.arena.alloc(td_f32);
+            pass_end_blocks[p] = try self.arena.alloc(@as(usize, T_total) * max_blocks * D * @sizeOf(f32));
+            pass_end_n_blocks[p] = 0;
+        }
+
+        // Also keep exact per-visit block_states snapshots in GPU arena for micro/medium or recomputable checkpoints
+        const visit_blocks_saved = try self.allocator.alloc(?*anyopaque, n_visits);
+        defer self.allocator.free(visit_blocks_saved);
+
+        var visit_cursor: usize = 0;
+
+        // --- FORWARD: Prelude [0 .. core_start) ---
+        var l: u32 = 0;
+        while (l < core_start) : (l += 1) {
+            try tier_cache.offloadAsync(visit_cursor, cur_h, self.compute_stream);
+            visit_blocks_saved[visit_cursor] = if (cur_n_blocks > 0) blk: {
+                const b = try self.arena.alloc(@as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32));
+                try self.hip_ctx.memcpyAsync(b, cur_blocks, @as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                break :blk b;
+            } else null;
+            visit_metas[visit_cursor] = .{
+                .phys_layer = l,
+                .pass_idx = 0,
+                .n_blocks_in = cur_n_blocks,
+                .has_messages = false,
+                .prev_n_blocks = 0,
+                .prev_blocks_start = 0,
+                .ckpt_h_slot = visit_cursor,
+            };
+
+            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, null, false);
+            if (self.cfg.isBlockBoundary(l)) {
+                try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                cur_n_blocks += 1;
+            }
+            try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+            visit_cursor += 1;
+        }
+
+        // Save pre-loop states
+        try self.hip_ctx.memcpyAsync(pre_loop_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
+        pre_loop_n_blocks = cur_n_blocks;
+        if (pre_loop_n_blocks > 0) {
+            try self.hip_ctx.memcpyAsync(pre_loop_blocks, cur_blocks, @as(usize, T_total) * pre_loop_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+        }
+
+        // --- FORWARD: Loop Core [core_start .. core_end) x passes ---
+        const msg_buf = try self.arena.alloc(@as(usize, T_total) * 4 * D * @sizeOf(f32));
+        var pass_idx: u32 = 0;
+        while (pass_idx < passes) : (pass_idx += 1) {
+            var prev_loop_slice: ?*anyopaque = null;
+            var prev_loop_slice_n: u32 = 0;
+            var prev_blocks_start: u32 = 0;
+            if (pass_idx > 0) {
+                const prev_total_b = pass_end_n_blocks[pass_idx - 1];
+                // Skip pre_loop blocks + 1 block appended by core_start boundary (per reference_modeling_inkling2_loop.py:1443)
+                prev_blocks_start = @min(pre_loop_n_blocks + 1, prev_total_b);
+                prev_loop_slice_n = prev_total_b - prev_blocks_start;
+                if (prev_loop_slice_n > 0) {
+                    prev_loop_slice = try self.arena.alloc(@as(usize, T_total) * prev_loop_slice_n * D * @sizeOf(f32));
+                    try self.helpers.sliceBlockStates(pass_end_blocks[pass_idx - 1], prev_loop_slice, T_total, prev_total_b, prev_blocks_start, prev_loop_slice_n, D, self.compute_stream);
+                }
+                // Restart from pre-loop state
+                try self.hip_ctx.memcpyAsync(cur_h, pre_loop_h, td_f32, .DeviceToDevice, self.compute_stream);
+                cur_n_blocks = pre_loop_n_blocks;
+                if (cur_n_blocks > 0) {
+                    try self.hip_ctx.memcpyAsync(cur_blocks, pre_loop_blocks, @as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                }
+            }
+
+            var cl: u32 = 0;
+            while (cl < core_len) : (cl += 1) {
+                const phys_l = core_start + cl;
+                try tier_cache.offloadAsync(visit_cursor, cur_h, self.compute_stream);
+                visit_blocks_saved[visit_cursor] = if (cur_n_blocks > 0) blk: {
+                    const b = try self.arena.alloc(@as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32));
+                    try self.hip_ctx.memcpyAsync(b, cur_blocks, @as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                    break :blk b;
+                } else null;
+                visit_metas[visit_cursor] = .{
+                    .phys_layer = phys_l,
+                    .pass_idx = pass_idx,
+                    .n_blocks_in = cur_n_blocks,
+                    .has_messages = pass_idx > 0,
+                    .prev_n_blocks = prev_loop_slice_n,
+                    .prev_blocks_start = prev_blocks_start,
+                    .ckpt_h_slot = visit_cursor,
+                };
+
+                var maybe_msgs: ?*const anyopaque = null;
+                if (pass_idx > 0) {
+                    const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
+                    try self.moe.blockAttnResFwd(prev_loop_slice, pass_end_h[pass_idx - 1], q_ptr, msg_buf, T_total, prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream);
+                    maybe_msgs = msg_buf;
+                }
+
+                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, next_h, null, false);
+                if (self.cfg.isBlockBoundary(phys_l)) {
+                    try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
+                    std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                    cur_n_blocks += 1;
+                }
+                try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+                visit_cursor += 1;
+            }
+
+            // Record pass end states
+            try self.hip_ctx.memcpyAsync(pass_end_h[pass_idx], cur_h, td_f32, .DeviceToDevice, self.compute_stream);
+            pass_end_n_blocks[pass_idx] = cur_n_blocks;
+            if (cur_n_blocks > 0) {
+                try self.hip_ctx.memcpyAsync(pass_end_blocks[pass_idx], cur_blocks, @as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+            }
+        }
+
+        // --- FORWARD: Coda [core_end .. num_hidden_layers) ---
+        l = core_end;
+        while (l < self.cfg.num_hidden_layers) : (l += 1) {
+            try tier_cache.offloadAsync(visit_cursor, cur_h, self.compute_stream);
+            visit_blocks_saved[visit_cursor] = if (cur_n_blocks > 0) blk: {
+                const b = try self.arena.alloc(@as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32));
+                try self.hip_ctx.memcpyAsync(b, cur_blocks, @as(usize, T_total) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                break :blk b;
+            } else null;
+            visit_metas[visit_cursor] = .{
+                .phys_layer = l,
+                .pass_idx = passes - 1,
+                .n_blocks_in = cur_n_blocks,
+                .has_messages = false,
+                .prev_n_blocks = 0,
+                .prev_blocks_start = 0,
+                .ckpt_h_slot = visit_cursor,
+            };
+
+            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, null, false);
+            if (self.cfg.isBlockBoundary(l)) {
+                try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                cur_n_blocks += 1;
+            }
+            try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+            visit_cursor += 1;
+        }
+
+        // --- Final BlockAttnRes + Final RMSNorm ---
+        const pre_final_h = try self.arena.alloc(td_f32);
+        try self.hip_ctx.memcpyAsync(pre_final_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
+        const final_res_f32 = try self.arena.alloc(td_f32);
+        try self.moe.blockAttnResFwd(cur_blocks, pre_final_h, self.weights.final_query_f32, final_res_f32, T_total, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+
+        const final_in_bf16 = try self.arena.alloc(@as(usize, T_total) * D * @sizeOf(u16));
+        const final_norm_bf16 = try self.arena.alloc(@as(usize, T_total) * D * @sizeOf(u16));
+        const final_inv_rms = try self.arena.alloc(@as(usize, T_total) * @sizeOf(f32));
+        try self.moe.fp32ToBf16(final_res_f32, final_in_bf16, @as(usize, T_total) * D, self.compute_stream);
+        try self.attn.rmsNormFwd(final_in_bf16, self.weights.final_norm_w, null, final_norm_bf16, final_inv_rms, T_total, D, self.cfg.rms_norm_eps, self.compute_stream);
+
+        // --- Chunked Softcap-30 LM Head + Loss + d_final_norm ---
+        const d_final_norm_bf16 = try self.arena.allocZeroed(@as(usize, T_total) * D * @sizeOf(u16), self.compute_stream);
+
+        // Upload targets & weights for token slice `[K_sp .. K_sp + T_tok)`
+        const tgt_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(i32));
+        try self.hip_ctx.memcpyAsync(tgt_gpu, @ptrCast(targets.ptr), @as(usize, T_tok) * @sizeOf(i32), .HostToDevice, self.compute_stream);
+
+        const host_w = try self.allocator.alloc(f32, T_tok);
+        defer self.allocator.free(host_w);
+        var w_sum: f64 = 0.0;
+        for (0..T_tok) |i| {
+            const wi: f32 = if (weights_opt) |ws| ws[i] else if (targets[i] >= 0) 1.0 else 0.0;
+            host_w[i] = wi;
+            if (targets[i] >= 0) w_sum += wi;
+        }
+        const inv_w_sum: f32 = if (w_sum > 0.0) @floatCast(1.0 / w_sum) else 1.0;
+        const w_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+        try self.hip_ctx.memcpyAsync(w_gpu, @ptrCast(host_w.ptr), @as(usize, T_tok) * @sizeOf(f32), .HostToDevice, self.compute_stream);
+
+        const logp_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+        const nll_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+        const chunk_t_max: u32 = @min(T_tok, 1024);
+        const logits_chunk = try self.arena.alloc(@as(usize, chunk_t_max) * V * @sizeOf(f32));
+        const d_logits_bf16 = try self.arena.alloc(@as(usize, chunk_t_max) * V * @sizeOf(u16));
+
+        var total_loss: f32 = 0.0;
+        const tok_norm_base = rocm.hip.constPtrAdd(final_norm_bf16, @as(usize, K_sp) * D * @sizeOf(u16));
+        const tok_dnorm_base = rocm.hip.ptrAdd(d_final_norm_bf16, @as(usize, K_sp) * D * @sizeOf(u16));
+
+        if (loss_type == .cross_entropy) {
+            var c_start: u32 = 0;
+            while (c_start < T_tok) : (c_start += chunk_t_max) {
+                const ct = @min(chunk_t_max, T_tok - c_start);
+                const h_c = rocm.hip.constPtrAdd(tok_norm_base, @as(usize, c_start) * D * @sizeOf(u16));
+                const dh_c = rocm.hip.ptrAdd(tok_dnorm_base, @as(usize, c_start) * D * @sizeOf(u16));
+                const tgt_c = rocm.hip.constPtrAdd(tgt_gpu, @as(usize, c_start) * @sizeOf(i32));
+                const w_c = rocm.hip.constPtrAdd(w_gpu, @as(usize, c_start) * @sizeOf(f32));
+                const lp_c = rocm.hip.ptrAdd(logp_gpu, @as(usize, c_start) * @sizeOf(f32));
+                const nll_c = rocm.hip.ptrAdd(nll_gpu, @as(usize, c_start) * @sizeOf(f32));
+
+                try self.blas.gemmBf16ToF32(ct, V, D, 1.0, h_c, false, self.weights.lm_head_w, true, 0.0, logits_chunk, self.compute_stream);
+                try self.moe.softcapCrossEntropyFused(logits_chunk, tgt_c, w_c, lp_c, nll_c, logits_chunk, ct, V, self.cfg.final_logit_softcapping, inv_w_sum, self.compute_stream);
+                try self.moe.fp32ToBf16(logits_chunk, d_logits_bf16, @as(usize, ct) * V, self.compute_stream);
+                try self.blas.gemmBf16(ct, D, V, 1.0, d_logits_bf16, false, self.weights.lm_head_w, false, 0.0, dh_c, self.compute_stream);
+            }
+            const host_nll = try self.allocator.alloc(f32, T_tok);
+            defer self.allocator.free(host_nll);
+            try self.hip_ctx.memcpyAsync(@ptrCast(host_nll.ptr), nll_gpu, @as(usize, T_tok) * @sizeOf(f32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+            var nll_sum: f64 = 0.0;
+            for (0..T_tok) |i| {
+                if (targets[i] >= 0) nll_sum += @as(f64, host_nll[i]) * @as(f64, host_w[i]);
+            }
+            total_loss = @floatCast(nll_sum * @as(f64, inv_w_sum));
+        } else {
+            // RL Loss path (`importance_sampling`, `ppo`, `dr_grpo`, `cispo`, `dro`):
+            // Pass 1: chunked softcapLogprobsFwd -> logp_gpu + lse_gpu
+            const lse_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+            var c_start: u32 = 0;
+            while (c_start < T_tok) : (c_start += chunk_t_max) {
+                const ct = @min(chunk_t_max, T_tok - c_start);
+                const h_c = rocm.hip.constPtrAdd(tok_norm_base, @as(usize, c_start) * D * @sizeOf(u16));
+                const tgt_c = rocm.hip.constPtrAdd(tgt_gpu, @as(usize, c_start) * @sizeOf(i32));
+                const lp_c = rocm.hip.ptrAdd(logp_gpu, @as(usize, c_start) * @sizeOf(f32));
+                const lse_c = rocm.hip.ptrAdd(lse_gpu, @as(usize, c_start) * @sizeOf(f32));
+                try self.blas.gemmBf16ToF32(ct, V, D, 1.0, h_c, false, self.weights.lm_head_w, true, 0.0, logits_chunk, self.compute_stream);
+                try self.moe.softcapLogprobsFwd(logits_chunk, tgt_c, lp_c, lse_c, ct, V, self.cfg.final_logit_softcapping, self.compute_stream);
+            }
+
+            const rl = rl_inputs orelse RlLossInputs{};
+            const old_lp_gpu: ?*anyopaque = if (rl.old_logprobs) |olp| blk: {
+                const b = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+                try self.hip_ctx.memcpyAsync(b, @ptrCast(olp.ptr), @as(usize, T_tok) * @sizeOf(f32), .HostToDevice, self.compute_stream);
+                break :blk b;
+            } else logp_gpu;
+            const ref_lp_gpu: ?*anyopaque = if (rl.ref_logprobs) |rlp| blk: {
+                const b = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+                try self.hip_ctx.memcpyAsync(b, @ptrCast(rlp.ptr), @as(usize, T_tok) * @sizeOf(f32), .HostToDevice, self.compute_stream);
+                break :blk b;
+            } else null;
+            const adv_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+            if (rl.advantages) |adv| {
+                try self.hip_ctx.memcpyAsync(adv_gpu, @ptrCast(adv.ptr), @as(usize, T_tok) * @sizeOf(f32), .HostToDevice, self.compute_stream);
+            } else {
+                const ones = try self.allocator.alloc(f32, T_tok);
+                defer self.allocator.free(ones);
+                @memset(ones, 1.0);
+                try self.hip_ctx.memcpyAsync(adv_gpu, @ptrCast(ones.ptr), @as(usize, T_tok) * @sizeOf(f32), .HostToDevice, self.compute_stream);
+            }
+
+            const d_logp_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
+            const scalar_loss_gpu = try self.arena.alloc(256);
+            try self.moe.tinkerRlLossFwdBwd(logp_gpu, old_lp_gpu, ref_lp_gpu, adv_gpu, w_gpu, nll_gpu, d_logp_gpu, scalar_loss_gpu, T_tok, .{
+                .loss_type = loss_type,
+                .inv_norm = inv_w_sum,
+                .clip_low_bound = rl.clip_low,
+                .clip_high_bound = rl.clip_high,
+                .kl_beta = rl.kl_beta,
+            }, self.compute_stream);
+            try self.hip_ctx.memcpyAsync(@ptrCast(&total_loss), scalar_loss_gpu, @sizeOf(f32), .DeviceToHost, self.compute_stream);
+
+            // Pass 2: chunked softcapLogprobsBwd -> d_final_norm_bf16
+            c_start = 0;
+            while (c_start < T_tok) : (c_start += chunk_t_max) {
+                const ct = @min(chunk_t_max, T_tok - c_start);
+                const h_c = rocm.hip.constPtrAdd(tok_norm_base, @as(usize, c_start) * D * @sizeOf(u16));
+                const dh_c = rocm.hip.ptrAdd(tok_dnorm_base, @as(usize, c_start) * D * @sizeOf(u16));
+                const tgt_c = rocm.hip.constPtrAdd(tgt_gpu, @as(usize, c_start) * @sizeOf(i32));
+                const lse_c = rocm.hip.constPtrAdd(lse_gpu, @as(usize, c_start) * @sizeOf(f32));
+                const dlp_c = rocm.hip.constPtrAdd(d_logp_gpu, @as(usize, c_start) * @sizeOf(f32));
+                try self.blas.gemmBf16ToF32(ct, V, D, 1.0, h_c, false, self.weights.lm_head_w, true, 0.0, logits_chunk, self.compute_stream);
+                try self.moe.softcapLogprobsBwd(logits_chunk, lse_c, tgt_c, dlp_c, logits_chunk, ct, V, self.cfg.final_logit_softcapping, self.compute_stream);
+                try self.moe.fp32ToBf16(logits_chunk, d_logits_bf16, @as(usize, ct) * V, self.compute_stream);
+                try self.blas.gemmBf16(ct, D, V, 1.0, d_logits_bf16, false, self.weights.lm_head_w, false, 0.0, dh_c, self.compute_stream);
+            }
+        }
+
+        // Download per-token logprobs
+        const host_logprobs = try self.allocator.alloc(f32, T_tok);
+        errdefer self.allocator.free(host_logprobs);
+        try self.hip_ctx.memcpyAsync(@ptrCast(host_logprobs.ptr), logp_gpu, @as(usize, T_tok) * @sizeOf(f32), .DeviceToHost, self.compute_stream);
+
+        // --- REVERSE-MODE BACKWARD THROUGH LAYERS ---
+        const d_final_in_bf16 = try self.arena.alloc(@as(usize, T_total) * D * @sizeOf(u16));
+        try self.attn.rmsNormBwd(d_final_norm_bf16, final_in_bf16, self.weights.final_norm_w, null, final_inv_rms, d_final_in_bf16, null, T_total, D, self.cfg.rms_norm_eps, self.compute_stream);
+        const d_final_res_f32 = try self.arena.alloc(td_f32);
+        try self.moe.bf16ToFp32(d_final_in_bf16, d_final_res_f32, @as(usize, T_total) * D, self.compute_stream);
+
+        const d_cur_h = try self.arena.alloc(td_f32);
+        const d_cur_blocks = try self.arena.allocZeroed(@as(usize, T_total) * max_blocks * D * @sizeOf(f32), self.compute_stream);
+        try self.moe.blockAttnResBwd(cur_blocks, pre_final_h, self.weights.final_query_f32, d_final_res_f32, d_cur_blocks, d_cur_h, null, T_total, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, false, self.compute_stream);
+
+        // Gradient buffers for cross-pass loop states
+        const d_pre_loop_h = try self.arena.allocZeroed(td_f32, self.compute_stream);
+        const d_pre_loop_blocks = try self.arena.allocZeroed(@as(usize, T_total) * max_blocks * D * @sizeOf(f32), self.compute_stream);
+        const d_prev_pass_h = try self.arena.allocZeroed(td_f32, self.compute_stream);
+        const d_prev_pass_blocks = try self.arena.allocZeroed(@as(usize, T_total) * max_blocks * D * @sizeOf(f32), self.compute_stream);
+        const d_msg_buf = try self.arena.alloc(@as(usize, T_total) * 4 * D * @sizeOf(f32));
+        const prefetched_h = try self.arena.alloc(td_f32);
+        const d_next_h = try self.arena.alloc(td_f32);
+
+        // Walk all visits in reverse order (`n_visits - 1` down to `0`)
+        var vi: usize = n_visits;
+        while (vi > 0) {
+            vi -= 1;
+            const vm = visit_metas[vi];
+            const phys_l = vm.phys_layer;
+            const is_boundary = self.cfg.isBlockBoundary(phys_l);
+
+            // Prefetch layer input checkpoint from TierCache
+            try tier_cache.prefetchAsync(vm.ckpt_h_slot, prefetched_h, self.compute_stream);
+            try tier_cache.waitReady(vm.ckpt_h_slot, self.compute_stream);
+
+            // If this layer appended `hidden_in` to block_states after forward, extract that boundary grad
+            var d_boundary_h: ?*anyopaque = null;
+            if (is_boundary) {
+                const n_after = vm.n_blocks_in + 1;
+                d_boundary_h = try self.arena.alloc(td_f32);
+                try self.helpers.sliceBlockStates(d_cur_blocks, d_boundary_h, T_total, n_after, vm.n_blocks_in, 1, D, self.compute_stream);
+                // Compact d_cur_blocks from `n_after` back to `vm.n_blocks_in`
+                if (vm.n_blocks_in > 0) {
+                    const tmp_b = try self.arena.alloc(@as(usize, T_total) * vm.n_blocks_in * D * @sizeOf(f32));
+                    try self.helpers.sliceBlockStates(d_cur_blocks, tmp_b, T_total, n_after, 0, vm.n_blocks_in, D, self.compute_stream);
+                    try self.hip_ctx.memcpyAsync(d_cur_blocks, tmp_b, @as(usize, T_total) * vm.n_blocks_in * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                }
+            }
+
+            // Recompute cross-pass messages if pass_idx > 0
+            var maybe_msgs: ?*const anyopaque = null;
+            var maybe_prev_slice: ?*anyopaque = null;
+            if (vm.has_messages) {
+                const cl = phys_l - core_start;
+                const prev_total_b = pass_end_n_blocks[vm.pass_idx - 1];
+                if (vm.prev_n_blocks > 0) {
+                    maybe_prev_slice = try self.arena.alloc(@as(usize, T_total) * vm.prev_n_blocks * D * @sizeOf(f32));
+                    try self.helpers.sliceBlockStates(pass_end_blocks[vm.pass_idx - 1], maybe_prev_slice, T_total, prev_total_b, vm.prev_blocks_start, vm.prev_n_blocks, D, self.compute_stream);
+                }
+                const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
+                try self.moe.blockAttnResFwd(maybe_prev_slice, pass_end_h[vm.pass_idx - 1], q_ptr, msg_buf, T_total, vm.prev_n_blocks, 4, D, self.cfg.rms_norm_eps, self.compute_stream);
+                maybe_msgs = msg_buf;
+            }
+
+            try self.runLayerBackward(
+                phys_l,
+                T_total,
+                pinned_prefix_len,
+                prefetched_h,
+                visit_blocks_saved[vi],
+                vm.n_blocks_in,
+                maybe_msgs,
+                d_cur_h,
+                d_next_h,
+                d_cur_blocks,
+                if (vm.has_messages) d_msg_buf else null,
+            );
+
+            if (d_boundary_h) |dbh| {
+                try self.helpers.addF32Inplace(d_next_h, dbh, @as(u64, T_total) * D, self.compute_stream);
+            }
+
+            // Backprop cross-pass message grads into `d_prev_pass_h` and `d_prev_pass_blocks`
+            if (vm.has_messages) {
+                const cl = phys_l - core_start;
+                const prev_total_b = pass_end_n_blocks[vm.pass_idx - 1];
+                const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
+                const d_prev_h_contrib = try self.arena.alloc(td_f32);
+                const d_prev_slice_contrib = if (vm.prev_n_blocks > 0)
+                    try self.arena.allocZeroed(@as(usize, T_total) * vm.prev_n_blocks * D * @sizeOf(f32), self.compute_stream)
+                else
+                    null;
+                try self.moe.blockAttnResBwd(
+                    maybe_prev_slice,
+                    pass_end_h[vm.pass_idx - 1],
+                    q_ptr,
+                    d_msg_buf,
+                    d_prev_slice_contrib,
+                    d_prev_h_contrib,
+                    null,
+                    T_total,
+                    vm.prev_n_blocks,
+                    4,
+                    D,
+                    self.cfg.rms_norm_eps,
+                    false,
+                    self.compute_stream,
+                );
+                try self.helpers.addF32Inplace(d_prev_pass_h, d_prev_h_contrib, @as(u64, T_total) * D, self.compute_stream);
+                if (d_prev_slice_contrib) |dpsc| {
+                    try self.helpers.addBlockSliceGrad(dpsc, d_prev_pass_blocks, T_total, prev_total_b, vm.prev_blocks_start, vm.prev_n_blocks, D, self.compute_stream);
+                }
+            }
+
+            // Handle loop pass boundary transitions in reverse
+            if (self.cfg.isLoopLayer(phys_l) and phys_l == core_start) {
+                // Finished backward through pass `vm.pass_idx` -> accumulate into pre_loop grads!
+                try self.helpers.addF32Inplace(d_pre_loop_h, d_next_h, @as(u64, T_total) * D, self.compute_stream);
+                if (pre_loop_n_blocks > 0) {
+                    try self.helpers.addF32Inplace(d_pre_loop_blocks, d_cur_blocks, @as(u64, T_total) * pre_loop_n_blocks * D, self.compute_stream);
+                }
+                if (vm.pass_idx > 0) {
+                    // Hand off accumulated cross-pass grads to pass `vm.pass_idx - 1`
+                    const prev_total_b = pass_end_n_blocks[vm.pass_idx - 1];
+                    try self.hip_ctx.memcpyAsync(d_cur_h, d_prev_pass_h, td_f32, .DeviceToDevice, self.compute_stream);
+                    try self.hip_ctx.memsetAsync(d_prev_pass_h, 0, td_f32, self.compute_stream);
+                    if (prev_total_b > 0) {
+                        try self.hip_ctx.memcpyAsync(d_cur_blocks, d_prev_pass_blocks, @as(usize, T_total) * prev_total_b * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                        try self.hip_ctx.memsetAsync(d_prev_pass_blocks, 0, @as(usize, T_total) * prev_total_b * D * @sizeOf(f32), self.compute_stream);
+                    }
+                } else {
+                    // Exiting loop core back into Prelude: load total accumulated pre_loop grads!
+                    try self.hip_ctx.memcpyAsync(d_cur_h, d_pre_loop_h, td_f32, .DeviceToDevice, self.compute_stream);
+                    if (pre_loop_n_blocks > 0) {
+                        try self.hip_ctx.memcpyAsync(d_cur_blocks, d_pre_loop_blocks, @as(usize, T_total) * pre_loop_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                    }
+                }
+            } else {
+                try self.hip_ctx.memcpyAsync(d_cur_h, d_next_h, td_f32, .DeviceToDevice, self.compute_stream);
+            }
+        }
+
+        // Accumulate exact FP32 soft-prompt gradient `d_cur_h[0..K_sp, :]` into `soft_prompt.grad_f32`!
+        var grad_norm: f32 = 0.0;
+        if (soft_prompt) |sp| {
+            if (K_sp > 0) {
+                try self.helpers.addF32Inplace(sp.grad_f32, d_cur_h, @as(u64, K_sp) * D, self.compute_stream);
+                grad_norm = try sp.computeGradNormL2(self.compute_stream);
+            }
+        }
+        try self.hip_ctx.streamSynchronize(self.compute_stream);
+
+        return .{
+            .allocator = self.allocator,
+            .loss = total_loss,
+            .logprobs = host_logprobs,
+            .grad_norm = grad_norm,
+            .num_tokens = T_tok,
+            .active_passes = passes,
+            .tier_cache_bytes_offloaded = tier_cache.stats.bytes_offloaded,
+            .tier_cache_bytes_prefetched = tier_cache.stats.bytes_prefetched,
+        };
+    }
+
+    /// Update active soft prompt `P [K, D]` on GPU using AdamW (ELM) or Muon (CSPD) and clear `dP`.
+    pub fn optimStep(
+        self: *Inkling2Engine,
+        soft_prompt: *SoftPromptState,
+        lr_override: ?f32,
+        optimizer_override: ?config.OptimizerType,
+    ) !OptimStepResult {
+        const opt = optimizer_override orelse soft_prompt.cfg.optimizer;
+        const lr = lr_override orelse soft_prompt.cfg.learning_rate;
+        const grad_norm = try soft_prompt.computeGradNormL2(self.compute_stream);
+        soft_prompt.step += 1;
+
+        switch (opt) {
+            .adamw => {
+                try self.moe.adamwStep(
+                    soft_prompt.params_f32,
+                    soft_prompt.grad_f32,
+                    soft_prompt.opt_m_f32,
+                    soft_prompt.opt_v_f32,
+                    self.norm_sq_gpu,
+                    soft_prompt.numElements(),
+                    .{
+                        .lr = lr,
+                        .beta1 = soft_prompt.cfg.adam_beta1,
+                        .beta2 = soft_prompt.cfg.adam_beta2,
+                        .eps = soft_prompt.cfg.adam_eps,
+                        .weight_decay = soft_prompt.cfg.weight_decay,
+                        .max_grad_norm = soft_prompt.cfg.grad_clip_norm,
+                        .step = soft_prompt.step,
+                    },
+                    self.compute_stream,
+                );
+            },
+            .muon => {
+                const K = soft_prompt.num_tokens;
+                const D = soft_prompt.hidden_size;
+                if (self.muon_scratch == null or self.muon_scratch.?.k_cap < K or self.muon_scratch.?.d_cap < D) {
+                    if (self.muon_scratch) |*old| old.deinit(&self.hip_ctx);
+                    self.muon_scratch = try kernels_moe.MuonScratch.init(&self.hip_ctx, @max(K, 32), D);
+                }
+                try self.moe.muonStep(
+                    soft_prompt.params_f32,
+                    soft_prompt.grad_f32,
+                    soft_prompt.opt_m_f32,
+                    &self.muon_scratch.?,
+                    K,
+                    D,
+                    .{
+                        .lr = lr,
+                        .momentum = soft_prompt.cfg.muon_momentum,
+                        .weight_decay = soft_prompt.cfg.weight_decay,
+                        .nesterov = true,
+                        .ns_steps = soft_prompt.cfg.muon_ns_steps,
+                    },
+                    self.compute_stream,
+                );
+            },
+        }
+
+        try soft_prompt.zeroGrad(self.compute_stream);
+        try soft_prompt.downloadToHost(null, self.compute_stream);
+
+        var p_sq: f64 = 0.0;
+        for (soft_prompt.host_params_f32) |v| p_sq += @as(f64, v) * @as(f64, v);
+
+        return .{
+            .step = soft_prompt.step,
+            .grad_norm = grad_norm,
+            .param_norm = @floatCast(@sqrt(p_sq)),
+            .optimizer = opt,
+        };
+    }
+
+    /// Run full autoregressive sampling (`prefill` + `decode`) with Hybrid KV Cache, optional Soft Prompt,
+    /// `varloop` dynamic passes / shared-KV mode, and optional **LoopCD** (`hidden` or `logits`)!
+    pub fn sample(
+        self: *Inkling2Engine,
+        prompt_tokens: []const u32,
+        params: SamplingParams,
+        soft_prompt: ?*const SoftPromptState,
+        external_kv: ?*HybridKvCache,
+    ) !SampleResult {
+        try self.cfg.validateLoopOverride(params.num_passes, params.loop_share_cache, params.loopcd, false);
+
+        const passes = self.cfg.loop_config.clampPasses(params.num_passes);
+        const share_kv = params.loop_share_cache orelse self.cfg.loop_config.loop_share_cache;
+        const K_sp: u32 = if (soft_prompt) |sp| sp.num_tokens else 0;
+        const pin_len: u32 = if (soft_prompt) |sp| sp.pinnedPrefixLen() else 0;
+        const max_seq: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len)) + params.max_tokens + 4;
+
+        var owned_kv: ?HybridKvCache = null;
+        defer if (owned_kv) |*kvc| kvc.deinit();
+
+        const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else blk: {
+            owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
+            break :blk &owned_kv.?;
+        };
+        kv_cache.pinned_prefix_len = pin_len;
+        try kv_cache.reset(self.compute_stream);
+
+        const V: usize = self.cfg.unpadded_vocab_size;
+        const logits_expert = try self.allocator.alloc(f32, V);
+        defer self.allocator.free(logits_expert);
+        const logits_amateur = try self.allocator.alloc(f32, V);
+        defer self.allocator.free(logits_amateur);
+
+        var out_tokens: std.ArrayList(u32) = .empty;
+        errdefer out_tokens.deinit(self.allocator);
+        var out_logprobs: std.ArrayList(f32) = .empty;
+        errdefer out_logprobs.deinit(self.allocator);
+
+        var prng = std.Random.DefaultPrng.init(params.seed);
+        const rng = prng.random();
+
+        // Prefill `[soft_prompt, prompt_tokens]`
+        const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
+        var loopcd_applied = false;
+        if (prefill_len > 0) {
+            loopcd_applied = try self.runInferenceStep(
+                prompt_tokens,
+                soft_prompt,
+                0,
+                passes,
+                pin_len,
+                params.loopcd,
+                kv_cache,
+                logits_expert,
+                logits_amateur,
+            );
+            kv_cache.seq_len = prefill_len;
+        }
+
+        // Autoregressive decode loop
+        var gen: u32 = 0;
+        while (gen < params.max_tokens) : (gen += 1) {
+            const pick = applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
+            try out_tokens.append(self.allocator, pick.token);
+            try out_logprobs.append(self.allocator, pick.logprob);
+
+            if (pick.token == self.cfg.eos_token_id) break;
+            if (params.stop_token_id) |st| {
+                if (pick.token == st) break;
+            }
+            if (gen + 1 >= params.max_tokens) break;
+
+            const single = [_]u32{pick.token};
+            loopcd_applied = try self.runInferenceStep(
+                &single,
+                null,
+                kv_cache.seq_len,
+                passes,
+                pin_len,
+                params.loopcd,
+                kv_cache,
+                logits_expert,
+                logits_amateur,
+            );
+            kv_cache.seq_len += 1;
+        }
+
+        return .{
+            .allocator = self.allocator,
+            .tokens = try out_tokens.toOwnedSlice(self.allocator),
+            .logprobs = try out_logprobs.toOwnedSlice(self.allocator),
+            .active_passes = passes,
+            .loop_share_cache = share_kv,
+            .loopcd_applied = loopcd_applied,
+        };
+    }
+
+    /// Runs Prelude -> Loop Core (P passes, capturing amateur state if LoopCD enabled) -> Coda -> LM Head
+    /// for either prefill (`T >= 1`) or single-token decode (`T == 1`), returning the last-token logits
+    /// in `logits_expert_out` (and `logits_amateur_out` when `loopcd.mode == .logits`).
+    fn runInferenceStep(
+        self: *Inkling2Engine,
+        tokens: []const u32,
+        soft_prompt: ?*const SoftPromptState,
+        pos_offset: u32,
+        passes: u32,
+        pinned_prefix_len: u32,
+        loopcd: LoopCDConfig,
+        kv_cache: *HybridKvCache,
+        logits_expert_out: []f32,
+        logits_amateur_out: []f32,
+    ) !bool {
+        self.arena.reset();
+
+        const D: u32 = self.cfg.hidden_size;
+        const V: u32 = self.cfg.unpadded_vocab_size;
+        const K_sp: u32 = if (soft_prompt) |sp| sp.num_tokens else 0;
+        const T: u32 = K_sp + @as(u32, @intCast(tokens.len));
+        const core_start = self.cfg.loop_config.core_start;
+        const core_len = self.cfg.loop_config.coreLayerCount();
+        const max_blocks: u32 = 12;
+        const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
+
+        // Gather embeddings via AVX2 into pinned host buffer -> H2D
+        const embed_bytes = @as(usize, T) * D * @sizeOf(u16);
+        const pinned_bf16 = try self.ensurePinnedEmbedBuffer(embed_bytes);
+        if (soft_prompt) |sp| {
+            self.embed.gatherWithSoftPromptToBf16(sp.host_params_f32, K_sp, tokens, pinned_bf16, true, 4);
+        } else {
+            self.embed.gatherToBf16(tokens, pinned_bf16, true, 4);
+        }
+
+        const hidden_bf16 = try self.arena.alloc(embed_bytes);
+        try self.hip_ctx.memcpyAsync(hidden_bf16, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+        const cur_h = try self.arena.alloc(td_f32);
+        const next_h = try self.arena.alloc(td_f32);
+        try self.moe.bf16ToFp32(hidden_bf16, cur_h, @as(usize, T) * D, self.compute_stream);
+
+        var cur_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var alt_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var cur_n_blocks: u32 = 0;
+
+        // 1. Prelude
+        var l: u32 = 0;
+        while (l < core_start) : (l += 1) {
+            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, kv_cache, false);
+            if (self.cfg.isBlockBoundary(l)) {
+                try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                cur_n_blocks += 1;
+            }
+            try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+        }
+
+        // Save pre-loop states
+        const pre_loop_h = try self.arena.alloc(td_f32);
+        const pre_loop_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        const pre_loop_n_blocks = cur_n_blocks;
+        try self.hip_ctx.memcpyAsync(pre_loop_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
+        if (pre_loop_n_blocks > 0) {
+            try self.hip_ctx.memcpyAsync(pre_loop_blocks, cur_blocks, @as(usize, T) * pre_loop_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+        }
+
+        // LoopCD amateur capture buffers
+        const use_loopcd = loopcd.enabled and passes >= 2 and loopcd.contrast_pass >= 1 and loopcd.contrast_pass < passes;
+        const amateur_h = if (use_loopcd) try self.arena.alloc(td_f32) else null;
+        const amateur_blocks = if (use_loopcd) try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32)) else null;
+        var amateur_n_blocks: u32 = 0;
+
+        // 2. Loop Core (passes 0 .. P-1)
+        const prev_h = try self.arena.alloc(td_f32);
+        const prev_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var prev_n_blocks: u32 = 0;
+        const msg_buf = try self.arena.alloc(@as(usize, T) * 4 * D * @sizeOf(f32));
+
+        var pass_idx: u32 = 0;
+        while (pass_idx < passes) : (pass_idx += 1) {
+            var prev_loop_slice: ?*anyopaque = null;
+            var prev_loop_slice_n: u32 = 0;
+            if (pass_idx > 0) {
+                const start_b = @min(pre_loop_n_blocks + 1, prev_n_blocks);
+                prev_loop_slice_n = prev_n_blocks - start_b;
+                if (prev_loop_slice_n > 0) {
+                    prev_loop_slice = try self.arena.alloc(@as(usize, T) * prev_loop_slice_n * D * @sizeOf(f32));
+                    try self.helpers.sliceBlockStates(prev_blocks, prev_loop_slice, T, prev_n_blocks, start_b, prev_loop_slice_n, D, self.compute_stream);
+                }
+                try self.hip_ctx.memcpyAsync(cur_h, pre_loop_h, td_f32, .DeviceToDevice, self.compute_stream);
+                cur_n_blocks = pre_loop_n_blocks;
+                if (cur_n_blocks > 0) {
+                    try self.hip_ctx.memcpyAsync(cur_blocks, pre_loop_blocks, @as(usize, T) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                }
+            }
+
+            var cl: u32 = 0;
+            while (cl < core_len) : (cl += 1) {
+                const phys_l = core_start + cl;
+                var maybe_msgs: ?*const anyopaque = null;
+                if (pass_idx > 0) {
+                    const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
+                    try self.moe.blockAttnResFwd(prev_loop_slice, prev_h, q_ptr, msg_buf, T, prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream);
+                    maybe_msgs = msg_buf;
+                }
+                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, next_h, kv_cache, false);
+                if (self.cfg.isBlockBoundary(phys_l)) {
+                    try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
+                    std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                    cur_n_blocks += 1;
+                }
+                try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+            }
+
+            // Capture amateur state at `pass_idx + 1 == contrast_pass`
+            if (use_loopcd and (pass_idx + 1) == loopcd.contrast_pass) {
+                try self.hip_ctx.memcpyAsync(amateur_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
+                amateur_n_blocks = cur_n_blocks;
+                if (amateur_n_blocks > 0) {
+                    try self.hip_ctx.memcpyAsync(amateur_blocks, cur_blocks, @as(usize, T) * amateur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+                }
+            }
+
+            // Save as previous pass state for next iteration
+            try self.hip_ctx.memcpyAsync(prev_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
+            prev_n_blocks = cur_n_blocks;
+            if (prev_n_blocks > 0) {
+                try self.hip_ctx.memcpyAsync(prev_blocks, cur_blocks, @as(usize, T) * prev_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+            }
+        }
+
+        // 3. Branch B: LoopCD-Hidden extrapolates BOTH `(B_last, h)` in-place before Coda (0% extra FLOPs!)
+        if (use_loopcd and loopcd.mode == .hidden) {
+            try self.helpers.loopcdExtrapolateF32(cur_h, cur_h, amateur_h, loopcd.alpha, @as(u64, T) * D, self.compute_stream);
+            if (cur_n_blocks > 0 and cur_n_blocks == amateur_n_blocks) {
+                try self.helpers.loopcdExtrapolateF32(cur_blocks, cur_blocks, amateur_blocks, loopcd.alpha, @as(u64, T) * cur_n_blocks * D, self.compute_stream);
+            }
+        }
+
+        // 4. Expert Coda + Final BlockAttnRes + Final Norm + Last-Token LM Head (readonly_cache = false)
+        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out);
+
+        // 5. Branch C: LoopCD-Logits runs amateur Coda + LM Head with `readonly_cache = true` (zero KV/SConv mutation!)
+        if (use_loopcd and loopcd.mode == .logits) {
+            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out);
+        }
+
+        _ = V;
+        return use_loopcd;
+    }
+
+    fn runCodaAndHead(
+        self: *Inkling2Engine,
+        in_h_f32: ?*anyopaque,
+        in_blocks_f32: ?*anyopaque,
+        in_n_blocks: u32,
+        T: u32,
+        pos_offset: u32,
+        pass_idx: u32,
+        pinned_prefix_len: u32,
+        kv_cache: *HybridKvCache,
+        readonly_cache: bool,
+        last_logits_out: []f32,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const D: u32 = self.cfg.hidden_size;
+        const V: u32 = self.cfg.unpadded_vocab_size;
+        const core_end = self.cfg.loop_config.core_end;
+        const max_blocks: u32 = 12;
+        const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
+
+        const cur_h = try self.arena.alloc(td_f32);
+        const next_h = try self.arena.alloc(td_f32);
+        var cur_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var alt_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var cur_n_blocks = in_n_blocks;
+
+        try self.hip_ctx.memcpyAsync(cur_h, in_h_f32, td_f32, .DeviceToDevice, self.compute_stream);
+        if (cur_n_blocks > 0) {
+            try self.hip_ctx.memcpyAsync(cur_blocks, in_blocks_f32, @as(usize, T) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+        }
+
+        var l: u32 = core_end;
+        while (l < self.cfg.num_hidden_layers) : (l += 1) {
+            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, kv_cache, readonly_cache);
+            if (self.cfg.isBlockBoundary(l)) {
+                try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                cur_n_blocks += 1;
+            }
+            try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+        }
+
+        // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
+        const final_res_f32 = try self.arena.alloc(td_f32);
+        try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+
+        // Only project last token `[T - 1]` through LM head!
+        const last_f32 = rocm.hip.constPtrAdd(final_res_f32, @as(usize, T - 1) * D * @sizeOf(f32));
+        const last_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
+        const last_norm_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
+        const logits_gpu = try self.arena.alloc(@as(usize, V) * @sizeOf(f32));
+
+        try self.moe.fp32ToBf16(last_f32, last_bf16, D, self.compute_stream);
+        try self.attn.rmsNormFwd(last_bf16, self.weights.final_norm_w, null, last_norm_bf16, null, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+        try self.blas.gemmBf16ToF32(1, V, D, 1.0, last_norm_bf16, false, self.weights.lm_head_w, true, 0.0, logits_gpu, self.compute_stream);
+
+        try self.hip_ctx.memcpyAsync(@ptrCast(last_logits_out.ptr), logits_gpu, @as(usize, V) * @sizeOf(f32), .DeviceToHost, self.compute_stream);
+        try self.hip_ctx.streamSynchronize(self.compute_stream);
+
+        // Apply Inkling-2 final_logit_softcapping = 30.0
+        const cap = self.cfg.final_logit_softcapping;
+        if (cap > 0.0) {
+            const inv_cap = 1.0 / cap;
+            for (last_logits_out[0..V]) |*z| {
+                z.* = std.math.tanh(z.* * inv_cap) * cap;
+            }
+        }
+    }
+};
+
+const SamplePick = struct {
+    token: u32,
+    logprob: f32,
+};
+
+/// Apply LoopCD-Logits (with optional Apple adaptive margin + POSTECH APC cutoff) and sample a token,
+/// returning BOTH the sampled token ID and its exact guided `log_softmax(z')` behavior logprob.
+pub fn applyLoopCDAndSample(
+    logits_expert: []f32,
+    logits_amateur: []const f32,
+    params: SamplingParams,
+    loopcd_applied: bool,
+    rng: std.Random,
+) SamplePick {
+    const V = logits_expert.len;
+    if (V == 0) return .{ .token = 0, .logprob = 0.0 };
+
+    if (loopcd_applied and params.loopcd.mode == .logits) {
+        // Compute softmax(z_P) top-1 and top-2 probabilities for adaptive margin & APC
+        var max_z: f32 = -std.math.inf(f32);
+        for (logits_expert) |z| {
+            if (z > max_z) max_z = z;
+        }
+        var sum_exp: f64 = 0.0;
+        var e1: f32 = 0.0;
+        var e2: f32 = 0.0;
+        for (logits_expert) |z| {
+            const ev = @exp(z - max_z);
+            sum_exp += ev;
+            if (ev > e1) {
+                e2 = e1;
+                e1 = ev;
+            } else if (ev > e2) {
+                e2 = ev;
+            }
+        }
+        const inv_sum: f32 = @floatCast(1.0 / sum_exp);
+        const p1 = e1 * inv_sum;
+        const p2 = e2 * inv_sum;
+
+        const w: f32 = if (params.loopcd.adaptive_margin)
+            params.loopcd.omega_max * (1.0 - (p1 - p2))
+        else
+            params.loopcd.alpha;
+
+        const apc_thresh: f32 = params.loopcd.apc_beta * e1;
+        for (0..V) |v| {
+            const ev = @exp(logits_expert[v] - max_z);
+            if (params.loopcd.apc_beta > 0.0 and ev < apc_thresh) {
+                logits_expert[v] = -1e30;
+            } else {
+                logits_expert[v] = logits_expert[v] + w * (logits_expert[v] - logits_amateur[v]);
+            }
+        }
+    }
+
+    // Compute exact guided log_softmax(z') (temperature-scaled if temperature > 0)
+    const temp: f32 = if (params.temperature > 1e-6) params.temperature else 1.0;
+    const inv_temp: f32 = 1.0 / temp;
+
+    var max_z: f32 = -std.math.inf(f32);
+    var argmax: u32 = 0;
+    for (logits_expert, 0..) |z, i| {
+        const s = z * inv_temp;
+        if (s > max_z) {
+            max_z = s;
+            argmax = @intCast(i);
+        }
+    }
+
+    var sum_exp: f64 = 0.0;
+    for (logits_expert) |z| {
+        const s = z * inv_temp;
+        if (s > -1e20) sum_exp += @exp(@as(f64, s - max_z));
+    }
+    const lse: f32 = max_z + @as(f32, @floatCast(@log(@max(sum_exp, 1e-30))));
+
+    // Greedy decoding when temperature <= 0
+    if (params.temperature <= 1e-6) {
+        return .{
+            .token = argmax,
+            .logprob = logits_expert[argmax] * inv_temp - lse,
+        };
+    }
+
+    // Stochastic sampling from guided distribution
+    const u: f64 = rng.float(f64) * sum_exp;
+    var cdf: f64 = 0.0;
+    var chosen: u32 = argmax;
+    for (logits_expert, 0..) |z, i| {
+        const s = z * inv_temp;
+        if (s <= -1e20) continue;
+        cdf += @exp(@as(f64, s - max_z));
+        if (cdf >= u) {
+            chosen = @intCast(i);
+            break;
+        }
+    }
+    return .{
+        .token = chosen,
+        .logprob = logits_expert[chosen] * inv_temp - lse,
+    };
+}

@@ -1,0 +1,1186 @@
+const std = @import("std");
+const rocm = @import("rocm");
+const hip_mod = rocm.hip;
+const hiprtc_mod = rocm.hiprtc;
+
+const Hip = hip_mod.Hip;
+const HipRtc = hiprtc_mod.HipRtc;
+const hipStream_t = hip_mod.hipStream_t;
+const hipModule_t = hip_mod.hipModule_t;
+const hipFunction_t = hip_mod.hipFunction_t;
+
+extern "c" fn close(fd: c_int) c_int;
+
+pub const Error = hip_mod.Error || hiprtc_mod.Error || error{
+    KernelFileNotFound,
+    KernelFileReadFailed,
+    InvalidDimension,
+};
+
+pub const LossFnType = enum(i32) {
+    cross_entropy = 0,
+    importance_sampling = 1,
+    ppo = 2,
+    dr_grpo = 3,
+    cispo = 4,
+    dro = 5,
+};
+
+pub const RlLossConfig = struct {
+    loss_type: LossFnType = .cross_entropy,
+    inv_norm: f32 = 1.0,
+    clip_low_bound: f32 = 0.8,
+    clip_high_bound: f32 = 1.2,
+    kl_beta: f32 = 0.0,
+};
+
+pub const AdamWParams = struct {
+    lr: f32 = 1e-4,
+    beta1: f32 = 0.9,
+    beta2: f32 = 0.999,
+    eps: f32 = 1e-8,
+    weight_decay: f32 = 0.0,
+    max_grad_norm: f32 = 1.0,
+    step: u32 = 1,
+};
+
+pub const MuonParams = struct {
+    lr: f32 = 2e-2,
+    momentum: f32 = 0.95,
+    weight_decay: f32 = 0.0,
+    nesterov: bool = true,
+    ns_steps: u32 = 5,
+    rms_scale_mult: f32 = 0.2,
+    ns_a: f32 = 3.4445,
+    ns_b: f32 = -4.7750,
+    ns_c: f32 = 2.0315,
+};
+
+pub const MuonScratch = struct {
+    u_buf: *anyopaque,
+    x_buf_a: *anyopaque,
+    x_buf_b: *anyopaque,
+    gram_a: *anyopaque,
+    poly_b: *anyopaque,
+    norm_sq: *anyopaque,
+    k_cap: usize,
+    d_cap: usize,
+
+    pub fn init(hip: *const Hip, K: usize, D: usize) hip_mod.Error!MuonScratch {
+        const n_bytes = K * D * @sizeOf(f32);
+        const r = @min(K, D);
+        const r2_bytes = r * r * @sizeOf(f32);
+
+        const u_buf = try hip.malloc(n_bytes);
+        errdefer hip.free(u_buf) catch {};
+        const x_buf_a = try hip.malloc(n_bytes);
+        errdefer hip.free(x_buf_a) catch {};
+        const x_buf_b = try hip.malloc(n_bytes);
+        errdefer hip.free(x_buf_b) catch {};
+        const gram_a = try hip.malloc(r2_bytes);
+        errdefer hip.free(gram_a) catch {};
+        const poly_b = try hip.malloc(r2_bytes);
+        errdefer hip.free(poly_b) catch {};
+        const norm_sq = try hip.malloc(@sizeOf(f32));
+
+        return .{
+            .u_buf = u_buf,
+            .x_buf_a = x_buf_a,
+            .x_buf_b = x_buf_b,
+            .gram_a = gram_a,
+            .poly_b = poly_b,
+            .norm_sq = norm_sq,
+            .k_cap = K,
+            .d_cap = D,
+        };
+    }
+
+    pub fn deinit(self: *MuonScratch, hip: *const Hip) void {
+        hip.free(self.norm_sq) catch {};
+        hip.free(self.poly_b) catch {};
+        hip.free(self.gram_a) catch {};
+        hip.free(self.x_buf_b) catch {};
+        hip.free(self.x_buf_a) catch {};
+        hip.free(self.u_buf) catch {};
+    }
+};
+
+fn readKernelFile(allocator: std.mem.Allocator, dir: []const u8, filename: []const u8) Error![]u8 {
+    var path_buf: [512]u8 = undefined;
+    const path_s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/{s}", .{ dir, filename }) catch return Error.KernelFileNotFound;
+    path_buf[path_s.len] = 0;
+    const path_z: [:0]const u8 = path_buf[0..path_s.len :0];
+
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) {
+        std.debug.print("[kernels/moe_loss] failed to open kernel source: {s}\n", .{path_z});
+        return Error.KernelFileNotFound;
+    }
+    defer _ = close(fd);
+
+    const end_pos = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (end_pos <= 0) return Error.KernelFileReadFailed;
+    if (std.c.lseek(fd, 0, std.c.SEEK.SET) < 0) return Error.KernelFileReadFailed;
+
+    const len: usize = @intCast(end_pos);
+    const buf = try allocator.alloc(u8, len);
+    errdefer allocator.free(buf);
+
+    var off: usize = 0;
+    while (off < len) {
+        const n = std.c.read(fd, buf.ptr + off, len - off);
+        if (n <= 0) return Error.KernelFileReadFailed;
+        off += @intCast(n);
+    }
+    return buf;
+}
+
+inline fn ceilDiv(a: usize, b: usize) u32 {
+    return @intCast((a + b - 1) / b);
+}
+
+pub const MoeLossKernels = struct {
+    hip: *const Hip,
+
+    mod_moe_quant: hipModule_t,
+    mod_loop_res: hipModule_t,
+    mod_loss_optim: hipModule_t,
+
+    // moe_quant.hip
+    fn_dequant_nvfp4: hipFunction_t,
+    fn_dequant_mxfp8: hipFunction_t,
+    fn_router_topk_fwd: hipFunction_t,
+    fn_router_topk_bwd: hipFunction_t,
+    fn_chunk_count: hipFunction_t,
+    fn_chunk_prefix_sum: hipFunction_t,
+    fn_chunk_scatter_indices: hipFunction_t,
+    fn_gather_bf16: hipFunction_t,
+    fn_gather_bwd_add: hipFunction_t,
+    fn_scatter_add_fwd: hipFunction_t,
+    fn_scatter_add_bwd: hipFunction_t,
+    fn_swiglu_softcap_fwd: hipFunction_t,
+    fn_swiglu_softcap_bwd: hipFunction_t,
+    fn_fp32_to_bf16: hipFunction_t,
+    fn_bf16_to_fp32: hipFunction_t,
+
+    // loop_res.hip
+    fn_block_attn_res_fwd: hipFunction_t,
+    fn_block_attn_res_bwd: hipFunction_t,
+    fn_msg_gate_down_fwd: hipFunction_t,
+    fn_msg_gate_mix_fwd: hipFunction_t,
+    fn_msg_gate_mix_bwd: hipFunction_t,
+    fn_msg_gate_down_bwd: hipFunction_t,
+
+    // loss_optim.hip
+    fn_softcap_ce_fused: hipFunction_t,
+    fn_softcap_logprobs_fwd: hipFunction_t,
+    fn_softcap_logprobs_bwd: hipFunction_t,
+    fn_tinker_rl_loss: hipFunction_t,
+    fn_grad_l2_norm_sq: hipFunction_t,
+    fn_adamw_step: hipFunction_t,
+    fn_muon_nesterov: hipFunction_t,
+    fn_muon_frob_norm: hipFunction_t,
+    fn_ns_gram_xxt: hipFunction_t,
+    fn_ns_poly_b: hipFunction_t,
+    fn_ns_update_x: hipFunction_t,
+    fn_muon_apply_update: hipFunction_t,
+
+    pub fn init(hip: *const Hip, hiprtc: *const HipRtc, allocator: std.mem.Allocator) Error!MoeLossKernels {
+        return initFromDir(hip, hiprtc, allocator, "kernels");
+    }
+
+    pub fn initFromDir(
+        hip: *const Hip,
+        hiprtc: *const HipRtc,
+        allocator: std.mem.Allocator,
+        kernel_dir: []const u8,
+    ) Error!MoeLossKernels {
+        const src_moe = try readKernelFile(allocator, kernel_dir, "moe_quant.hip");
+        defer allocator.free(src_moe);
+        const mod_moe = try hiprtc.compileAndLoad(hip, allocator, src_moe, "moe_quant.hip", &.{});
+        errdefer hip.moduleUnload(mod_moe) catch {};
+
+        const src_loop = try readKernelFile(allocator, kernel_dir, "loop_res.hip");
+        defer allocator.free(src_loop);
+        const mod_loop = try hiprtc.compileAndLoad(hip, allocator, src_loop, "loop_res.hip", &.{});
+        errdefer hip.moduleUnload(mod_loop) catch {};
+
+        const src_loss = try readKernelFile(allocator, kernel_dir, "loss_optim.hip");
+        defer allocator.free(src_loss);
+        const mod_loss = try hiprtc.compileAndLoad(hip, allocator, src_loss, "loss_optim.hip", &.{});
+        errdefer hip.moduleUnload(mod_loss) catch {};
+
+        return MoeLossKernels{
+            .hip = hip,
+            .mod_moe_quant = mod_moe,
+            .mod_loop_res = mod_loop,
+            .mod_loss_optim = mod_loss,
+
+            .fn_dequant_nvfp4 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16"),
+            .fn_dequant_mxfp8 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16"),
+            .fn_router_topk_fwd = try hip.moduleGetFunction(mod_moe, "moe_router_topk_fwd"),
+            .fn_router_topk_bwd = try hip.moduleGetFunction(mod_moe, "moe_router_topk_bwd"),
+            .fn_chunk_count = try hip.moduleGetFunction(mod_moe, "moe_chunk_count_kernel"),
+            .fn_chunk_prefix_sum = try hip.moduleGetFunction(mod_moe, "moe_chunk_prefix_sum_kernel"),
+            .fn_chunk_scatter_indices = try hip.moduleGetFunction(mod_moe, "moe_chunk_scatter_indices_kernel"),
+            .fn_gather_bf16 = try hip.moduleGetFunction(mod_moe, "moe_gather_bf16_kernel"),
+            .fn_gather_bwd_add = try hip.moduleGetFunction(mod_moe, "moe_gather_bwd_add_kernel"),
+            .fn_scatter_add_fwd = try hip.moduleGetFunction(mod_moe, "moe_scatter_add_fwd_kernel"),
+            .fn_scatter_add_bwd = try hip.moduleGetFunction(mod_moe, "moe_scatter_add_bwd_kernel"),
+            .fn_swiglu_softcap_fwd = try hip.moduleGetFunction(mod_moe, "moe_swiglu_softcap_fwd"),
+            .fn_swiglu_softcap_bwd = try hip.moduleGetFunction(mod_moe, "moe_swiglu_softcap_bwd"),
+            .fn_fp32_to_bf16 = try hip.moduleGetFunction(mod_moe, "fp32_to_bf16_kernel"),
+            .fn_bf16_to_fp32 = try hip.moduleGetFunction(mod_moe, "bf16_to_fp32_kernel"),
+
+            .fn_block_attn_res_fwd = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd"),
+            .fn_block_attn_res_bwd = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd"),
+            .fn_msg_gate_down_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_down_fwd"),
+            .fn_msg_gate_mix_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_mix_fwd"),
+            .fn_msg_gate_mix_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_mix_bwd"),
+            .fn_msg_gate_down_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_down_bwd"),
+
+            .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
+            .fn_softcap_logprobs_fwd = try hip.moduleGetFunction(mod_loss, "softcap_logprobs_fwd"),
+            .fn_softcap_logprobs_bwd = try hip.moduleGetFunction(mod_loss, "softcap_logprobs_bwd"),
+            .fn_tinker_rl_loss = try hip.moduleGetFunction(mod_loss, "tinker_rl_loss_fwd_bwd"),
+            .fn_grad_l2_norm_sq = try hip.moduleGetFunction(mod_loss, "grad_l2_norm_sq_kernel"),
+            .fn_adamw_step = try hip.moduleGetFunction(mod_loss, "adamw_step_kernel"),
+            .fn_muon_nesterov = try hip.moduleGetFunction(mod_loss, "muon_nesterov_momentum_kernel"),
+            .fn_muon_frob_norm = try hip.moduleGetFunction(mod_loss, "muon_frob_normalize_kernel"),
+            .fn_ns_gram_xxt = try hip.moduleGetFunction(mod_loss, "ns_gram_xxt_kernel"),
+            .fn_ns_poly_b = try hip.moduleGetFunction(mod_loss, "ns_poly_b_kernel"),
+            .fn_ns_update_x = try hip.moduleGetFunction(mod_loss, "ns_update_x_kernel"),
+            .fn_muon_apply_update = try hip.moduleGetFunction(mod_loss, "muon_apply_update_kernel"),
+        };
+    }
+
+    pub fn deinit(self: *MoeLossKernels) void {
+        self.hip.moduleUnload(self.mod_loss_optim) catch {};
+        self.hip.moduleUnload(self.mod_loop_res) catch {};
+        self.hip.moduleUnload(self.mod_moe_quant) catch {};
+    }
+
+    // ========================================================================
+    // 1. NVFP4 & MXFP8 Dequantize-to-BF16
+    // ========================================================================
+
+    /// Dequantize NVFP4 (E2M1, [1, 16] block, F8_E4M3FN block scale + amax/outer_scale_denominator) -> BF16.
+    /// Standard NVFP4 `outer_scale_denominator` is `2688.0` (448.0 * 6.0); pass `1.0` if `expert_amax`
+    /// already stores pre-divided outer scales, or `null` for `expert_amax` to use 1.0.
+    pub fn dequantNvfp4ToBf16(
+        self: *const MoeLossKernels,
+        packed_ptr: ?*const anyopaque,
+        block_scales_ptr: ?*const anyopaque,
+        expert_amax_ptr: ?*const anyopaque,
+        outer_scale_denominator: f32,
+        out_bf16_ptr: ?*anyopaque,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        if (cols % 16 != 0) return Error.InvalidDimension;
+        const total_blocks = num_experts * rows * (cols / 16);
+        if (total_blocks == 0) return;
+
+        var p_packed = packed_ptr;
+        var p_scales = block_scales_ptr;
+        var p_amax = expert_amax_ptr;
+        var denom = outer_scale_denominator;
+        var p_out = out_bf16_ptr;
+        var n_exp: i32 = @intCast(num_experts);
+        var n_rows: i32 = @intCast(rows);
+        var n_cols: i32 = @intCast(cols);
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_packed),
+            @ptrCast(&p_scales),
+            @ptrCast(&p_amax),
+            @ptrCast(&denom),
+            @ptrCast(&p_out),
+            @ptrCast(&n_exp),
+            @ptrCast(&n_rows),
+            @ptrCast(&n_cols),
+        };
+        try self.hip.launchKernel(self.fn_dequant_nvfp4, .{ ceilDiv(total_blocks, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// Dequantize MXFP8 (F8_E4M3FN, [32, 32] block, U8 UE8M0 scale) -> BF16.
+    pub fn dequantMxfp8ToBf16(
+        self: *const MoeLossKernels,
+        fp8_weights_ptr: ?*const anyopaque,
+        ue8m0_scales_ptr: ?*const anyopaque,
+        out_bf16_ptr: ?*anyopaque,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = num_experts * rows * cols;
+        if (total == 0) return;
+
+        var p_w = fp8_weights_ptr;
+        var p_s = ue8m0_scales_ptr;
+        var p_out = out_bf16_ptr;
+        var n_exp: i32 = @intCast(num_experts);
+        var n_rows: i32 = @intCast(rows);
+        var n_cols: i32 = @intCast(cols);
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_w),
+            @ptrCast(&p_s),
+            @ptrCast(&p_out),
+            @ptrCast(&n_exp),
+            @ptrCast(&n_rows),
+            @ptrCast(&n_cols),
+        };
+        try self.hip.launchKernel(self.fn_dequant_mxfp8, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    // ========================================================================
+    // 2. Top-K Sigmoid MoE Router Fwd + Bwd
+    // ========================================================================
+
+    pub fn moeRouterTopkFwd(
+        self: *const MoeLossKernels,
+        logits_fp32: ?*const anyopaque,
+        gate_bias_fp32: ?*const anyopaque,
+        topk_indices_i32: ?*anyopaque,
+        topk_weights_fp32: ?*anyopaque,
+        T: usize,
+        E: usize,
+        K: usize,
+        route_scale: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (E > 512 or K > 16 or K > E) return Error.InvalidDimension;
+        if (T == 0) return;
+
+        var p_logits = logits_fp32;
+        var p_bias = gate_bias_fp32;
+        var p_idx = topk_indices_i32;
+        var p_w = topk_weights_fp32;
+        var t_i: i32 = @intCast(T);
+        var e_i: i32 = @intCast(E);
+        var k_i: i32 = @intCast(K);
+        var r_scale = route_scale;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_logits),
+            @ptrCast(&p_bias),
+            @ptrCast(&p_idx),
+            @ptrCast(&p_w),
+            @ptrCast(&t_i),
+            @ptrCast(&e_i),
+            @ptrCast(&k_i),
+            @ptrCast(&r_scale),
+        };
+        // 128 threads = 4 Wave32 warps = 4 tokens per block
+        try self.hip.launchKernel(self.fn_router_topk_fwd, .{ ceilDiv(T, 4), 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn moeRouterTopkBwd(
+        self: *const MoeLossKernels,
+        logits_fp32: ?*const anyopaque,
+        topk_indices_i32: ?*const anyopaque,
+        topk_weights_fp32: ?*const anyopaque,
+        d_topk_weights_fp32: ?*const anyopaque,
+        d_logits_fp32: ?*anyopaque,
+        T: usize,
+        E: usize,
+        K: usize,
+        route_scale: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (K > 16 or K > E) return Error.InvalidDimension;
+        if (T == 0) return;
+
+        var p_logits = logits_fp32;
+        var p_idx = topk_indices_i32;
+        var p_w = topk_weights_fp32;
+        var p_dw = d_topk_weights_fp32;
+        var p_dl = d_logits_fp32;
+        var t_i: i32 = @intCast(T);
+        var e_i: i32 = @intCast(E);
+        var k_i: i32 = @intCast(K);
+        var r_scale = route_scale;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_logits),
+            @ptrCast(&p_idx),
+            @ptrCast(&p_w),
+            @ptrCast(&p_dw),
+            @ptrCast(&p_dl),
+            @ptrCast(&t_i),
+            @ptrCast(&e_i),
+            @ptrCast(&k_i),
+            @ptrCast(&r_scale),
+        };
+        try self.hip.launchKernel(self.fn_router_topk_bwd, .{ ceilDiv(T, 4), 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    // ========================================================================
+    // 3. Chunked MoE Routing, Gather/Scatter & Softcapped SwiGLU
+    // ========================================================================
+
+    /// Build compact chunk routing tables for experts `[e_start, e_start + e_chunk)`.
+    /// Zeroes `counts`, computes `counts[0..e_chunk]`, `offsets[0..e_chunk+1]`,
+    /// `sorted_token_ids[0..M_chunk]`, `sorted_topk_pos[0..M_chunk]`, `sorted_weights[0..M_chunk]`.
+    pub fn moeChunkBuildMap(
+        self: *const MoeLossKernels,
+        topk_indices_i32: ?*const anyopaque,
+        topk_weights_fp32: ?*const anyopaque,
+        counts_i32: ?*anyopaque,
+        offsets_i32: ?*anyopaque,
+        cursors_i32: ?*anyopaque,
+        sorted_token_ids_i32: ?*anyopaque,
+        sorted_topk_pos_i32: ?*anyopaque,
+        sorted_weights_fp32: ?*anyopaque,
+        T: usize,
+        K: usize,
+        e_start: usize,
+        e_chunk: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = T * K;
+        if (total == 0 or e_chunk == 0) return;
+
+        try self.hip.memsetAsync(counts_i32, 0, e_chunk * @sizeOf(i32), stream);
+
+        {
+            var p_idx = topk_indices_i32;
+            var p_cnt = counts_i32;
+            var tot_i: i32 = @intCast(total);
+            var es_i: i32 = @intCast(e_start);
+            var ec_i: i32 = @intCast(e_chunk);
+            var params = [_]?*anyopaque{ @ptrCast(&p_idx), @ptrCast(&p_cnt), @ptrCast(&tot_i), @ptrCast(&es_i), @ptrCast(&ec_i) };
+            try self.hip.launchKernel(self.fn_chunk_count, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+        {
+            var p_cnt = counts_i32;
+            var p_off = offsets_i32;
+            var p_cur = cursors_i32;
+            var ec_i: i32 = @intCast(e_chunk);
+            var params = [_]?*anyopaque{ @ptrCast(&p_cnt), @ptrCast(&p_off), @ptrCast(&p_cur), @ptrCast(&ec_i) };
+            try self.hip.launchKernel(self.fn_chunk_prefix_sum, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, stream, &params);
+        }
+        {
+            var p_idx = topk_indices_i32;
+            var p_w = topk_weights_fp32;
+            var p_cur = cursors_i32;
+            var p_st = sorted_token_ids_i32;
+            var p_sk = sorted_topk_pos_i32;
+            var p_sw = sorted_weights_fp32;
+            var t_i: i32 = @intCast(T);
+            var k_i: i32 = @intCast(K);
+            var es_i: i32 = @intCast(e_start);
+            var ec_i: i32 = @intCast(e_chunk);
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_idx), @ptrCast(&p_w),  @ptrCast(&p_cur),
+                @ptrCast(&p_st),  @ptrCast(&p_sk), @ptrCast(&p_sw),
+                @ptrCast(&t_i),   @ptrCast(&k_i),  @ptrCast(&es_i), @ptrCast(&ec_i),
+            };
+            try self.hip.launchKernel(self.fn_chunk_scatter_indices, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+    }
+
+    pub fn moeGatherBf16(
+        self: *const MoeLossKernels,
+        x_bf16: ?*const anyopaque,
+        sorted_token_ids_i32: ?*const anyopaque,
+        gathered_bf16: ?*anyopaque,
+        M_chunk: usize,
+        D: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = M_chunk * D;
+        if (total == 0) return;
+
+        var p_x = x_bf16;
+        var p_ids = sorted_token_ids_i32;
+        var p_out = gathered_bf16;
+        var m_i: i32 = @intCast(M_chunk);
+        var d_i: i32 = @intCast(D);
+        var params = [_]?*anyopaque{ @ptrCast(&p_x), @ptrCast(&p_ids), @ptrCast(&p_out), @ptrCast(&m_i), @ptrCast(&d_i) };
+        try self.hip.launchKernel(self.fn_gather_bf16, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn moeGatherBwdAdd(
+        self: *const MoeLossKernels,
+        d_gathered_bf16: ?*const anyopaque,
+        sorted_token_ids_i32: ?*const anyopaque,
+        d_x_fp32: ?*anyopaque,
+        M_chunk: usize,
+        D: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = M_chunk * D;
+        if (total == 0) return;
+
+        var p_dg = d_gathered_bf16;
+        var p_ids = sorted_token_ids_i32;
+        var p_dx = d_x_fp32;
+        var m_i: i32 = @intCast(M_chunk);
+        var d_i: i32 = @intCast(D);
+        var params = [_]?*anyopaque{ @ptrCast(&p_dg), @ptrCast(&p_ids), @ptrCast(&p_dx), @ptrCast(&m_i), @ptrCast(&d_i) };
+        try self.hip.launchKernel(self.fn_gather_bwd_add, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn moeScatterAddFwd(
+        self: *const MoeLossKernels,
+        expert_out_bf16: ?*const anyopaque,
+        sorted_token_ids_i32: ?*const anyopaque,
+        sorted_weights_fp32: ?*const anyopaque,
+        out_fp32: ?*anyopaque,
+        M_chunk: usize,
+        D: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = M_chunk * D;
+        if (total == 0) return;
+
+        var p_eo = expert_out_bf16;
+        var p_ids = sorted_token_ids_i32;
+        var p_w = sorted_weights_fp32;
+        var p_out = out_fp32;
+        var m_i: i32 = @intCast(M_chunk);
+        var d_i: i32 = @intCast(D);
+        var params = [_]?*anyopaque{ @ptrCast(&p_eo), @ptrCast(&p_ids), @ptrCast(&p_w), @ptrCast(&p_out), @ptrCast(&m_i), @ptrCast(&d_i) };
+        try self.hip.launchKernel(self.fn_scatter_add_fwd, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn moeScatterAddBwd(
+        self: *const MoeLossKernels,
+        d_out_bf16: ?*const anyopaque,
+        expert_out_bf16: ?*const anyopaque,
+        sorted_token_ids_i32: ?*const anyopaque,
+        sorted_topk_pos_i32: ?*const anyopaque,
+        sorted_weights_fp32: ?*const anyopaque,
+        d_expert_out_bf16: ?*anyopaque,
+        d_topk_weights_fp32: ?*anyopaque,
+        M_chunk: usize,
+        D: usize,
+        K: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        if (M_chunk == 0) return;
+
+        var p_do = d_out_bf16;
+        var p_eo = expert_out_bf16;
+        var p_ids = sorted_token_ids_i32;
+        var p_kpos = sorted_topk_pos_i32;
+        var p_w = sorted_weights_fp32;
+        var p_deo = d_expert_out_bf16;
+        var p_dw = d_topk_weights_fp32;
+        var m_i: i32 = @intCast(M_chunk);
+        var d_i: i32 = @intCast(D);
+        var k_i: i32 = @intCast(K);
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_do),  @ptrCast(&p_eo),  @ptrCast(&p_ids), @ptrCast(&p_kpos),
+            @ptrCast(&p_w),   @ptrCast(&p_deo), @ptrCast(&p_dw),  @ptrCast(&m_i),
+            @ptrCast(&d_i),   @ptrCast(&k_i),
+        };
+        try self.hip.launchKernel(self.fn_scatter_add_bwd, .{ @intCast(M_chunk), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn moeSwigluSoftcapFwd(
+        self: *const MoeLossKernels,
+        gate_up_bf16: ?*const anyopaque,
+        act_bf16: ?*anyopaque,
+        M: usize,
+        I: usize,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = M * I;
+        if (total == 0) return;
+
+        var p_gu = gate_up_bf16;
+        var p_act = act_bf16;
+        var m_i: i32 = @intCast(M);
+        var i_i: i32 = @intCast(I);
+        var gc = gate_cap;
+        var uc = up_cap;
+        var params = [_]?*anyopaque{ @ptrCast(&p_gu), @ptrCast(&p_act), @ptrCast(&m_i), @ptrCast(&i_i), @ptrCast(&gc), @ptrCast(&uc) };
+        try self.hip.launchKernel(self.fn_swiglu_softcap_fwd, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn moeSwigluSoftcapBwd(
+        self: *const MoeLossKernels,
+        gate_up_bf16: ?*const anyopaque,
+        d_act_bf16: ?*const anyopaque,
+        d_gate_up_bf16: ?*anyopaque,
+        M: usize,
+        I: usize,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        const total = M * I;
+        if (total == 0) return;
+
+        var p_gu = gate_up_bf16;
+        var p_da = d_act_bf16;
+        var p_dgu = d_gate_up_bf16;
+        var m_i: i32 = @intCast(M);
+        var i_i: i32 = @intCast(I);
+        var gc = gate_cap;
+        var uc = up_cap;
+        var params = [_]?*anyopaque{ @ptrCast(&p_gu), @ptrCast(&p_da), @ptrCast(&p_dgu), @ptrCast(&m_i), @ptrCast(&i_i), @ptrCast(&gc), @ptrCast(&uc) };
+        try self.hip.launchKernel(self.fn_swiglu_softcap_bwd, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn fp32ToBf16(
+        self: *const MoeLossKernels,
+        in_fp32: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+        N: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        if (N == 0) return;
+        var p_in = in_fp32;
+        var p_out = out_bf16;
+        var n_ll: i64 = @intCast(N);
+        var params = [_]?*anyopaque{ @ptrCast(&p_in), @ptrCast(&p_out), @ptrCast(&n_ll) };
+        try self.hip.launchKernel(self.fn_fp32_to_bf16, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn bf16ToFp32(
+        self: *const MoeLossKernels,
+        in_bf16: ?*const anyopaque,
+        out_fp32: ?*anyopaque,
+        N: usize,
+        stream: hipStream_t,
+    ) Error!void {
+        if (N == 0) return;
+        var p_in = in_bf16;
+        var p_out = out_fp32;
+        var n_ll: i64 = @intCast(N);
+        var params = [_]?*anyopaque{ @ptrCast(&p_in), @ptrCast(&p_out), @ptrCast(&n_ll) };
+        try self.hip.launchKernel(self.fn_bf16_to_fp32, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    // ========================================================================
+    // 4. Block Attention Residuals & Cross-Pass Message Attention Residual
+    // ========================================================================
+
+    /// Forward for BOTH `Inkling2LoopBlockAttentionResidual` (Q=1 or Q=3)
+    /// and `Inkling2LoopMessageAttentionResidual` (Q=4).
+    pub fn blockAttnResFwd(
+        self: *const MoeLossKernels,
+        block_states_fp32: ?*const anyopaque,
+        partial_state_fp32: ?*const anyopaque,
+        queries_fp32: ?*const anyopaque,
+        out_fp32: ?*anyopaque,
+        T: usize,
+        N_blocks: usize,
+        Q: usize,
+        D: usize,
+        eps: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (N_blocks + 1 > 16 or Q == 0 or Q > 4) return Error.InvalidDimension;
+        if (T == 0) return;
+
+        var p_blk = block_states_fp32;
+        var p_part = partial_state_fp32;
+        var p_q = queries_fp32;
+        var p_out = out_fp32;
+        var t_i: i32 = @intCast(T);
+        var nb_i: i32 = @intCast(N_blocks);
+        var q_i: i32 = @intCast(Q);
+        var d_i: i32 = @intCast(D);
+        var e_f = eps;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_blk), @ptrCast(&p_part), @ptrCast(&p_q), @ptrCast(&p_out),
+            @ptrCast(&t_i),   @ptrCast(&nb_i),   @ptrCast(&q_i), @ptrCast(&d_i),
+            @ptrCast(&e_f),
+        };
+        try self.hip.launchKernel(self.fn_block_attn_res_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// Backward for BOTH `Inkling2LoopBlockAttentionResidual` (Q=1 or Q=3)
+    /// and `Inkling2LoopMessageAttentionResidual` (Q=4).
+    pub fn blockAttnResBwd(
+        self: *const MoeLossKernels,
+        block_states_fp32: ?*const anyopaque,
+        partial_state_fp32: ?*const anyopaque,
+        queries_fp32: ?*const anyopaque,
+        d_out_fp32: ?*const anyopaque,
+        d_block_states_fp32: ?*anyopaque,
+        d_partial_state_fp32: ?*anyopaque,
+        d_queries_fp32: ?*anyopaque,
+        T: usize,
+        N_blocks: usize,
+        Q: usize,
+        D: usize,
+        eps: f32,
+        accumulate_block_grad: bool,
+        stream: hipStream_t,
+    ) Error!void {
+        if (N_blocks + 1 > 16 or Q == 0 or Q > 4) return Error.InvalidDimension;
+        if (T == 0) return;
+
+        var p_blk = block_states_fp32;
+        var p_part = partial_state_fp32;
+        var p_q = queries_fp32;
+        var p_do = d_out_fp32;
+        var p_dblk = d_block_states_fp32;
+        var p_dpart = d_partial_state_fp32;
+        var p_dq = d_queries_fp32;
+        var t_i: i32 = @intCast(T);
+        var nb_i: i32 = @intCast(N_blocks);
+        var q_i: i32 = @intCast(Q);
+        var d_i: i32 = @intCast(D);
+        var e_f = eps;
+        var acc_i: i32 = if (accumulate_block_grad) 1 else 0;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_blk),  @ptrCast(&p_part),  @ptrCast(&p_q),   @ptrCast(&p_do),
+            @ptrCast(&p_dblk), @ptrCast(&p_dpart), @ptrCast(&p_dq),  @ptrCast(&t_i),
+            @ptrCast(&nb_i),   @ptrCast(&q_i),     @ptrCast(&d_i),   @ptrCast(&e_f),
+            @ptrCast(&acc_i),
+        };
+        try self.hip.launchKernel(self.fn_block_attn_res_bwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    // ========================================================================
+    // 5. Rank-64 Loop Message Gate Fwd + Bwd
+    // ========================================================================
+
+    /// Forward `Inkling2LoopMessageGate`: `out = (1 - tanh(forget)) * h + tanh(gain) * m`.
+    /// `g_lat_fp32` is a tiny `[T, R]` FP32 buffer saved for backward (16 MiB at T=65536, R=64).
+    pub fn messageGateFwd(
+        self: *const MoeLossKernels,
+        h_fp32: ?*const anyopaque,
+        m_fp32: ?*const anyopaque,
+        down_w_bf16: ?*const anyopaque,
+        forget_w_bf16: ?*const anyopaque,
+        gain_w_bf16: ?*const anyopaque,
+        g_lat_fp32: ?*anyopaque,
+        out_fp32: ?*anyopaque,
+        T: usize,
+        D: usize,
+        R: usize,
+        eps: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
+        if (T == 0) return;
+
+        {
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_dw = down_w_bf16;
+            var p_gl = g_lat_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var r_i: i32 = @intCast(R);
+            var e_f = eps;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h), @ptrCast(&p_m), @ptrCast(&p_dw), @ptrCast(&p_gl),
+                @ptrCast(&t_i), @ptrCast(&d_i), @ptrCast(&r_i),  @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_down_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+        {
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_gl: ?*const anyopaque = g_lat_fp32;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
+            var p_out = out_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var r_i: i32 = @intCast(R);
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_gl),
+                @ptrCast(&p_fw), @ptrCast(&p_gw), @ptrCast(&p_out),
+                @ptrCast(&t_i),  @ptrCast(&d_i),  @ptrCast(&r_i),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_mix_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+    }
+
+    /// Backward `Inkling2LoopMessageGate`: computes exact `d_h` and `d_m` (using `g_lat` + scratch `d_g_lat` `[T, R]`).
+    pub fn messageGateBwd(
+        self: *const MoeLossKernels,
+        h_fp32: ?*const anyopaque,
+        m_fp32: ?*const anyopaque,
+        g_lat_fp32: ?*const anyopaque,
+        down_w_bf16: ?*const anyopaque,
+        forget_w_bf16: ?*const anyopaque,
+        gain_w_bf16: ?*const anyopaque,
+        d_out_fp32: ?*const anyopaque,
+        d_g_lat_scratch_fp32: ?*anyopaque,
+        d_h_fp32: ?*anyopaque,
+        d_m_fp32: ?*anyopaque,
+        T: usize,
+        D: usize,
+        R: usize,
+        eps: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
+        if (T == 0) return;
+
+        {
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_gl = g_lat_fp32;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
+            var p_do = d_out_fp32;
+            var p_dh = d_h_fp32;
+            var p_dm = d_m_fp32;
+            var p_dgl = d_g_lat_scratch_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var r_i: i32 = @intCast(R);
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_gl),
+                @ptrCast(&p_fw), @ptrCast(&p_gw), @ptrCast(&p_do),
+                @ptrCast(&p_dh), @ptrCast(&p_dm), @ptrCast(&p_dgl),
+                @ptrCast(&t_i),  @ptrCast(&d_i),  @ptrCast(&r_i),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_mix_bwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+        {
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_dw = down_w_bf16;
+            var p_dgl: ?*const anyopaque = d_g_lat_scratch_fp32;
+            var p_dh = d_h_fp32;
+            var p_dm = d_m_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var r_i: i32 = @intCast(R);
+            var e_f = eps;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_dw), @ptrCast(&p_dgl),
+                @ptrCast(&p_dh), @ptrCast(&p_dm), @ptrCast(&t_i),  @ptrCast(&d_i),
+                @ptrCast(&r_i),  @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_down_bwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+    }
+
+    // ========================================================================
+    // 6. Chunked Softcap-30 Cross-Entropy & Tinker RL Losses
+    // ========================================================================
+
+    /// Single-pass fused Softcap-30 Cross-Entropy: computes per-token logprobs, per-token NLL,
+    /// AND exact `d_logits_raw` (including `1 - tanh^2(x / softcap)` Jacobian).
+    /// Supports IN-PLACE (`d_logits_raw == logits_raw`).
+    pub fn softcapCrossEntropyFused(
+        self: *const MoeLossKernels,
+        logits_raw_fp32: ?*const anyopaque,
+        targets_i32: ?*const anyopaque,
+        weights_fp32: ?*const anyopaque,
+        out_logprobs_fp32: ?*anyopaque,
+        out_nll_fp32: ?*anyopaque,
+        d_logits_raw_fp32: ?*anyopaque,
+        chunk_T: usize,
+        V: usize,
+        softcap: f32,
+        inv_weight_sum: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (chunk_T == 0 or V == 0) return;
+
+        var p_log = logits_raw_fp32;
+        var p_tgt = targets_i32;
+        var p_w = weights_fp32;
+        var p_lp = out_logprobs_fp32;
+        var p_nll = out_nll_fp32;
+        var p_dlog = d_logits_raw_fp32;
+        var ct_i: i32 = @intCast(chunk_T);
+        var v_i: i32 = @intCast(V);
+        var sc = softcap;
+        var iws = inv_weight_sum;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_log),  @ptrCast(&p_tgt), @ptrCast(&p_w),
+            @ptrCast(&p_lp),   @ptrCast(&p_nll), @ptrCast(&p_dlog),
+            @ptrCast(&ct_i),   @ptrCast(&v_i),   @ptrCast(&sc),
+            @ptrCast(&iws),
+        };
+        try self.hip.launchKernel(self.fn_softcap_ce_fused, .{ @intCast(chunk_T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn softcapLogprobsFwd(
+        self: *const MoeLossKernels,
+        logits_raw_fp32: ?*const anyopaque,
+        targets_i32: ?*const anyopaque,
+        out_logprobs_fp32: ?*anyopaque,
+        out_lse_fp32: ?*anyopaque,
+        chunk_T: usize,
+        V: usize,
+        softcap: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (chunk_T == 0 or V == 0) return;
+
+        var p_log = logits_raw_fp32;
+        var p_tgt = targets_i32;
+        var p_lp = out_logprobs_fp32;
+        var p_lse = out_lse_fp32;
+        var ct_i: i32 = @intCast(chunk_T);
+        var v_i: i32 = @intCast(V);
+        var sc = softcap;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_log), @ptrCast(&p_tgt), @ptrCast(&p_lp), @ptrCast(&p_lse),
+            @ptrCast(&ct_i),  @ptrCast(&v_i),   @ptrCast(&sc),
+        };
+        try self.hip.launchKernel(self.fn_softcap_logprobs_fwd, .{ @intCast(chunk_T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn softcapLogprobsBwd(
+        self: *const MoeLossKernels,
+        logits_raw_fp32: ?*const anyopaque,
+        lse_fp32: ?*const anyopaque,
+        targets_i32: ?*const anyopaque,
+        d_logprob_fp32: ?*const anyopaque,
+        d_logits_raw_fp32: ?*anyopaque,
+        chunk_T: usize,
+        V: usize,
+        softcap: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (chunk_T == 0 or V == 0) return;
+
+        var p_log = logits_raw_fp32;
+        var p_lse = lse_fp32;
+        var p_tgt = targets_i32;
+        var p_dlp = d_logprob_fp32;
+        var p_dlog = d_logits_raw_fp32;
+        var ct_i: i32 = @intCast(chunk_T);
+        var v_i: i32 = @intCast(V);
+        var sc = softcap;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_log),  @ptrCast(&p_lse), @ptrCast(&p_tgt),
+            @ptrCast(&p_dlp),  @ptrCast(&p_dlog),
+            @ptrCast(&ct_i),   @ptrCast(&v_i),   @ptrCast(&sc),
+        };
+        try self.hip.launchKernel(self.fn_softcap_logprobs_bwd, .{ @intCast(chunk_T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// Compute Tinker RL loss (`cross_entropy`, `importance_sampling`, `ppo`, `dr_grpo`, `cispo`, `dro`):
+    /// outputs scalar loss `[1]` and exact per-token gradient multipliers `d_logprob [T]`.
+    pub fn tinkerRlLossFwdBwd(
+        self: *const MoeLossKernels,
+        logp_fp32: ?*const anyopaque,
+        old_logp_fp32: ?*const anyopaque,
+        ref_logp_fp32: ?*const anyopaque,
+        advantages_fp32: ?*const anyopaque,
+        weights_fp32: ?*const anyopaque,
+        out_token_loss_fp32: ?*anyopaque,
+        out_d_logprob_fp32: ?*anyopaque,
+        out_scalar_loss_fp32: ?*anyopaque,
+        T: usize,
+        cfg: RlLossConfig,
+        stream: hipStream_t,
+    ) Error!void {
+        if (T == 0) return;
+
+        var p_lp = logp_fp32;
+        var p_olp = old_logp_fp32;
+        var p_rlp = ref_logp_fp32;
+        var p_adv = advantages_fp32;
+        var p_w = weights_fp32;
+        var p_tl = out_token_loss_fp32;
+        var p_dlp = out_d_logprob_fp32;
+        var p_sl = out_scalar_loss_fp32;
+        var t_i: i32 = @intCast(T);
+        var lt_i: i32 = @intFromEnum(cfg.loss_type);
+        var inv_n = cfg.inv_norm;
+        var cl = cfg.clip_low_bound;
+        var ch = cfg.clip_high_bound;
+        var kb = cfg.kl_beta;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_lp),  @ptrCast(&p_olp), @ptrCast(&p_rlp), @ptrCast(&p_adv),
+            @ptrCast(&p_w),   @ptrCast(&p_tl),  @ptrCast(&p_dlp), @ptrCast(&p_sl),
+            @ptrCast(&t_i),   @ptrCast(&lt_i),  @ptrCast(&inv_n),
+            @ptrCast(&cl),    @ptrCast(&ch),    @ptrCast(&kb),
+        };
+        try self.hip.launchKernel(self.fn_tinker_rl_loss, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    // ========================================================================
+    // 7. Unified Soft-Prompt Optimizers: AdamW (ELM) & Muon (CSPD)
+    // ========================================================================
+
+    /// GPU FP32 AdamW step with optional GPU-side global L2 grad norm clipping.
+    /// `norm_sq_scratch_fp32` is a `[1]` float GPU buffer (pass `null` to skip clipping).
+    pub fn adamwStep(
+        self: *const MoeLossKernels,
+        param_fp32: ?*anyopaque,
+        grad_fp32: ?*const anyopaque,
+        m_fp32: ?*anyopaque,
+        v_fp32: ?*anyopaque,
+        norm_sq_scratch_fp32: ?*anyopaque,
+        N: usize,
+        p: AdamWParams,
+        stream: hipStream_t,
+    ) Error!void {
+        if (N == 0) return;
+
+        if (norm_sq_scratch_fp32 != null and p.max_grad_norm > 0.0) {
+            var p_g = grad_fp32;
+            var p_ns = norm_sq_scratch_fp32;
+            var n_i: i32 = @intCast(N);
+            var norm_params = [_]?*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_ns), @ptrCast(&n_i) };
+            try self.hip.launchKernel(self.fn_grad_l2_norm_sq, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &norm_params);
+        }
+
+        const step_f: f64 = @floatFromInt(@max(p.step, 1));
+        const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, p.beta1), step_f)));
+        const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, p.beta2), step_f)));
+
+        var p_param = param_fp32;
+        var p_grad = grad_fp32;
+        var p_m = m_fp32;
+        var p_v = v_fp32;
+        var p_ns: ?*const anyopaque = norm_sq_scratch_fp32;
+        var n_i: i32 = @intCast(N);
+        var lr = p.lr;
+        var b1 = p.beta1;
+        var b2 = p.beta2;
+        var eps = p.eps;
+        var wd = p.weight_decay;
+        var mgn = p.max_grad_norm;
+        var ib1 = inv_bc1;
+        var ib2 = inv_bc2;
+
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_param), @ptrCast(&p_grad), @ptrCast(&p_m),  @ptrCast(&p_v),
+            @ptrCast(&p_ns),    @ptrCast(&n_i),    @ptrCast(&lr),   @ptrCast(&b1),
+            @ptrCast(&b2),      @ptrCast(&eps),    @ptrCast(&wd),   @ptrCast(&mgn),
+            @ptrCast(&ib1),     @ptrCast(&ib2),
+        };
+        try self.hip.launchKernel(self.fn_adamw_step, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// GPU FP32 Muon step on `[K, D]` soft prompt (Nesterov momentum + 5x Newton-Schulz
+    /// orthogonalization + Moonlight/CSPD `0.2 * sqrt(max(K, D))` RMS scaling).
+    pub fn muonStep(
+        self: *const MoeLossKernels,
+        param_fp32: ?*anyopaque,
+        grad_fp32: ?*const anyopaque,
+        mom_fp32: ?*anyopaque,
+        scratch: *const MuonScratch,
+        K: usize,
+        D: usize,
+        p: MuonParams,
+        stream: hipStream_t,
+    ) Error!void {
+        if (K == 0 or D == 0) return;
+        if (K > scratch.k_cap or D > scratch.d_cap) return Error.InvalidDimension;
+
+        const N = K * D;
+        const transpose = K > D;
+        const R = @min(K, D);
+        const C = @max(K, D);
+
+        // 1. Nesterov momentum + ||U||_F^2
+        {
+            var p_g = grad_fp32;
+            var p_m = mom_fp32;
+            var p_u: ?*anyopaque = scratch.u_buf;
+            var p_ns: ?*anyopaque = scratch.norm_sq;
+            var n_i: i32 = @intCast(N);
+            var mom = p.momentum;
+            var nest: i32 = if (p.nesterov) 1 else 0;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_g), @ptrCast(&p_m), @ptrCast(&p_u), @ptrCast(&p_ns),
+                @ptrCast(&n_i), @ptrCast(&mom), @ptrCast(&nest),
+            };
+            try self.hip.launchKernel(self.fn_muon_nesterov, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+
+        // 2. Frobenius normalize (and transpose if K > D) -> scratch.x_buf_a
+        {
+            var p_u: ?*const anyopaque = scratch.u_buf;
+            var p_x: ?*anyopaque = scratch.x_buf_a;
+            var p_ns: ?*const anyopaque = scratch.norm_sq;
+            var k_i: i32 = @intCast(K);
+            var d_i: i32 = @intCast(D);
+            var tr_i: i32 = if (transpose) 1 else 0;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_u), @ptrCast(&p_x), @ptrCast(&p_ns),
+                @ptrCast(&k_i), @ptrCast(&d_i), @ptrCast(&tr_i),
+            };
+            try self.hip.launchKernel(self.fn_muon_frob_norm, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+
+        // 3. Newton-Schulz iterations (ping-pong between x_buf_a and x_buf_b)
+        var x_cur: *anyopaque = scratch.x_buf_a;
+        var x_nxt: *anyopaque = scratch.x_buf_b;
+        const grid_rr = [3]u32{ ceilDiv(R, 16), ceilDiv(R, 16), 1 };
+        const grid_rc = [3]u32{ ceilDiv(C, 16), ceilDiv(R, 16), 1 };
+        const blk_16 = [3]u32{ 16, 16, 1 };
+
+        var iter: u32 = 0;
+        while (iter < p.ns_steps) : (iter += 1) {
+            // A = X @ X^T  [R, R]
+            {
+                var p_x: ?*const anyopaque = x_cur;
+                var p_a: ?*anyopaque = scratch.gram_a;
+                var r_i: i32 = @intCast(R);
+                var c_i: i32 = @intCast(C);
+                var params = [_]?*anyopaque{ @ptrCast(&p_x), @ptrCast(&p_a), @ptrCast(&r_i), @ptrCast(&c_i) };
+                try self.hip.launchKernel(self.fn_ns_gram_xxt, grid_rr, blk_16, 0, stream, &params);
+            }
+            // B = b*A + c*(A @ A)  [R, R]
+            {
+                var p_a: ?*const anyopaque = scratch.gram_a;
+                var p_b: ?*anyopaque = scratch.poly_b;
+                var r_i: i32 = @intCast(R);
+                var b_c = p.ns_b;
+                var c_c = p.ns_c;
+                var params = [_]?*anyopaque{ @ptrCast(&p_a), @ptrCast(&p_b), @ptrCast(&r_i), @ptrCast(&b_c), @ptrCast(&c_c) };
+                try self.hip.launchKernel(self.fn_ns_poly_b, grid_rr, blk_16, 0, stream, &params);
+            }
+            // X_next = a*X + B @ X  [R, C]
+            {
+                var p_x: ?*const anyopaque = x_cur;
+                var p_b: ?*const anyopaque = scratch.poly_b;
+                var p_xo: ?*anyopaque = x_nxt;
+                var r_i: i32 = @intCast(R);
+                var c_i: i32 = @intCast(C);
+                var a_c = p.ns_a;
+                var params = [_]?*anyopaque{
+                    @ptrCast(&p_x), @ptrCast(&p_b), @ptrCast(&p_xo),
+                    @ptrCast(&r_i), @ptrCast(&c_i), @ptrCast(&a_c),
+                };
+                try self.hip.launchKernel(self.fn_ns_update_x, grid_rc, blk_16, 0, stream, &params);
+            }
+            const tmp = x_cur;
+            x_cur = x_nxt;
+            x_nxt = tmp;
+        }
+
+        // 4. Apply RMS-scaled orthogonal update to param[K, D]
+        {
+            var p_param = param_fp32;
+            var p_orth: ?*const anyopaque = x_cur;
+            var k_i: i32 = @intCast(K);
+            var d_i: i32 = @intCast(D);
+            var lr = p.lr;
+            var wd = p.weight_decay;
+            var rms_m = p.rms_scale_mult;
+            var tr_i: i32 = if (transpose) 1 else 0;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_param), @ptrCast(&p_orth), @ptrCast(&k_i), @ptrCast(&d_i),
+                @ptrCast(&lr),      @ptrCast(&wd),     @ptrCast(&rms_m), @ptrCast(&tr_i),
+            };
+            try self.hip.launchKernel(self.fn_muon_apply_update, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+    }
+};
