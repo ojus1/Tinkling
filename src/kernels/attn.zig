@@ -231,6 +231,18 @@ pub const AttnKernels = struct {
     fn_fa_bwd_dkv: hip.hipFunction_t,
     fn_fa_bwd_dq: hip.hipFunction_t,
     fn_fa_decode: hip.hipFunction_t,
+    fn_fa_decode_splitk_gqa3_d128: hip.hipFunction_t,
+    fn_fa_decode_reduce: hip.hipFunction_t,
+
+    // Persistent ~1.015 MiB Split-K FlashDecoding partial accumulator scratch
+    decode_scratch: *anyopaque,
+
+    const DECODE_MAX_SPLITS: u32 = 64;
+    const DECODE_SCRATCH_MAX_SLOTS: u32 = 2048; // supports H_q*splits <= 2048 (e.g. H_q=24, splits<=64)
+    const DECODE_SCRATCH_O_BYTES: usize = @as(usize, DECODE_SCRATCH_MAX_SLOTS) * 128 * @sizeOf(f32);
+    const DECODE_SCRATCH_M_BYTES: usize = @as(usize, DECODE_SCRATCH_MAX_SLOTS) * @sizeOf(f32);
+    const DECODE_SCRATCH_L_BYTES: usize = @as(usize, DECODE_SCRATCH_MAX_SLOTS) * @sizeOf(f32);
+    const DECODE_SCRATCH_TOTAL_BYTES: usize = DECODE_SCRATCH_O_BYTES + DECODE_SCRATCH_M_BYTES + DECODE_SCRATCH_L_BYTES;
 
     pub fn init(hip_ctx: *const Hip, rtc: *const HipRtc, allocator: std.mem.Allocator) Error!AttnKernels {
         return initFromDir(hip_ctx, rtc, allocator, null);
@@ -253,6 +265,9 @@ pub const AttnKernels = struct {
 
         const fa_mod = try rtc.compileAndLoad(hip_ctx, allocator, fa_src, "flash_attn_inkling.hip", &.{});
         errdefer hip_ctx.moduleUnload(fa_mod) catch {};
+
+        const decode_scratch = try hip_ctx.malloc(DECODE_SCRATCH_TOTAL_BYTES);
+        errdefer hip_ctx.free(decode_scratch) catch {};
 
         return AttnKernels{
             .hip_ctx = hip_ctx,
@@ -281,10 +296,15 @@ pub const AttnKernels = struct {
             .fn_fa_bwd_dkv = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv"),
             .fn_fa_bwd_dq = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq"),
             .fn_fa_decode = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_inkling"),
+            .fn_fa_decode_splitk_gqa3_d128 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_splitk_gqa3_d128"),
+            .fn_fa_decode_reduce = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_reduce"),
+
+            .decode_scratch = decode_scratch,
         };
     }
 
     pub fn deinit(self: *AttnKernels) void {
+        self.hip_ctx.free(self.decode_scratch) catch {};
         self.hip_ctx.moduleUnload(self.fa_mod) catch {};
         self.hip_ctx.moduleUnload(self.ops_mod) catch {};
     }
@@ -1078,6 +1098,94 @@ pub const AttnKernels = struct {
         var a_sw = cfg.sliding_window;
         var a_pp = cfg.pinned_prefix_len;
         var a_sc = cfg.scale orelse (1.0 / @sqrt(@as(f32, @floatFromInt(cfg.D))));
+
+        // Compute effective attended token count across (optional pinned prefix + sliding window)
+        const max_j_excl: u32 = @min(a_qpos + 1, a_kvlen);
+        const total_tokens: u32 = blk: {
+            if (a_sw == 0) {
+                break :blk max_j_excl;
+            } else {
+                const win_start_raw: u32 = if (a_qpos >= a_sw - 1) (a_qpos - (a_sw - 1)) else 0;
+                const win_start: u32 = @min(win_start_raw, max_j_excl);
+                const pin_end: u32 = @min(a_pp, max_j_excl);
+                if (pin_end == 0) {
+                    break :blk max_j_excl - win_start;
+                } else if (pin_end >= win_start) {
+                    break :blk max_j_excl;
+                } else {
+                    break :blk pin_end + (max_j_excl - win_start);
+                }
+            }
+        };
+
+        const has_explicit_rel = (bufs.rel_logits != null and a_re > 0);
+        const has_fused_rel = (!has_explicit_rel and bufs.rel_states != null and bufs.rel_proj != null and a_re > 0 and a_dr > 0);
+        const gqa3_splitk_ok =
+            (total_tokens > 256) and
+            (a_D == 128) and
+            (a_Hq == a_Hkv * 3) and
+            (!has_fused_rel or a_dr <= 16) and
+            ((a_st & 7) == 0) and
+            ((a_sh & 7) == 0) and
+            ((@intFromPtr(bufs.q) & 15) == 0) and
+            ((@intFromPtr(bufs.k_cache) & 15) == 0) and
+            ((@intFromPtr(bufs.v_cache) & 15) == 0);
+
+        if (gqa3_splitk_ok) {
+            // Saturate all 96 RDNA3 CUs: exact multiples of 96 blocks (192 for 1K-4K, 384 for >=4K)
+            const target_blocks: u32 = if (total_tokens >= 4096) 384 else 192;
+            const desired_splits: u32 = ceilDiv(target_blocks, a_Hkv);
+            const max_by_tokens: u32 = total_tokens / 32;
+            const max_by_scratch: u32 = DECODE_SCRATCH_MAX_SLOTS / a_Hq;
+            const num_splits: u32 = @min(@min(desired_splits, max_by_tokens), @min(DECODE_MAX_SPLITS, max_by_scratch));
+
+            if (num_splits > 1) {
+                var a_po: *anyopaque = self.decode_scratch;
+                var a_pm: *anyopaque = hip.ptrAdd(self.decode_scratch, DECODE_SCRATCH_O_BYTES).?;
+                var a_pl: *anyopaque = hip.ptrAdd(self.decode_scratch, DECODE_SCRATCH_O_BYTES + DECODE_SCRATCH_M_BYTES).?;
+                var a_splits: u32 = num_splits;
+
+                var p1 = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_rl),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_po),
+                    @ptrCast(&a_pm),
+                    @ptrCast(&a_pl),
+                    @ptrCast(&a_kvlen),
+                    @ptrCast(&a_qpos),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_st),
+                    @ptrCast(&a_sh),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_dr),
+                    @ptrCast(&a_sw),
+                    @ptrCast(&a_pp),
+                    @ptrCast(&a_splits),
+                    @ptrCast(&a_sc),
+                };
+                try self.hip_ctx.launchKernel(self.fn_fa_decode_splitk_gqa3_d128, .{ a_Hkv, num_splits, 1 }, .{ 128, 1, 1 }, 0, stream, &p1);
+
+                var a_po_c: *const anyopaque = a_po;
+                var a_pm_c: *const anyopaque = a_pm;
+                var a_pl_c: *const anyopaque = a_pl;
+                var p2 = [_]?*anyopaque{
+                    @ptrCast(&a_po_c),
+                    @ptrCast(&a_pm_c),
+                    @ptrCast(&a_pl_c),
+                    @ptrCast(&a_sk),
+                    @ptrCast(&a_o),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_D),
+                    @ptrCast(&a_splits),
+                };
+                try self.hip_ctx.launchKernel(self.fn_fa_decode_reduce, .{ a_Hq, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &p2);
+                return;
+            }
+        }
 
         var params = [_]?*anyopaque{
             @ptrCast(&a_q),
