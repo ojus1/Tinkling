@@ -75,16 +75,16 @@ if float(d["decode_base_tok_per_s"]) > 5000.0 or float(d["decode_base_ms_per_tok
     print(f"TIMING SANITY GUARD FAILED: bogus decode_tok_s={d['decode_base_tok_per_s']} (likely first-call prefill stall inflating pf_ms)", file=sys.stderr)
     sys.exit(1)
 
-# Round-3 Baseline anchors (RX 7900 XTX post-Round-2 merged baseline -> combined_score = 100.0)
-BASE_TRAIN_TOK_S = 826.6
-BASE_DECODE_TOK_S = 68.19 if d["mode"] == "real_checkpoint" else 447.45
+# Round-4 Baseline anchors (RX 7900 XTX post-Round-3 merged baseline -> combined_score = 100.0)
+BASE_TRAIN_TOK_S = 1531.1
+BASE_DECODE_TOK_S = 69.72 if d["mode"] == "real_checkpoint" else 1420.0
 BASE_DK_48PASS_MS = 3.12
 
 r_train = max(float(t["p3_tok_per_s"]) / BASE_TRAIN_TOK_S, 1e-6)
 r_decode = max(float(d["decode_base_tok_per_s"]) / BASE_DECODE_TOK_S, 1e-6)
 r_dk = max(BASE_DK_48PASS_MS / max(float(d["dk_proj_48pass_ms"]), 1e-6), 1e-6)
 
-# Geometric-mean composite score (higher is better; 100.0 = Round-3 baseline)
+# Geometric-mean composite score (higher is better; 100.0 = Round-4 baseline)
 # Balanced so both Training (45%) and Decode (45%) carry strong leverage while 64K DecAttn (10%) prevents regression.
 combined_score = 100.0 * (r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)
 

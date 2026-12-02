@@ -1,29 +1,34 @@
-# Optimization Ideas Backlog (Round 3 — Roofline-Prioritized)
+# Optimization Ideas Backlog (Round 4 — Roofline-Prioritized)
 
-## Completed in Rounds 1 & 2 (DO NOT redo!)
-- [x] Split-K FlashDecoding (`122.94 -> 3.12-3.65 ms`, ~85% of 960 GB/s).
-- [x] Single-kernel RDNA3 WMMA Rank-64 MessageGate (`3.73 -> 0.28 s` @ 12K) + multi-block `T=1` MessageGate.
-- [x] Selective 8-expert `T=1` decode MoE + 4-row Wave32 BF16 `T=1` GEMVs (`gemv_attn_in_t1`, `gemv_gated_wo_t1`, `gemv_lm_head_t1`) + GPU FP64 greedy argmax + fused `BlockAttnRes`-RMSNorm + in-place SConv (`2.28 -> 68.19 tok/s` real checkpoint = `29.9x`!).
-- [x] LDS-tiled `sRP` + reg `rel_states` FA2 (`40x SWA-1024: 2.87 -> 1.85 s`).
-- [x] Vectorized `vec16` NVFP4/MXFP8 dequant (`3.77x`/`2.54x` faster!) + `vec8` MoE gather/scatter/SwiGLU (`48x MoE-128: 4.50 -> 3.65 s`, `72.5 TFLOP/s` at 64K).
+## Completed in Rounds 1–3 (DO NOT redo!)
+- [x] Split-K FlashDecoding (`122.94 -> 3.23 ms`, ~85% of 960 GB/s).
+- [x] Single-kernel RDNA3 WMMA Rank-64 MessageGate + multi-block `T=1` MessageGate.
+- [x] Selective 8-expert `T=1` decode MoE + Wave32 BF16 `T=1` GEMVs + GPU FP64 greedy argmax + HIP Graph 2-slot capture/replay (`2.28 -> 69.72 tok/s` real checkpoint = `30.6x`!).
+- [x] Phase-split Global/SWA FA2 + spill-free `bwd_dq` (`64K swa_fwd: 119.5 -> 25.3ms`, `global_fwd: 976 -> 474ms (55.7 TF)`, `global_bwd: 4437 -> 2188ms`; `12K SWA: 2.87 -> 1.00s`, `Global: 1.31 -> 0.74s`).
+- [x] `hipBLASLt` Tensile prewarm + vectorized `attn_ops.hip` (`48x Attn Linear+Ops: 6.34 -> 0.76s` @ 12K; `167 -> 82ms` @ 64K!).
+- [x] `vec16` NVFP4/MXFP8 dequant (`3.77x`/`2.54x` faster) + `vec8` MoE gather/scatter/SwiGLU (`64K MoE = 73.1 TFLOP/s`).
+- **Full 64K Train `P=3` is now `56.81 s` (down from `114.21 s` = `2.01x`!) and 12K Train `P=3` is `8.03 s` (`1,531 tok/s`, down from `20.20 s` = `2.52x`!).**
 
-## Tier 1 — Round 3 Massive Roofline Gaps
+## Tier 1 — Round 4 Massive Roofline Gaps
 
-- [ ] **Diagnose & Fix `48x Attn Linear+Ops` (`6.34 s` = `42.7%` of 12K train!) in `src/rocm/hipblaslt.zig` & `kernels/attn_ops.hip`**
-  - Critical clue: `attn_ops_ms` takes `132 ms` at `T=12,288` vs only `167 ms` at `T=65,536` (`5.33x` more tokens, only `1.26x` slower!).
-  - Likely culprit: `hipBLASLt` heuristic #0 (`results[0].algo`) picks a terrible slow kernel for `M=12288` (or `N=24` `sink_proj`, or `beta=1.0` backward GEMMs), OR one of the `attn_ops.hip` training kernels (`rmsNorm`, `l2Clip`, `sconvStatic`, `gatedOutput`) has low occupancy / scalar loads!
-  - In `src/rocm/hipblaslt.zig`: request up to 16 heuristics and micro-benchmark/select the fastest verified algorithm per `PlanKey` (cached once per shape, zero steady-state overhead!).
-  - In `kernels/attn_ops.hip`: vectorize `rms_norm_fwd/bwd`, `v_rms_norm_fwd/bwd`, `l2_clip_fwd/bwd`, `sconv_static_fwd/bwd`, `gated_output_fwd/bwd` with 128-bit `u32x4` loads/stores!
+- [ ] **Multi-Row 128-bit `T=1` Decode MoE (`kernels/moe_quant.hip`) — BIGGEST REAL DECODE TARGET**
+  - Real `T=1` decode is `69.72 tok/s` (`14.34 ms/tok`), with HIP Graph already active, so `14.34 ms/tok` is pure GPU kernel time (~360 GB/s actual weight BW vs 960 GB/s GDDR6!).
+  - `moe_decode_w13_swiglu_t1` currently computes only **1 row per warp** (re-reading `s_x` for every single output row!). Upgrade to **4 rows/warp** (or 2 gate + 2 up rows/warp) with `u32x4` loads so `xlo/xhi` stay in registers across 4 rows!
+  - `moe_decode_w2_reduce_t1` currently loops sequentially over `K_top=8` with **16 `__syncthreads()` barriers** and 1 row/warp! Upgrade to multi-row/warp (4 rows/warp) or preload all `K_top` activations / split-K reduction!
 
-- [ ] **Push Real Decode `68.2 -> 100-150+ tok/s` via HIP Graphs + Faster `T=1` GEMVs (`src/rocm/hip.zig`, `src/model/inkling2.zig`, `kernels/attn_ops.hip`)**
-  - Currently `14.66 ms/tok` (`113.2 GB/s = 11.8%` of 960 GB/s).
-  - Add HIP Graph bindings (`hipStreamBeginCapture`, `hipStreamEndCapture`, `hipGraphInstantiate`, `hipGraphLaunch`, `hipGraphExecDestroy`, `hipGraphDestroy`) in `src/rocm/hip.zig` and capture/replay `T=1` decode steps (using GPU-side `pos_offset` / `kv_len` or graph-node update) to eliminate ~500 host kernel launches per token!
-  - Optimize `gemv_lm_head_t1` (`[201024, 2304]` = 926 MB), `gemv_attn_in_t1`, and `gemv_gated_wo_t1`: wider K-unroll, split-K or 2-warp/row, fused `gemv_lm_head_t1 + logits_greedy_stage1` (avoid writing & re-reading 804 KB of FP32 logits in VRAM when greedy!).
-  - Optimize `moe_decode_w13_swiglu_t1` & `moe_decode_w2_reduce_t1` in `kernels/moe_quant.hip` (2-4 rows/warp so `s_x`/`s_act` reads amortize across rows, boosting `T=1` MoE bandwidth!).
+- [ ] **Fused `gemv_lm_head_t1 + logits_greedy_stage1` & Higher-BW `T=1` Dense GEMVs (`kernels/attn_ops.hip` + `src/model/inkling2.zig`)**
+  - `[201024, 2304]` BF16 LM head is **926 MB** (minimum ~1.0 ms at 960 GB/s). Fusing greedy stage-1 max+FP64-sum_exp directly into `gemv_lm_head_t1` eliminates writing & reading 804 KB FP32 logits!
+  - Tune `gemv_attn_in_t1` and `gemv_gated_wo_t1` for >700 GB/s GDDR6 (wider K-unroll, split-K on small-N `wk`/`wv`/`wr`/`sink_proj`, verify HIP Graph replays on every decode token `gen=1..16` with zero re-captures!).
 
-- [ ] **FlashAttention-2 Backward (`kernels/flash_attn_inkling.hip`) + Fix 64K `global_bwd` Regression**
-  - In `fa71734`, LDS-tiled `sRP` cut SWA `-35%`, but raised 64K `global_bwd` from `3914 -> 4437 ms` because `sRP` runs on all 64K tiles even when `q_row - k_col >= rel_extent` (98% of tiles!). Gate `sRP` strictly to tiles intersecting `dist < rel_extent`!
-  - Specialize `pinned_prefix_len == 0` vs `> 0` at compile time, reduce `dQ` `atomicAdd` contention (or dedicated non-atomic `dQ` kernel), and recover `dk_64k_48pass_ms` from `3.65 ms` back to `<= 3.10 ms`.
+- [ ] **Chunked Softcap-30 Cross-Entropy (`kernels/loss_optim.hip` + `src/kernels/moe_loss.zig`) — #2 Training Bottleneck (`15.3%` of 12K / `6.53s` of 64K!)**
+  - Still completely untouched at `1.23 s` @ 12K (`6.53 s` @ 64K)!
+  - Vectorize `softcapCrossEntropyFused` with `f32x4` loads/stores + fast `exp2f` + register-friendly single-warp/block reduction, and fuse BF16 `dLogits` output if possible (or optimize the `fp32ToBf16` + CE pipeline).
 
-- [ ] **Chunked Softcap-30 Cross-Entropy (`kernels/loss_optim.hip` + `src/kernels/moe_loss.zig`)**
-  - `1.22 s` (`8.2%` of 12K / `6.54 s` of 64K). Note `loss_optim.hip` still hasn't been beaten yet — focus on fusing BF16 `dLogits` write directly (skipping the separate `fp32ToBf16` pass on `[1024, 201024]`!) or vectorized `f32x4` two-pass softmax+grad with careful VGPR budget.
+- [ ] **`48x MoE-128 Chunk-16` Training (`3.61 s` = `44.9%` of 12K!) (`kernels/moe_quant.hip` + `src/kernels/moe_loss.zig`)**
+  - Optimize `moe_scatter_add_fwd/bwd` and `moe_gather_bwd_add` (vectorized `u32x4`/`f32x4`, reduce `atomicAdd` contention or improve coalescing).
+
+- [ ] **FlashAttention-2 Backward (`kernels/flash_attn_inkling.hip`) — Still `37.5%` of 64K (`global_bwd = 2188 ms` vs `474 ms` fwd!)**
+  - Attack `bwd_dkdv` and `bwd_dq` (`4.6x` slower than fwd): fast `exp2f` softmax recompute, WMMA tile/register tuning, and push `dk_64k_48pass_ms` from `3.23 ms -> <= 2.90 ms`.
+
+## Dead Ends (DO NOT repeat!)
+- Never run live multi-algo `hipBLASLt` micro-benchmarking on the first call to `gemmRowMajor` (`m <= 4096`): it stalls `prefill` (`s_pf`) and triggers the timing sanity guard! Keep `prewarmTensileFamilies()` in `HipBlasLt.init()` only.

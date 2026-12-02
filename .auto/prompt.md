@@ -68,10 +68,10 @@ We jointly optimize:
 - Real checkpoint (`~/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c`) must remain deterministic and finite.
 
 ## What's Been Tried
-- **Round 2 Merged Baseline (`dfff3eb` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
-  - `combined_score = 100.0` (Round-3 geometric-mean baseline)
-  - `decode_tok_s = 68.19 tok/s` (`14.66 ms/tok`, `113.2 GB/s = 11.8%` of 960 GB/s!) — `29.9x` faster than original `2.28 tok/s`, with huge headroom left via **HIP Graphs**, fused `lm_head + greedy`, and wider-BW `T=1` GEMVs/MoE!
-  - `dk_64k_48pass_ms = 3.65 ms` (drifted slightly from `3.12 ms` -> recover to `<= 3.10 ms`).
-  - `train_p3_step_s = 14.87 s` (`826.6 tok/s` @ 12K; `90.01 s` @ 64K): top costs are **`48x Attn Linear+Ops` (`6.34s` = 42.7%!)**, **`48x MoE-128 Chunk-16` (`3.65s` = 24.5%)**, **`40x SWA-1024 FA2` (`1.85s` = 12.4%)**, **`8x Global FA2` (`1.26s` = 8.5% @ 12K / `43.3s` @ 64K)**, **`Chunked CE-30` (`1.22s` = 8.2%)**, **`96x Rank-64 MessageGate` (`0.29s` = 2.0%)**.
-  - `peak_vram_gib = 19.81 GiB` (< 22.5 GiB), `prefill = 309.4 tok/s`, `ELM fwdbwd = 1037 ms`.
-  - All 7 `guards-oracle` checks (including `moe_decode_t1_all_fmts`) + 5 live GPU Zig suites + 7/7 Tinker HTTP E2E pass!
+- **Round 3 Merged Baseline (`7d30938` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
+  - `combined_score = 100.0` (Round-4 geometric-mean baseline)
+  - `decode_tok_s = 69.72 tok/s` (`14.34 ms/tok`, ~360 GB/s actual weight BW vs 960 GB/s peak!) — `30.6x` faster than original `2.28 tok/s`; HIP Graph is already active, so remaining gains come from saturating GDDR6 BW in `moe_decode_w13_swiglu_t1`, `moe_decode_w2_reduce_t1`, `gemv_lm_head_t1 + greedy`, `gemv_attn_in_t1`, `gemv_gated_wo_t1`!
+  - `dk_64k_48pass_ms = 3.23 ms` (push toward `<= 2.90 ms`).
+  - `train_p3_step_s = 8.03 s` (`1,531.1 tok/s` @ 12K; **`56.81 s` @ 64K** — `2.01x` faster than original `114.21 s`!): top costs are **`48x MoE-128 Chunk-16` (`3.61s` = 44.9%!)**, **`Chunked CE-30` (`1.23s` = 15.3% / `6.53s` @ 64K)**, **`40x SWA-1024 FA2` (`1.00s` = 12.5%)**, **`48x Attn Linear+Ops` (`0.76s` = 9.5%)**, **`8x Global FA2` (`0.74s` = 9.3% @ 12K / `21.3s` = 37.5% @ 64K)**, **`96x Rank-64 MessageGate` (`0.29s` = 3.7%)**.
+  - `peak_vram_gib = 19.83 GiB` (< 22.5 GiB), `prefill = 318.4 tok/s`, `ELM fwdbwd = 1027 ms`, `PCIe overlap = 100.0%`.
+  - All 7 `guards-oracle` checks + 5 live GPU Zig suites pass!

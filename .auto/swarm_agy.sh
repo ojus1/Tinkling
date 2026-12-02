@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("decode-graph" "fa2-bwd" "blas-moe-ce")
+LANES=("decode-bw-r4" "fa2-bwd-r4" "moe-decode-r4")
 
 lane_files() {
   case "$1" in
-    decode-graph) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
-    fa2-bwd)      echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig" ;;
-    blas-moe-ce)  echo "src/rocm/hipblaslt.zig kernels/moe_quant.hip kernels/loss_optim.hip kernels/loop_res.hip src/kernels/moe_loss.zig" ;;
+    decode-bw-r4)  echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
+    fa2-bwd-r4)    echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig" ;;
+    moe-decode-r4) echo "kernels/moe_quant.hip kernels/loss_optim.hip kernels/loop_res.hip src/kernels/moe_loss.zig" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    decode-graph) echo "real" ;;
-    fa2-bwd)      echo "synthetic" ;;
-    blas-moe-ce)  echo "synthetic" ;;
+    decode-bw-r4)  echo "real" ;;
+    fa2-bwd-r4)    echo "synthetic" ;;
+    moe-decode-r4) echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    decode-graph)
-      echo "Push REAL TML-d24-varloop-research T=1 decode from 68.2 tok/s (14.7 ms/tok, only 11.8% of 960 GB/s!) -> 100-150+ tok/s AND speed up 48x Attn Linear+Ops (6.34s = 42.7% of 12K train!). Top levers: (1) HIP Graph capture/replay (hipStreamBeginCapture/hipGraphInstantiate/hipGraphLaunch in src/rocm/hip.zig + src/model/inkling2.zig) or further kernel fusion to eliminate ~500 kernel launches/tok; (2) higher-BW Wave32 BF16 GEMVs (gemv_lm_head_t1 926MB unembed + gemv_attn_in_t1 + gemv_gated_wo_t1 with wider K-unroll/split-K/LDS prefetch); (3) vectorize training kernels in kernels/attn_ops.hip (rms_norm_fwd/bwd, v_rms_norm_fwd/bwd, l2_clip_fwd/bwd, sconv_static_fwd/bwd, gated_output_fwd/bwd) with 128-bit u32x4 loads."
+    decode-bw-r4)
+      echo "HIP Graph is already active, so real TML-d24-varloop-research T=1 decode (69.7 tok/s = 14.34 ms/tok, ~360 GB/s actual weight BW vs 960 GB/s peak GDDR6!) is now pure GPU kernel execution time. Push real decode from 69.7 -> 100-135+ tok/s! Top levers: (1) fuse gemv_lm_head_t1 + logits_greedy_stage1 (avoid 804 KB FP32 logits VRAM round-trip when greedy) + tune gemv_lm_head_t1 (926 MB weight read!) for >750 GB/s; (2) boost GDDR6 bandwidth of gemv_attn_in_t1, gemv_gated_wo_t1, msg_gate_down/mix_t1, block_attn_res_t1 (e.g. wider K-unroll, split-K on small-N projections, LDS/register reuse, fewer barriers, or fusing adjacent T=1 kernels inside the captured HIP Graph); (3) verify HIP Graph actually hits on EVERY decode step gen=1..16 (check pos_offset/kv_len device-scalar updates!)."
       ;;
-    fa2-bwd)
-      echo "Optimize FlashAttention-2 training & decode in kernels/flash_attn_inkling.hip and src/kernels/attn.zig: (1) gate sRP LDS tiling strictly to tiles where q_row_min - k_col_max < rel_extent (fixing the 64K global_bwd regression while keeping the -35% SWA win!); (2) speed up SWA-1024 FA2 (1.85s) and Global FA2 (1.26s @ 12K / 35.5s @ 64K) via compile-time pinned_prefix_len==0 specialization, lower VGPR pressure, and non-atomic or reduced-contention dQ accumulation; (3) recover dk_64k_48pass_ms from 3.65ms back to <= 3.10ms."
+    fa2-bwd-r4)
+      echo "Optimize FlashAttention-2 backward & decode in kernels/flash_attn_inkling.hip and src/kernels/attn.zig: 40x SWA-1024 FA2 is 1.00s (12.5% of 12K) and 8x Global FA2 is 0.74s @ 12K / 21.3s (37.5%!) @ 64K where global_bwd_ms=2188ms is still 4.6x slower than global_fwd_ms=474ms! Attack flash_attn_bwd (bwd_dkdv and bwd_dq): fast exp2f softmax recomputation, WMMA tile/register tuning, lower LDS bank conflicts, and push dk_64k_48pass_ms from 3.23ms -> <= 2.90ms."
       ;;
-    blas-moe-ce)
-      echo "HUGE TARGET: 48x Attn Linear+Ops is 6.34s (42.7% of 12K train: 132ms @ 12K vs 167ms @ 64K -> clear hipBLASLt heuristic/algo bottleneck!), 48x MoE-128 Chunk-16 is 3.65s (24.5%), and Chunked CE-30 is 1.22s (8.2%). (1) Optimize src/rocm/hipblaslt.zig: request top-16 heuristics and pick/benchmark fastest algorithm per PlanKey (especially M=12288, N=24 sink_proj, beta=1.0 backward GEMMs, and MoE chunk GEMMs — DO NOT break FP64 accuracy!); (2) fuse BF16 dLogits output or vectorize softcapCrossEntropyFused in kernels/loss_optim.hip; (3) further optimize T=1 MoE kernels (moe_decode_w13_swiglu_t1 / moe_decode_w2_reduce_t1) and MoE training kernels in kernels/moe_quant.hip."
+    moe-decode-r4)
+      echo "EVALUATES ON REAL CHECKPOINT! Attack BOTH the #1 training bottleneck (48x MoE-128 Chunk-16 = 3.61s = 44.9% of 12K train!) AND #2 training bottleneck (Chunked CE-30 = 1.23s = 15.3% of 12K / 6.53s @ 64K!) AND real T=1 NVFP4/MXFP8 MoE decode bandwidth! Top levers: (1) upgrade moe_decode_w13_swiglu_t1 and moe_decode_w2_reduce_t1 in kernels/moe_quant.hip from 1-row/warp to 2-4 rows/warp with 128-bit u32x4 loads & split-K/parallel-K_top (currently reads s_x/s_act once per single row + 16 __syncthreads barriers in w2!) -> huge real decode speedup from 69.7 -> 90+ tok/s!; (2) optimize Chunked CE-30 in kernels/loss_optim.hip (vectorized f32x4 + fast exp2f/tanh, or direct BF16 dLogits output); (3) optimize moe_scatter_add_fwd/bwd & moe_gather_bwd_add in kernels/moe_quant.hip (keep exact OCP [1,32] MXFP8 scales!)."
       ;;
   esac
 }
