@@ -2846,6 +2846,9 @@ pub const RlLossInputs = struct {
     clip_low: f32 = 0.8,
     clip_high: f32 = 1.2,
     kl_beta: f32 = 0.0,
+    /// When false, `cross_entropy` computes exact `L = sum(-weights[t] * logprob[t])`
+    /// without per-sequence `1/sum(weights)` rescaling (required by Tinker SDK `forward_backward_custom` / DPO).
+    normalize_ce_weights: bool = true,
 };
 
 pub const ForwardBackwardResult = struct {
@@ -6172,7 +6175,8 @@ pub const Inkling2Engine = struct {
             host_w[i] = wi;
             if (targets[i] >= 0) w_sum += wi;
         }
-        const inv_w_sum: f32 = if (w_sum > 0.0) @floatCast(1.0 / w_sum) else 1.0;
+        const do_norm_ce: bool = if (rl_inputs) |rl| rl.normalize_ce_weights else true;
+        const inv_w_sum: f32 = if (do_norm_ce and w_sum > 0.0) @floatCast(1.0 / w_sum) else 1.0;
         const w_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(f32));
         try self.hip_ctx.memcpyAsync(w_gpu, @ptrCast(host_w.ptr), @as(usize, T_tok) * @sizeOf(f32), .HostToDevice, self.compute_stream);
 
@@ -6210,7 +6214,7 @@ pub const Inkling2Engine = struct {
             try self.hip_ctx.streamSynchronize(self.compute_stream);
             var nll_sum: f64 = 0.0;
             for (0..T_tok) |i| {
-                if (targets[i] >= 0) nll_sum += @as(f64, host_nll[i]) * @as(f64, host_w[i]);
+                if (targets[i] >= 0) nll_sum += @as(f64, host_nll[i]);
             }
             total_loss = @floatCast(nll_sum * @as(f64, inv_w_sum));
         } else {

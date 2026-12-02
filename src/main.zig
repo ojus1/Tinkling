@@ -365,6 +365,11 @@ const GpuEngineAdapter = struct {
                     .clip_high = clip_high,
                     .kl_beta = req.kl_beta,
                 };
+            } else if (d.weights.len > 0) {
+                // Official Tinker API spec: backend CE is `L = sum(-logprobs * weights)` without
+                // per-sequence `1/sum(weights)` rescaling, so signed gradients from `forward_backward_custom`
+                // (DPO, SDFT, KL distillation) preserve exact chosen/rejected symmetry.
+                rl_inputs = .{ .normalize_ce_weights = false };
             }
 
             const passes_opt: ?u32 = if (spec.is_varloop) spec.num_passes else null;
@@ -476,7 +481,12 @@ const GpuEngineAdapter = struct {
         const self: *GpuEngineAdapter = @ptrCast(@alignCast(ctx));
 
         const sp_ptr: ?*const model.SoftPromptState = if (resolved_model_id) |mid|
-            self.soft_prompts.getPtr(mid)
+            self.soft_prompts.getPtr(mid) orelse blk: {
+                if (server.scheduler.extractModelIdFromTinkerPath(mid)) |base_mid| {
+                    break :blk self.soft_prompts.getPtr(base_mid);
+                }
+                break :blk null;
+            }
         else
             null;
 
@@ -614,7 +624,15 @@ const GpuEngineAdapter = struct {
                     tgts[t] = @intCast(prompt_toks[t + 1]);
                     wts[t] = 1.0;
                 }
-                const mut_sp = if (resolved_model_id) |mid| self.soft_prompts.getPtr(mid) else null;
+                const mut_sp = if (resolved_model_id) |mid|
+                    self.soft_prompts.getPtr(mid) orelse blk: {
+                        if (server.scheduler.extractModelIdFromTinkerPath(mid)) |base_mid| {
+                            break :blk self.soft_prompts.getPtr(base_mid);
+                        }
+                        break :blk null;
+                    }
+                else
+                    null;
                 var saved_g: ?[]f32 = null;
                 defer if (saved_g) |sg| {
                     if (mut_sp) |sp| {
@@ -714,6 +732,22 @@ const GpuEngineAdapter = struct {
             self.allocator.free(old.value);
         }
         try self.ckpt_to_mem.put(self.allocator, path_key, mem_id);
+
+        // Store an immutable frozen GPU SoftPromptState snapshot keyed by `tinker_path`
+        // (~92 KiB VRAM for K=20) so sampling clients created from `save_weights_for_sampler`
+        // (e.g. DPO reference_client, KL ref policy, checkpoint evals) never mutate as training proceeds!
+        var snap_sp = try self.engine.createSoftPrompt(tinker_path, sp_ptr.cfg, null, 0);
+        errdefer snap_sp.deinit();
+        try snap_sp.uploadFromHost(sp_ptr.host_params_f32, self.engine.compute_stream);
+        try self.engine.hip_ctx.streamSynchronize(self.engine.compute_stream);
+        if (self.soft_prompts.fetchRemove(tinker_path)) |old_sp| {
+            self.allocator.free(old_sp.key);
+            var old_val = old_sp.value;
+            old_val.deinit();
+        }
+        const snap_key = try self.allocator.dupe(u8, tinker_path);
+        errdefer self.allocator.free(snap_key);
+        try self.soft_prompts.put(self.allocator, snap_key, snap_sp);
 
         return @as(u64, sp_ptr.byteLen());
     }

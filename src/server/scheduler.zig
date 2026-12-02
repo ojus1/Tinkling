@@ -939,23 +939,28 @@ pub const Scheduler = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        var mid: ?[]const u8 = req.model_id;
-        if (mid == null) {
-            if (req.sampling_session_id) |ssid| {
-                if (self.sampling_sessions.get(ssid)) |ss| {
-                    mid = ss.model_id;
+        var sample_key: ?[]const u8 = null;
+        var base_mid: ?[]const u8 = req.model_id;
+        if (req.sampling_session_id) |ssid| {
+            if (self.sampling_sessions.get(ssid)) |ss| {
+                if (ss.model_path) |mp| {
+                    sample_key = mp;
                 }
+                if (base_mid == null) base_mid = ss.model_id;
             }
         }
-        if (mid == null) {
+        if (sample_key == null) {
             if (req.model_path) |mp| {
-                mid = extractModelIdFromTinkerPath(mp);
+                sample_key = mp;
+                if (base_mid == null) base_mid = extractModelIdFromTinkerPath(mp);
             }
         }
-        if (mid) |m_id| {
-            const spec = if (self.models.get(m_id)) |rec| rec.spec else null;
+        if (sample_key == null) sample_key = base_mid;
+
+        if (sample_key) |sk| {
+            const spec = if (base_mid) |bm| (if (self.models.get(bm)) |rec| rec.spec else null) else null;
             return .{
-                .model_id = self.allocator.dupe(u8, m_id) catch null,
+                .model_id = self.allocator.dupe(u8, sk) catch null,
                 .spec = spec,
             };
         }
