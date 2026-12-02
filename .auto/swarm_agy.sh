@@ -52,7 +52,7 @@ lane_files() {
 
 lane_eval_mode() {
   case "$1" in
-    ce-blas-r5)   echo "synthetic" ;;
+    ce-blas-r5)   echo "real" ;;
     decode-bw-r5) echo "real" ;;
     fa2-moe-r5)   echo "real" ;;
   esac

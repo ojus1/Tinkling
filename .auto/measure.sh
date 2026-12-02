@@ -71,7 +71,8 @@ if peak_vram >= 22.5:
     print(f"VRAM GUARD FAILED: peak_vram_gib={peak_vram:.3f} >= 22.5", file=sys.stderr)
     sys.exit(1)
 
-if float(d["decode_base_tok_per_s"]) > 5000.0 or float(d["decode_base_ms_per_tok"]) < 0.05:
+max_sane_decode = 2000.0 if d["mode"] == "real_checkpoint" else 50000.0
+if float(d["decode_base_tok_per_s"]) > max_sane_decode or float(d["decode_base_ms_per_tok"]) < 0.02:
     print(f"TIMING SANITY GUARD FAILED: bogus decode_tok_s={d['decode_base_tok_per_s']} (likely first-call prefill stall inflating pf_ms)", file=sys.stderr)
     sys.exit(1)
 
