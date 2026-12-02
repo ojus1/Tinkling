@@ -35,8 +35,8 @@ echo "TIMING end bench_train $(now_ms)"
 # 3. Decode benchmark (AR_SYNTHETIC=1 fast ~2s synthetic + full 64K decode attn; AR_SYNTHETIC=0 real checkpoint)
 echo "TIMING start bench_decode $(now_ms)"
 if [[ "$AR_SYNTHETIC" != "1" && -d "$MODEL_DIR" ]]; then
-  DEC_ARGS=(--trials "$TRIALS" --prompt-len 128 --gen-tokens 16 --train-steps 2 --model-dir "$MODEL_DIR")
-  if [[ "$TRIALS" -eq 1 ]]; then DEC_ARGS+=(--quick); fi
+  DEC_TRIALS="${AR_DECODE_TRIALS:-3}"
+  DEC_ARGS=(--trials "$DEC_TRIALS" --prompt-len 128 --gen-tokens 32 --train-steps 2 --model-dir "$MODEL_DIR")
 else
   DEC_ARGS=(--trials "$TRIALS" --prompt-len 64 --gen-tokens 32 --train-steps 2)
   if [[ "$TRIALS" -eq 1 ]]; then DEC_ARGS+=(--quick); fi
