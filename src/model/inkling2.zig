@@ -556,8 +556,8 @@ const HelperKernels = struct {
         M_vdyn: u32,
         stream: rocm.hip.hipStream_t,
     ) !void {
-        const gx: u32 = ((M_q + 31) / 32) + ((M_gate + 31) / 32) + ((M_r + 31) / 32) + ((M_sink + 31) / 32) +
-            ((M_k + 31) / 32) + ((M_v + 31) / 32) + ((M_kdyn + 31) / 32) + ((M_vdyn + 31) / 32);
+        const gx: u32 = ((M_q + 15) / 16) + ((M_gate + 15) / 16) + ((M_r + 15) / 16) + ((M_sink + 15) / 16) +
+            ((M_k + 15) / 16) + ((M_v + 15) / 16) + ((M_kdyn + 15) / 16) + ((M_vdyn + 15) / 16);
         if (gx == 0) return;
         var p_xq = x_q;
         var p_xk = x_k;
@@ -632,7 +632,7 @@ const HelperKernels = struct {
             @ptrCast(&p_sw), @ptrCast(&p_st), @ptrCast(&p_ri), @ptrCast(&p_ro),
             @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kc), @ptrCast(&a_upd),
         };
-        const gx: u32 = (D + 15) / 16;
+        const gx: u32 = (D + 7) / 8;
         try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -656,7 +656,7 @@ const HelperKernels = struct {
         var params = [_]?*anyopaque{
             @ptrCast(&p_x), @ptrCast(&p_w), @ptrCast(&p_o), @ptrCast(&a_v), @ptrCast(&a_d), @ptrCast(&a_sc),
         };
-        const gx: u32 = (V + 31) / 32;
+        const gx: u32 = (V + 15) / 16;
         try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
