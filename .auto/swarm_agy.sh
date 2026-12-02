@@ -29,7 +29,7 @@ cd "$ROOT"
 AGY_BIN="${AGY_BIN:-$(command -v agy || echo "$HOME/.local/bin/agy")}"
 ITERS="${ITERS:-10}"
 AGY_EFFORT="${AGY_EFFORT:-high}"
-AGY_TIMEOUT="${AGY_TIMEOUT:-12m}"
+AGY_TIMEOUT="${AGY_TIMEOUT:-18m}"
 AGY_MODEL="${AGY_MODEL:-}"
 AGY_PERMS="${AGY_PERMS:---dangerously-skip-permissions}"
 AR_SYNTHETIC="${AR_SYNTHETIC:-1}"
@@ -124,8 +124,8 @@ Instructions:
 1. Read \`.auto/prompt.md\`, \`.auto/ideas.md\`, \`.auto/leaderboard.md\`, and \`.auto/dead_ends.md\` (if present).
 2. Inspect your owned files and implement ONE focused, clean optimization inside your owned files ONLY.
 3. Verify it compiles cleanly with \`~/.local/bin/zig build ar-bins -Doptimize=ReleaseFast\`.
-4. DO NOT run \`.auto/run_experiment.py\`, DO NOT run \`git commit\`, and NEVER touch \`tests/\`, \`.auto/checks.sh\`, or files owned by other lanes.
-5. Before exiting, write \`.auto/next_experiment.json\`:
+4. DO NOT run \`.auto/run_experiment.py\`, DO NOT run GPU tests/benchmarks (\`test-model\`, \`guards-oracle\`, \`bench-*\`), DO NOT write ad-hoc Python hipRTC compile scripts or \`glob('/usr/lib/**')\`, DO NOT run \`git commit\`, and NEVER touch \`tests/\`, \`.auto/checks.sh\`, or files owned by other lanes. The harness runs all GPU benchmarks and full FP64/Zig checks automatically right after you exit!
+5. As soon as \`zig build ar-bins -Doptimize=ReleaseFast\` succeeds, immediately write \`.auto/next_experiment.json\` and EXIT:
    {"description": "<short 3-8 word summary>", "hypothesis": "<why this improves your target metric>", "learning": "<takeaway from prior runs>"}
 EOF
 )"
