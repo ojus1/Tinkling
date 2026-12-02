@@ -564,6 +564,10 @@ const GpuEngineAdapter = struct {
                 .loop_share_cache = share_cache,
                 .loopcd = loopcd_cfg,
                 .grammar = if (gm_opt) |*gm| gm else null,
+                .on_token = req.on_token,
+                .on_token_ctx = req.on_token_ctx,
+                .prefill_cache_hit_out = req.prefill_cache_hit_out,
+                .enable_prefix_cache = req.enable_prefix_cache,
             },
             n_samples,
             sp_ptr,
@@ -647,10 +651,11 @@ const GpuEngineAdapter = struct {
             prompt_lps_out = plp;
         }
 
+        const cache_hit_toks: u32 = if (group_res.len > 0) group_res[0].prompt_cache_hit_tokens else 0;
         const resp: types.SampleResponse = .{
             .sequences = seqs,
             .prompt_logprobs = prompt_lps_out,
-            .prompt_cache_hit_tokens = 0,
+            .prompt_cache_hit_tokens = cache_hit_toks,
             .loopcd_used = used_loopcd,
             .num_passes = active_passes,
         };
@@ -905,6 +910,10 @@ pub fn main(init: std.process.Init) !void {
         if (opts.loop_share_cache) engine.cfg.loop_config.loop_share_cache = true;
     }
     defer engine.deinit();
+
+    if (opts.spill_dir) |sd| {
+        engine.configurePrefixSpillDir(sd) catch {};
+    }
 
     // Load native Zig ByteLevel BPE tokenizer (`tokenizer.json` from --model-dir, or ASCII fallback in synthetic mode)
     var tok: server.tokenizer.Tokenizer = undefined;

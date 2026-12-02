@@ -4,6 +4,7 @@ const Io = std.Io;
 const net = Io.net;
 const http = std.http;
 const router = @import("router.zig");
+const chat_api = @import("chat_api.zig");
 const sched_mod = @import("scheduler.zig");
 const Scheduler = sched_mod.Scheduler;
 
@@ -158,6 +159,16 @@ fn handleConnection(ctx: *ConnCtx) void {
             };
         };
         defer allocator.free(body_bytes);
+
+        // Live token-by-token SSE streaming fast path for OpenAI `/v1/chat/completions` & Anthropic `/v1/messages`
+        if (method == .POST and chat_api.wantsLiveStream(target_copy, body_bytes)) {
+            chat_api.handleStreamingHttpRequest(allocator, scheduler, target_copy, body_bytes, &req, keep_alive) catch |err| {
+                std.log.warn("streaming chat error: {s}", .{@errorName(err)});
+                return;
+            };
+            if (!keep_alive) return;
+            continue;
+        }
 
         const resp = router.dispatch(allocator, scheduler, method, target_copy, body_bytes) catch |err| {
             const err_body = std.fmt.allocPrint(

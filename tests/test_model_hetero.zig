@@ -444,3 +444,100 @@ test "7. HybridKvCache prefix snapshot rewind & SoftPromptState clone" {
     try std.testing.expectEqualSlices(f32, init_vals, out_vals);
 }
 
+test "8. 3-tier multi-turn PrefixKvCache (Tier-0 VRAM, Tier-1 DDR4, Tier-2 SSD) matches cold prefill" {
+    const alloc = std.testing.allocator;
+    var cfg = model.ModelConfig.syntheticMicro();
+    cfg.loop_config.is_varloop = true;
+
+    const eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    // 20-token Turn 1 prompt + 6-token Turn 2 suffix
+    const turn1 = [_]u32{ 5, 12, 33, 44, 7, 19, 88, 91, 14, 27, 63, 42, 11, 55, 73, 29, 8, 99, 61, 17 };
+    const turn2 = [_]u32{ 5, 12, 33, 44, 7, 19, 88, 91, 14, 27, 63, 42, 11, 55, 73, 29, 8, 99, 61, 17, 101, 202, 30, 41, 52, 63 };
+
+    // 1. Cold reference on turn2 (no prefix cache)
+    var ref = try eng.sample(&turn2, .{
+        .max_tokens = 6,
+        .temperature = 0.0,
+        .enable_prefix_cache = false,
+    }, null, null);
+    defer ref.deinit();
+    try std.testing.expectEqual(@as(u32, 0), ref.prompt_cache_hit_tokens);
+
+    // 2. Turn 1 with prefix cache enabled (max_tokens = 1 so end-of-turn KV holds exact `turn1`!)
+    var t1 = try eng.sample(&turn1, .{
+        .max_tokens = 1,
+        .temperature = 0.0,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer t1.deinit();
+    try std.testing.expectEqual(@as(u32, 0), t1.prompt_cache_hit_tokens);
+
+    // 3. Turn 2 -> Tier-0 VRAM hit (exact match with cold ref!)
+    var hit_t0 = try eng.sample(&turn2, .{
+        .max_tokens = 6,
+        .temperature = 0.0,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer hit_t0.deinit();
+    try std.testing.expectEqual(@as(u32, turn1.len), hit_t0.prompt_cache_hit_tokens);
+    try std.testing.expect(eng.prefix_cache.stats.tier0_hits >= 1);
+    try std.testing.expectEqualSlices(u32, ref.tokens, hit_t0.tokens);
+    for (ref.logprobs, hit_t0.logprobs) |a, b| {
+        try std.testing.expect(@abs(a - b) < 5e-2);
+    }
+
+    // 4. Invalidate Tier-0 VRAM -> Turn 2 hits Tier-1 Pinned DDR4!
+    eng.prefix_cache.invalidateTier0();
+    var hit_t1 = try eng.sample(&turn2, .{
+        .max_tokens = 6,
+        .temperature = 0.0,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer hit_t1.deinit();
+    try std.testing.expectEqual(@as(u32, turn1.len), hit_t1.prompt_cache_hit_tokens);
+    try std.testing.expect(eng.prefix_cache.stats.tier1_hits >= 1);
+    try std.testing.expectEqualSlices(u32, ref.tokens, hit_t1.tokens);
+    for (ref.logprobs, hit_t1.logprobs) |a, b| {
+        try std.testing.expect(@abs(a - b) < 5e-2);
+    }
+
+    // 5. Force Tier-2 NVMe/SSD spill & reload parity!
+    try eng.configurePrefixSpillDir("/tmp/inkling_prefix_t2_test");
+    eng.prefix_cache.cfg.max_tier1_bytes = eng.prefix_cache.entries.items[0].payload_bytes; // room for 1 entry only -> spills ALL prior entries including turn1 to SSD!
+    const other = [_]u32{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 10, 20, 30, 40, 50, 60, 70, 80, 90 };
+    var t_other = try eng.sample(&other, .{
+        .max_tokens = 1,
+        .temperature = 0.0,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer t_other.deinit();
+    try std.testing.expect(eng.prefix_cache.stats.tier2_spills >= 1);
+
+    eng.prefix_cache.invalidateTier0();
+    eng.prefix_cache.cfg.max_tier1_bytes = 64 * 1024 * 1024;
+    var hit_t2 = try eng.sample(&turn2, .{
+        .max_tokens = 6,
+        .temperature = 0.0,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer hit_t2.deinit();
+    try std.testing.expectEqual(@as(u32, turn1.len), hit_t2.prompt_cache_hit_tokens);
+    try std.testing.expect(eng.prefix_cache.stats.tier2_hits >= 1);
+    try std.testing.expect(eng.prefix_cache.stats.tier2_reloads >= 1);
+    try std.testing.expectEqualSlices(u32, ref.tokens, hit_t2.tokens);
+    for (ref.logprobs, hit_t2.logprobs) |a, b| {
+        try std.testing.expect(@abs(a - b) < 5e-2);
+    }
+
+    std.debug.print("[test-model] PrefixKvCache 3-Tier OK: T0={d} T1={d} T2={d} spills={d} reloads={d}\n", .{
+        eng.prefix_cache.stats.tier0_hits,
+        eng.prefix_cache.stats.tier1_hits,
+        eng.prefix_cache.stats.tier2_hits,
+        eng.prefix_cache.stats.tier2_spills,
+        eng.prefix_cache.stats.tier2_reloads,
+    });
+}
+
+

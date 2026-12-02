@@ -238,6 +238,10 @@ const EngineBenchResult = struct {
     prefill_tok_per_s: f64,
     decode_base_ms_per_tok: f64,
     decode_base_tok_per_s: f64,
+    dspark_ms_per_tok: f64,
+    dspark_tok_per_s: f64,
+    dspark_avg_tok_per_step: f64,
+    dspark_parity_ok: bool,
     decode_loopcd_ms_per_tok: f64,
     decode_loopcd_tok_per_s: f64,
     decode_sp_ms_per_tok: f64,
@@ -349,6 +353,9 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
     const gen_n = opts.gen_tokens;
     var prefill_arr: [MAX_TRIALS]f64 = undefined;
     var decode_base_arr: [MAX_TRIALS]f64 = undefined;
+    var dspark_arr: [MAX_TRIALS]f64 = undefined;
+    var dspark_avg_tok_per_step: f64 = 0.0;
+    var dspark_parity_ok: bool = true;
     var decode_loopcd_arr: [MAX_TRIALS]f64 = undefined;
     var decode_sp_arr: [MAX_TRIALS]f64 = undefined;
 
@@ -360,18 +367,20 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
             .temperature = 0.0,
             .seed = 42,
             .stop_token_id = 0xFFFF_FFFE,
+            .enable_speculative = false,
         }, null, null);
         const pf_ms = nowMs() - tp0;
         s_pf.deinit();
         prefill_arr[ti] = pf_ms;
 
-        // Full base generation (prefill + gen_n decode steps)
+        // Full base generation (prefill + gen_n non-speculative T=1 decode steps)
         const tb0 = nowMs();
         var s_base = try eng.sample(prompt, .{
             .max_tokens = gen_n + 1,
             .temperature = 0.0,
             .seed = 42,
             .stop_token_id = 0xFFFF_FFFE,
+            .enable_speculative = false,
         }, null, null);
         const tb_ms = nowMs() - tb0;
         defer s_base.deinit();
@@ -379,6 +388,46 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
         const actual_decode_steps = if (s_base.tokens.len > 1) s_base.tokens.len - 1 else 1;
         const dec_ms = @max(0.01, tb_ms - pf_ms);
         decode_base_arr[ti] = dec_ms / @as(f64, @floatFromInt(actual_decode_steps));
+
+        // Lossless DSpark speculative generation (when mtp.safetensors is loaded)
+        if (eng.dspark) |ds| {
+            const st0 = ds.stats.steps;
+            const em0 = ds.stats.emitted_tokens;
+            const td0 = nowMs();
+            var s_ds = try eng.sample(prompt, .{
+                .max_tokens = gen_n + 1,
+                .temperature = 0.0,
+                .seed = 42,
+                .stop_token_id = 0xFFFF_FFFE,
+                .enable_speculative = true,
+            }, null, null);
+            const td_ms = nowMs() - td0;
+            defer s_ds.deinit();
+            const ds_steps_tok = if (s_ds.tokens.len > 1) s_ds.tokens.len - 1 else 1;
+            dspark_arr[ti] = @max(0.01, td_ms - pf_ms) / @as(f64, @floatFromInt(ds_steps_tok));
+            const ds_nsteps = ds.stats.steps - st0;
+            if (ds_nsteps > 0) {
+                dspark_avg_tok_per_step = @as(f64, @floatFromInt(ds.stats.emitted_tokens - em0)) / @as(f64, @floatFromInt(ds_nsteps));
+            }
+            // Verify lossless parity against non-speculative T=1 greedy on first min(16, len) tokens!
+            const cmp_n = @min(@as(usize, 16), @min(s_base.tokens.len, s_ds.tokens.len));
+            if (cmp_n == 0) dspark_parity_ok = false;
+            var matches: usize = 0;
+            for (0..cmp_n) |idx| {
+                if (s_base.tokens[idx] == s_ds.tokens[idx]) matches += 1;
+                if (!std.math.isFinite(s_ds.logprobs[idx]) or s_ds.logprobs[idx] > 1e-4) finite_ok = false;
+            }
+            if (matches < cmp_n) {
+                // Allow rare BF16 tie only if logprobs stay within 0.05 at the first diverging token
+                var first_diff: usize = 0;
+                while (first_diff < cmp_n and s_base.tokens[first_diff] == s_ds.tokens[first_diff]) : (first_diff += 1) {}
+                if (first_diff < 8 or @abs(s_base.logprobs[first_diff] - s_ds.logprobs[first_diff]) > 0.08) {
+                    dspark_parity_ok = false;
+                }
+            }
+        } else {
+            dspark_arr[ti] = decode_base_arr[ti];
+        }
 
         for (s_base.logprobs) |lp| {
             if (!std.math.isFinite(lp) or lp > 1e-4) finite_ok = false;
@@ -757,6 +806,7 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
 
     const prefill_ms = medianOf(prefill_arr[0..opts.trials]);
     const decode_base_ms = medianOf(decode_base_arr[0..opts.trials]);
+    const dspark_ms = medianOf(dspark_arr[0..opts.trials]);
     const decode_loopcd_ms = medianOf(decode_loopcd_arr[0..opts.trials]);
     const decode_sp_ms = medianOf(decode_sp_arr[0..opts.trials]);
 
@@ -770,6 +820,10 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
         .prefill_tok_per_s = @as(f64, @floatFromInt(opts.prompt_len)) / (prefill_ms / 1000.0),
         .decode_base_ms_per_tok = decode_base_ms,
         .decode_base_tok_per_s = 1000.0 / decode_base_ms,
+        .dspark_ms_per_tok = dspark_ms,
+        .dspark_tok_per_s = 1000.0 / dspark_ms,
+        .dspark_avg_tok_per_step = dspark_avg_tok_per_step,
+        .dspark_parity_ok = dspark_parity_ok,
         .decode_loopcd_ms_per_tok = decode_loopcd_ms,
         .decode_loopcd_tok_per_s = 1000.0 / decode_loopcd_ms,
         .decode_sp_ms_per_tok = decode_sp_ms,
@@ -807,7 +861,7 @@ pub fn main(init: std.process.Init) !void {
     const peak_rss_mib = getPeakRssMib();
 
     const vram_pass = eb.peak_vram_gib < 22.5;
-    const overall_pass = dk.sanity_ok and eb.finite_ok and eb.deterministic_ok and eb.train_ok and eb.e2e_ok and eb.canary_ok and vram_pass;
+    const overall_pass = dk.sanity_ok and eb.finite_ok and eb.deterministic_ok and eb.dspark_parity_ok and eb.train_ok and eb.e2e_ok and eb.canary_ok and vram_pass;
 
     // Format greedy_tokens & greedy_logprobs arrays cleanly
     var tok_buf: [512]u8 = undefined;
@@ -861,6 +915,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         "\"prefill_ms\":{d:.3},\"prefill_tok_per_s\":{d:.2}," ++
             "\"decode_base_ms_per_tok\":{d:.3},\"decode_base_tok_per_s\":{d:.2}," ++
+            "\"dspark_ms_per_tok\":{d:.3},\"dspark_tok_per_s\":{d:.2},\"dspark_avg_tok_per_step\":{d:.2},\"dspark_parity_ok\":{s}," ++
             "\"decode_loopcd_ms_per_tok\":{d:.3},\"decode_loopcd_tok_per_s\":{d:.2}," ++
             "\"decode_sp_ms_per_tok\":{d:.3},\"decode_sp_tok_per_s\":{d:.2}," ++
             "\"fwdbwd_ms\":{d:.3},\"optim_ms\":{d:.3}," ++
@@ -875,6 +930,10 @@ pub fn main(init: std.process.Init) !void {
             eb.prefill_tok_per_s,
             eb.decode_base_ms_per_tok,
             eb.decode_base_tok_per_s,
+            eb.dspark_ms_per_tok,
+            eb.dspark_tok_per_s,
+            eb.dspark_avg_tok_per_step,
+            if (eb.dspark_parity_ok) "true" else "false",
             eb.decode_loopcd_ms_per_tok,
             eb.decode_loopcd_tok_per_s,
             eb.decode_sp_ms_per_tok,

@@ -1,0 +1,1059 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const rocm = @import("rocm");
+const hip = rocm.hip;
+const hiprtc = rocm.hiprtc;
+const safetensors = @import("safetensors.zig");
+const kv_mod = @import("kv_cache.zig");
+const HybridKvCache = kv_mod.HybridKvCache;
+
+extern "c" fn close(fd: c_int) c_int;
+
+pub const DsparkConfig = struct {
+    hidden_size: u32 = 2304,
+    num_layers: u32 = 3,
+    num_attention_heads: u32 = 24,
+    num_key_value_heads: u32 = 8,
+    head_dim: u32 = 128,
+    intermediate_size: u32 = 9216,
+    rms_norm_eps: f32 = 1e-6,
+    rope_theta: f32 = 1_000_000.0,
+    sliding_window_size: u32 = 1024,
+    block_size: u32 = 8,
+    /// Number of draft tokens proposed & verified per step (`1..7`; default `7` => full `block_size = 8`).
+    verify_gamma: u32 = 7,
+    markov_rank: u32 = 256,
+    max_seq_len: u32 = 4096,
+    target_layer_ids: [4]u32 = .{ 5, 23, 41, 48 },
+
+    pub fn verifyT(self: DsparkConfig) u32 {
+        return @min(self.verify_gamma, self.block_size - 1) + 1;
+    }
+
+    pub fn isLocalLayer(self: DsparkConfig, layer_idx: u32) bool {
+        _ = self;
+        return layer_idx == 0 or layer_idx == 2;
+    }
+
+    pub fn kvCapacity(self: DsparkConfig, layer_idx: u32) u32 {
+        return if (self.isLocalLayer(layer_idx))
+            @min(self.max_seq_len, self.sliding_window_size)
+        else
+            self.max_seq_len;
+    }
+
+    pub fn swaWindow(self: DsparkConfig, layer_idx: u32) u32 {
+        return if (self.isLocalLayer(layer_idx)) self.sliding_window_size else 0;
+    }
+};
+
+const DraftLayerWeights = struct {
+    dflare_norm_w: ?*anyopaque = null,
+    input_layernorm_w: ?*anyopaque = null,
+    post_attention_layernorm_w: ?*anyopaque = null,
+    q_proj: ?*anyopaque = null,
+    k_proj: ?*anyopaque = null,
+    v_proj: ?*anyopaque = null,
+    o_proj: ?*anyopaque = null,
+    k_proj_ctx: ?*anyopaque = null,
+    v_proj_ctx: ?*anyopaque = null,
+    q_norm_w: ?*anyopaque = null,
+    k_norm_w: ?*anyopaque = null,
+    k_norm_ctx_w: ?*anyopaque = null,
+    gate_proj: ?*anyopaque = null,
+    up_proj: ?*anyopaque = null,
+    down_proj: ?*anyopaque = null,
+
+    fn deinit(self: *DraftLayerWeights, hip_ctx: *const hip.Hip) void {
+        const ptrs = [_]?*anyopaque{
+            self.dflare_norm_w, self.input_layernorm_w, self.post_attention_layernorm_w,
+            self.q_proj,        self.k_proj,            self.v_proj,
+            self.o_proj,        self.k_proj_ctx,        self.v_proj_ctx,
+            self.q_norm_w,      self.k_norm_w,          self.k_norm_ctx_w,
+            self.gate_proj,     self.up_proj,           self.down_proj,
+        };
+        for (ptrs) |p| if (p) |ptr| hip_ctx.free(ptr) catch {};
+    }
+};
+
+pub const VerifyPick = struct {
+    token: u32,
+    logprob: f32,
+};
+
+pub const SconvVisitTrace = struct {
+    k_saved: *anyopaque,
+    v_saved: *anyopaque,
+    attn_saved: *anyopaque,
+    mlp_saved: *anyopaque,
+    k_inputs: *anyopaque, // [8, H_kv * D_h] BF16
+    v_inputs: *anyopaque, // [8, H_kv * D_h] BF16
+    attn_inputs: *anyopaque, // [8, D] BF16
+    mlp_inputs: *anyopaque, // [8, D] BF16
+};
+
+pub const SwaBackupSlot = struct {
+    slot_idx: usize,
+    k_bak: *anyopaque, // [8, H_kv * D_h] BF16
+    v_bak: *anyopaque, // [8, H_kv * D_h] BF16
+    stride: u32,
+};
+
+const SconvBatchDesc = extern struct {
+    live_state: *anyopaque,
+    saved_state: *anyopaque,
+    step_x: *const anyopaque,
+    C: u32,
+    K: u32,
+};
+
+pub const DsparkStats = struct {
+    steps: u64 = 0,
+    proposed_tokens: u64 = 0,
+    accepted_draft_tokens: u64 = 0,
+    emitted_tokens: u64 = 0,
+};
+
+pub const DsparkEngine = struct {
+    allocator: Allocator,
+    hip_ctx: *const hip.Hip,
+    cfg: DsparkConfig,
+    unpadded_vocab_size: u32,
+
+    // Compiled HIP module & kernels
+    mod: hip.hipModule_t,
+    fn_mix_rmsnorm: hip.hipFunction_t,
+    fn_qk_norm_rope: hip.hipFunction_t,
+    fn_write_kv_ctx: hip.hipFunction_t,
+    fn_block_attn: hip.hipFunction_t,
+    fn_swiglu_bf16: hip.hipFunction_t,
+    fn_res_add_rmsnorm_bf16: hip.hipFunction_t,
+    fn_prepare_block_embed: hip.hipFunction_t,
+    fn_rnn_proj_gemv: hip.hipFunction_t,
+    fn_rnn_gates: hip.hipFunction_t,
+    fn_folded_argmax_stage1: hip.hipFunction_t,
+    fn_folded_argmax_stage2: hip.hipFunction_t,
+    fn_verify_greedy_stage1: hip.hipFunction_t,
+    fn_verify_greedy_stage2: hip.hipFunction_t,
+    fn_sconv_rewind: hip.hipFunction_t,
+    fn_sconv_save_all: hip.hipFunction_t,
+    fn_sconv_rewind_all: hip.hipFunction_t,
+    fn_swa_ring_backup_restore: hip.hipFunction_t,
+    fn_capture_tap_f32: hip.hipFunction_t,
+    fn_capture_tap_bf16: hip.hipFunction_t,
+
+    // Weights in VRAM (`~0.592 GiB` BF16 + `~0.098 GiB` pre-folded Markov LM projection)
+    fuse_alpha_gpu: *anyopaque, // [4, 4] FP32
+    mask_embed_gpu: *anyopaque, // [D] BF16
+    norm_w_gpu: *anyopaque, // [D] BF16
+    layers: [3]DraftLayerWeights,
+    markov_dflare_norm_w: *anyopaque, // [D] BF16
+    markov_w1_gpu: *anyopaque, // [V_pad, R] BF16
+    rnn_proj_w_gpu: *anyopaque, // [3*R, 2*R+2*D] BF16
+    rnn_proj_b_gpu: *anyopaque, // [3*R] BF16
+    hidden_out_w_gpu: *anyopaque, // [D, R] BF16
+    hidden_out_b_gpu: *anyopaque, // [D] BF16
+    fold_w_gpu: *anyopaque, // [V, R] BF16 = lm_head[0..V] @ hidden_out_w
+    fold_b_gpu: *anyopaque, // [V] BF16 = lm_head[0..V] @ hidden_out_b
+
+    // Draft KV cache (`~24 MiB` total for max_seq=4096)
+    kv_k: [3]*anyopaque,
+    kv_v: [3]*anyopaque,
+    kv_cap: [3]u32,
+    ctx_len: u32 = 0,
+    synced_tokens: std.ArrayList(u32) = .empty,
+
+    // Reusable runtime scratch buffers (`~12 MiB` total)
+    f_rnn_gpu: *anyopaque, // [D] BF16
+    anchor_embed_gpu: *anyopaque, // [D] BF16
+    block_h_gpu: *anyopaque, // [8, D] BF16
+    block_norm_gpu: *anyopaque, // [8, D] BF16
+    block_q_gpu: *anyopaque, // [8, H_q * D_h] BF16
+    block_k_gpu: *anyopaque, // [8, H_kv * D_h] BF16
+    block_v_gpu: *anyopaque, // [8, H_kv * D_h] BF16
+    block_attn_o_gpu: *anyopaque, // [8, H_q * D_h] BF16
+    block_proj_gpu: *anyopaque, // [8, D] BF16
+    block_gate_gpu: *anyopaque, // [8, I] BF16
+    block_up_gpu: *anyopaque, // [8, I] BF16
+    block_act_gpu: *anyopaque, // [8, I] BF16
+    draft_hidden_gpu: *anyopaque, // [8, D] BF16
+    base_logits_f32_gpu: *anyopaque, // [7, V] FP32
+    rnn_state_a_gpu: *anyopaque, // [R] BF16
+    rnn_state_b_gpu: *anyopaque, // [R] BF16
+    rnn_proj_out_gpu: *anyopaque, // [3*R] FP32
+    rnn_latent_gpu: *anyopaque, // [R] BF16
+    draft_toks_gpu: *anyopaque, // [8] u32 (slot 0 = anchor, slots 1..7 = drafts)
+    draft_toks_host: *[8]u32, // pinned host mirror
+    argmax_blk_val_gpu: *anyopaque, // [8 * 256] FP32
+    argmax_blk_idx_gpu: *anyopaque, // [8 * 256] u32
+    argmax_blk_sum_gpu: *anyopaque, // [8 * 256] FP32
+    verify_pairs_gpu: *anyopaque, // [8, 2] u32
+    verify_pairs_host: *[16]u32, // pinned host mirror
+
+    // Dynamic context write scratch (grows up to prompt_len)
+    ctx_buf_cap: u32 = 0,
+    ctx_mix_gpu: ?*anyopaque = null,
+    ctx_k_gpu: ?*anyopaque = null,
+    ctx_v_gpu: ?*anyopaque = null,
+    taps_buf_cap: u32 = 0,
+    taps_gpu: ?*anyopaque = null, // [T, 4, D] BF16
+
+    // Rollback trace buffers (allocated lazily for active `kv_cache` visit count)
+    trace_visits: usize = 0,
+    trace_kv_hash: usize = 0,
+    trace_blob_gpu: ?*anyopaque = null,
+    trace_slots: []SconvVisitTrace = &.{},
+    sconv_descs_gpu: ?*anyopaque = null,
+    sconv_descs_count: u32 = 0,
+    swa_bak_blob_gpu: ?*anyopaque = null,
+    swa_bak_slots: []SwaBackupSlot = &.{},
+
+    stats: DsparkStats = .{},
+
+    const ARGMAX_BLOCKS: u32 = 256;
+
+    pub fn tryInitFromModelDir(
+        allocator: Allocator,
+        hip_ctx: *const hip.Hip,
+        rtc: *const hiprtc.HipRtc,
+        blas: *rocm.HipBlasLt,
+        model_dir: []const u8,
+        lm_head_w: *const anyopaque,
+        unpadded_vocab_size: u32,
+        stream: hip.hipStream_t,
+    ) !?*DsparkEngine {
+        const mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{model_dir});
+        defer allocator.free(mtp_path);
+
+        // Silently return null if checkpoint does not bundle mtp.safetensors
+        var st = safetensors.SafetensorsFile.open(allocator, mtp_path) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer st.deinit();
+
+        const cfg = DsparkConfig{};
+        const D: usize = cfg.hidden_size;
+        const R: usize = cfg.markov_rank;
+        const H_q: usize = cfg.num_attention_heads;
+        const H_kv: usize = cfg.num_key_value_heads;
+        const D_h: usize = cfg.head_dim;
+        const I: usize = cfg.intermediate_size;
+        const B: usize = cfg.block_size;
+        const V: usize = unpadded_vocab_size;
+
+        const src = try readKernelSource(allocator, "dspark.hip");
+        defer allocator.free(src);
+        const mod = try rtc.compileAndLoad(hip_ctx, allocator, src, "dspark.hip", &.{});
+        errdefer hip_ctx.moduleUnload(mod) catch {};
+
+        const self = try allocator.create(DsparkEngine);
+        errdefer allocator.destroy(self);
+
+        // Compute FP32 softmax(fuse_weight [4, 4]) on host and upload
+        const fw_view = st.get("fuse_weight") orelse return error.MissingMtpTensor;
+        if (fw_view.bytes.len < 16 * @sizeOf(u16)) return error.InvalidMtpTensor;
+        const fw_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, fw_view.bytes));
+        var alpha_host: [16]f32 = undefined;
+        for (0..4) |row| {
+            var mx: f32 = -1e30;
+            var vals: [4]f32 = undefined;
+            for (0..4) |c| {
+                vals[c] = bf16ToF32Host(fw_u16[row * 4 + c]);
+                mx = @max(mx, vals[c]);
+            }
+            var s: f32 = 0.0;
+            for (0..4) |c| {
+                vals[c] = @exp(vals[c] - mx);
+                s += vals[c];
+            }
+            for (0..4) |c| {
+                alpha_host[row * 4 + c] = vals[c] / s;
+            }
+        }
+        const fuse_alpha_gpu = try uploadBytes(hip_ctx, std.mem.sliceAsBytes(&alpha_host));
+        errdefer hip_ctx.free(fuse_alpha_gpu) catch {};
+
+        const mask_embed_gpu = try uploadTensor(hip_ctx, &st, "mask_embed");
+        errdefer hip_ctx.free(mask_embed_gpu) catch {};
+        const norm_w_gpu = try uploadTensor(hip_ctx, &st, "norm.weight");
+        errdefer hip_ctx.free(norm_w_gpu) catch {};
+
+        var layers: [3]DraftLayerWeights = .{ .{}, .{}, .{} };
+        errdefer for (&layers) |*lw| lw.deinit(hip_ctx);
+
+        var name_buf: [128]u8 = undefined;
+        for (0..3) |li| {
+            layers[li].dflare_norm_w = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.dflare_norm.weight", .{li});
+            layers[li].input_layernorm_w = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.input_layernorm.weight", .{li});
+            layers[li].post_attention_layernorm_w = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.post_attention_layernorm.weight", .{li});
+            layers[li].q_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.q_proj.weight", .{li});
+            layers[li].k_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.k_proj.weight", .{li});
+            layers[li].v_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.v_proj.weight", .{li});
+            layers[li].o_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.o_proj.weight", .{li});
+            layers[li].k_proj_ctx = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.k_proj_ctx.weight", .{li});
+            layers[li].v_proj_ctx = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.v_proj_ctx.weight", .{li});
+            layers[li].q_norm_w = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.q_norm.weight", .{li});
+            layers[li].k_norm_w = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.k_norm.weight", .{li});
+            layers[li].k_norm_ctx_w = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.self_attn.k_norm_ctx.weight", .{li});
+            layers[li].gate_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.mlp.gate_proj.weight", .{li});
+            layers[li].up_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.mlp.up_proj.weight", .{li});
+            layers[li].down_proj = try uploadTensorFmt(hip_ctx, &st, &name_buf, "layers.{d}.mlp.down_proj.weight", .{li});
+        }
+
+        const markov_dflare_norm_w = try uploadTensor(hip_ctx, &st, "markov_head.dflare_norm.weight");
+        errdefer hip_ctx.free(markov_dflare_norm_w) catch {};
+        const markov_w1_gpu = try uploadTensor(hip_ctx, &st, "markov_head.markov_w1.weight");
+        errdefer hip_ctx.free(markov_w1_gpu) catch {};
+        const rnn_proj_w_gpu = try uploadTensor(hip_ctx, &st, "markov_head.rnn_proj.weight");
+        errdefer hip_ctx.free(rnn_proj_w_gpu) catch {};
+        const rnn_proj_b_gpu = try uploadTensor(hip_ctx, &st, "markov_head.rnn_proj.bias");
+        errdefer hip_ctx.free(rnn_proj_b_gpu) catch {};
+        const hidden_out_w_gpu = try uploadTensor(hip_ctx, &st, "markov_head.hidden_out.weight");
+        errdefer hip_ctx.free(hidden_out_w_gpu) catch {};
+        const hidden_out_b_gpu = try uploadTensor(hip_ctx, &st, "markov_head.hidden_out.bias");
+        errdefer hip_ctx.free(hidden_out_b_gpu) catch {};
+
+        // Pre-fold `fold_w = lm_head[0..V] @ hidden_out_w` ([V, 256] BF16) and `fold_b = lm_head[0..V] @ hidden_out_b` ([V] BF16)
+        const fold_w_gpu = try hip_ctx.malloc(V * R * @sizeOf(u16));
+        errdefer hip_ctx.free(fold_w_gpu) catch {};
+        const fold_b_gpu = try hip_ctx.malloc(V * @sizeOf(u16));
+        errdefer hip_ctx.free(fold_b_gpu) catch {};
+        {
+            const chunk: usize = 16384;
+            var r0: usize = 0;
+            while (r0 < V) : (r0 += chunk) {
+                const m = @min(chunk, V - r0);
+                const lm_slice = hip.constPtrAdd(lm_head_w, r0 * D * @sizeOf(u16)).?;
+                const fw_slice = hip.ptrAdd(fold_w_gpu, r0 * R * @sizeOf(u16)).?;
+                const fb_slice = hip.ptrAdd(fold_b_gpu, r0 * @sizeOf(u16)).?;
+                try blas.gemmBf16(m, R, D, 1.0, lm_slice, false, hidden_out_w_gpu, false, 0.0, fw_slice, stream);
+                try blas.gemmBf16(m, 1, D, 1.0, lm_slice, false, hidden_out_b_gpu, false, 0.0, fb_slice, stream);
+            }
+            try hip_ctx.streamSynchronize(stream);
+        }
+
+        // Draft KV cache (layers 0 & 2: SWA-1024, layer 1: linear max_seq_len)
+        var kv_k: [3]*anyopaque = undefined;
+        var kv_v: [3]*anyopaque = undefined;
+        var kv_cap: [3]u32 = undefined;
+        var kv_built: usize = 0;
+        errdefer for (0..kv_built) |i| {
+            hip_ctx.free(kv_k[i]) catch {};
+            hip_ctx.free(kv_v[i]) catch {};
+        };
+        for (0..3) |li| {
+            const cap = cfg.kvCapacity(@intCast(li));
+            const bytes = @as(usize, cap) * H_kv * D_h * @sizeOf(u16);
+            kv_cap[li] = cap;
+            kv_k[li] = try hip_ctx.malloc(bytes);
+            errdefer hip_ctx.free(kv_k[li]) catch {};
+            kv_v[li] = try hip_ctx.malloc(bytes);
+            kv_built += 1;
+        }
+
+        const draft_toks_raw = try hip_ctx.hostMalloc(8 * @sizeOf(u32), hip.hipHostMallocDefault);
+        errdefer hip_ctx.hostFree(draft_toks_raw) catch {};
+        const verify_pairs_raw = try hip_ctx.hostMalloc(16 * @sizeOf(u32), hip.hipHostMallocDefault);
+        errdefer hip_ctx.hostFree(verify_pairs_raw) catch {};
+
+        self.* = .{
+            .allocator = allocator,
+            .hip_ctx = hip_ctx,
+            .cfg = cfg,
+            .unpadded_vocab_size = unpadded_vocab_size,
+            .mod = mod,
+            .fn_mix_rmsnorm = try hip_ctx.moduleGetFunction(mod, "dspark_mix_rmsnorm"),
+            .fn_qk_norm_rope = try hip_ctx.moduleGetFunction(mod, "dspark_qk_norm_rope"),
+            .fn_write_kv_ctx = try hip_ctx.moduleGetFunction(mod, "dspark_write_kv_ctx"),
+            .fn_block_attn = try hip_ctx.moduleGetFunction(mod, "dspark_block_attn"),
+            .fn_swiglu_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_swiglu_bf16"),
+            .fn_res_add_rmsnorm_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_res_add_rmsnorm_bf16"),
+            .fn_prepare_block_embed = try hip_ctx.moduleGetFunction(mod, "dspark_prepare_block_embed"),
+            .fn_rnn_proj_gemv = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_proj_gemv"),
+            .fn_rnn_gates = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_gates"),
+            .fn_folded_argmax_stage1 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage1"),
+            .fn_folded_argmax_stage2 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage2"),
+            .fn_verify_greedy_stage1 = try hip_ctx.moduleGetFunction(mod, "dspark_verify_greedy_stage1"),
+            .fn_verify_greedy_stage2 = try hip_ctx.moduleGetFunction(mod, "dspark_verify_greedy_stage2"),
+            .fn_sconv_rewind = try hip_ctx.moduleGetFunction(mod, "dspark_sconv_rewind"),
+            .fn_sconv_save_all = try hip_ctx.moduleGetFunction(mod, "dspark_sconv_save_all"),
+            .fn_sconv_rewind_all = try hip_ctx.moduleGetFunction(mod, "dspark_sconv_rewind_all"),
+            .fn_swa_ring_backup_restore = try hip_ctx.moduleGetFunction(mod, "dspark_swa_ring_backup_restore"),
+            .fn_capture_tap_f32 = try hip_ctx.moduleGetFunction(mod, "dspark_capture_tap_f32"),
+            .fn_capture_tap_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_capture_tap_bf16"),
+            .fuse_alpha_gpu = fuse_alpha_gpu,
+            .mask_embed_gpu = mask_embed_gpu,
+            .norm_w_gpu = norm_w_gpu,
+            .layers = layers,
+            .markov_dflare_norm_w = markov_dflare_norm_w,
+            .markov_w1_gpu = markov_w1_gpu,
+            .rnn_proj_w_gpu = rnn_proj_w_gpu,
+            .rnn_proj_b_gpu = rnn_proj_b_gpu,
+            .hidden_out_w_gpu = hidden_out_w_gpu,
+            .hidden_out_b_gpu = hidden_out_b_gpu,
+            .fold_w_gpu = fold_w_gpu,
+            .fold_b_gpu = fold_b_gpu,
+            .kv_k = kv_k,
+            .kv_v = kv_v,
+            .kv_cap = kv_cap,
+            .f_rnn_gpu = try hip_ctx.malloc(D * @sizeOf(u16)),
+            .anchor_embed_gpu = try hip_ctx.malloc(D * @sizeOf(u16)),
+            .block_h_gpu = try hip_ctx.malloc(B * D * @sizeOf(u16)),
+            .block_norm_gpu = try hip_ctx.malloc(B * D * @sizeOf(u16)),
+            .block_q_gpu = try hip_ctx.malloc(B * H_q * D_h * @sizeOf(u16)),
+            .block_k_gpu = try hip_ctx.malloc(B * H_kv * D_h * @sizeOf(u16)),
+            .block_v_gpu = try hip_ctx.malloc(B * H_kv * D_h * @sizeOf(u16)),
+            .block_attn_o_gpu = try hip_ctx.malloc(B * H_q * D_h * @sizeOf(u16)),
+            .block_proj_gpu = try hip_ctx.malloc(B * D * @sizeOf(u16)),
+            .block_gate_gpu = try hip_ctx.malloc(B * I * @sizeOf(u16)),
+            .block_up_gpu = try hip_ctx.malloc(B * I * @sizeOf(u16)),
+            .block_act_gpu = try hip_ctx.malloc(B * I * @sizeOf(u16)),
+            .draft_hidden_gpu = try hip_ctx.malloc(B * D * @sizeOf(u16)),
+            .base_logits_f32_gpu = try hip_ctx.malloc((B - 1) * V * @sizeOf(f32)),
+            .rnn_state_a_gpu = try hip_ctx.malloc(R * @sizeOf(u16)),
+            .rnn_state_b_gpu = try hip_ctx.malloc(R * @sizeOf(u16)),
+            .rnn_proj_out_gpu = try hip_ctx.malloc(3 * R * @sizeOf(f32)),
+            .rnn_latent_gpu = try hip_ctx.malloc(R * @sizeOf(u16)),
+            .draft_toks_gpu = try hip_ctx.malloc(8 * @sizeOf(u32)),
+            .draft_toks_host = @ptrCast(@alignCast(draft_toks_raw)),
+            .argmax_blk_val_gpu = try hip_ctx.malloc(8 * ARGMAX_BLOCKS * @sizeOf(f32)),
+            .argmax_blk_idx_gpu = try hip_ctx.malloc(8 * ARGMAX_BLOCKS * @sizeOf(u32)),
+            .argmax_blk_sum_gpu = try hip_ctx.malloc(8 * ARGMAX_BLOCKS * @sizeOf(f32)),
+            .verify_pairs_gpu = try hip_ctx.malloc(16 * @sizeOf(u32)),
+            .verify_pairs_host = @ptrCast(@alignCast(verify_pairs_raw)),
+        };
+
+        std.log.info("[DSpark] Loaded mtp.safetensors (3-layer draft + folded Markov RNN, block=8, gamma=7)", .{});
+        return self;
+    }
+
+    pub fn deinit(self: *DsparkEngine) void {
+        self.synced_tokens.deinit(self.allocator);
+        if (self.ctx_mix_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.ctx_k_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.ctx_v_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.taps_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.trace_blob_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.trace_slots.len > 0) self.allocator.free(self.trace_slots);
+        if (self.sconv_descs_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.swa_bak_blob_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.swa_bak_slots.len > 0) self.allocator.free(self.swa_bak_slots);
+
+        self.hip_ctx.hostFree(@ptrCast(self.draft_toks_host)) catch {};
+        self.hip_ctx.hostFree(@ptrCast(self.verify_pairs_host)) catch {};
+
+        const scratch = [_]*anyopaque{
+            self.f_rnn_gpu,          self.anchor_embed_gpu, self.block_h_gpu,
+            self.block_norm_gpu,     self.block_q_gpu,      self.block_k_gpu,
+            self.block_v_gpu,        self.block_attn_o_gpu, self.block_proj_gpu,
+            self.block_gate_gpu,     self.block_up_gpu,     self.block_act_gpu,
+            self.draft_hidden_gpu,   self.base_logits_f32_gpu,
+            self.rnn_state_a_gpu,    self.rnn_state_b_gpu,  self.rnn_proj_out_gpu,
+            self.rnn_latent_gpu,     self.draft_toks_gpu,   self.argmax_blk_val_gpu,
+            self.argmax_blk_idx_gpu, self.argmax_blk_sum_gpu, self.verify_pairs_gpu,
+            self.fuse_alpha_gpu,     self.mask_embed_gpu,   self.norm_w_gpu,
+            self.markov_dflare_norm_w, self.markov_w1_gpu,  self.rnn_proj_w_gpu,
+            self.rnn_proj_b_gpu,     self.hidden_out_w_gpu, self.hidden_out_b_gpu,
+            self.fold_w_gpu,         self.fold_b_gpu,
+        };
+        for (scratch) |p| self.hip_ctx.free(p) catch {};
+        for (0..3) |i| {
+            self.hip_ctx.free(self.kv_k[i]) catch {};
+            self.hip_ctx.free(self.kv_v[i]) catch {};
+            self.layers[i].deinit(self.hip_ctx);
+        }
+        self.hip_ctx.moduleUnload(self.mod) catch {};
+        self.allocator.destroy(self);
+    }
+
+    pub fn invalidateSync(self: *DsparkEngine) void {
+        self.ctx_len = 0;
+        self.synced_tokens.clearRetainingCapacity();
+    }
+
+    /// Check whether `dspark_kv` currently holds the exact prefix `tokens[0..prefix_len]`.
+    pub fn hasSyncedPrefix(self: *const DsparkEngine, tokens: []const u32, prefix_len: u32) bool {
+        if (prefix_len == 0) return true;
+        if (self.synced_tokens.items.len < prefix_len) return false;
+        return std.mem.eql(u32, self.synced_tokens.items[0..prefix_len], tokens[0..prefix_len]);
+    }
+
+    pub fn recordSyncedTokens(self: *DsparkEngine, prefix_len: u32, appended: []const u32) !void {
+        if (prefix_len == 0) {
+            self.synced_tokens.clearRetainingCapacity();
+        } else if (prefix_len <= self.synced_tokens.items.len) {
+            self.synced_tokens.shrinkRetainingCapacity(prefix_len);
+        } else {
+            self.invalidateSync();
+            return;
+        }
+        try self.synced_tokens.appendSlice(self.allocator, appended);
+        self.ctx_len = @intCast(self.synced_tokens.items.len);
+    }
+
+    pub fn ensureTapsBuffer(self: *DsparkEngine, T: u32) !*anyopaque {
+        if (self.taps_buf_cap < T or self.taps_gpu == null) {
+            if (self.taps_gpu) |old| self.hip_ctx.free(old) catch {};
+            const cap = @max(T, 64);
+            const bytes = @as(usize, cap) * 4 * self.cfg.hidden_size * @sizeOf(u16);
+            self.taps_gpu = try self.hip_ctx.malloc(bytes);
+            self.taps_buf_cap = cap;
+        }
+        return self.taps_gpu.?;
+    }
+
+    fn ensureCtxScratch(self: *DsparkEngine, T: u32) !void {
+        if (self.ctx_buf_cap >= T and self.ctx_mix_gpu != null) return;
+        if (self.ctx_mix_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.ctx_k_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.ctx_v_gpu) |p| self.hip_ctx.free(p) catch {};
+        const cap = @max(T, 64);
+        const kv_dim = @as(usize, self.cfg.num_key_value_heads) * self.cfg.head_dim;
+        self.ctx_mix_gpu = try self.hip_ctx.malloc(@as(usize, cap) * self.cfg.hidden_size * @sizeOf(u16));
+        self.ctx_k_gpu = try self.hip_ctx.malloc(@as(usize, cap) * kv_dim * @sizeOf(u16));
+        self.ctx_v_gpu = try self.hip_ctx.malloc(@as(usize, cap) * kv_dim * @sizeOf(u16));
+        self.ctx_buf_cap = cap;
+    }
+
+    /// Ensure reusable GPU rollback trace buffers match `kv_cache` dimensions (`~10.4 MiB` total).
+    pub fn ensureRollbackBuffers(self: *DsparkEngine, kv_cache: *const HybridKvCache) !void {
+        const n_visits = kv_cache.conv_slots.len;
+        const kv_hash: usize = if (n_visits > 0) @intFromPtr(kv_cache.conv_slots[0].k_state.?) else 0;
+        if (self.trace_visits == n_visits and self.trace_kv_hash == kv_hash and self.trace_blob_gpu != null and self.sconv_descs_gpu != null) return;
+
+        if (self.trace_blob_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.trace_slots.len > 0) self.allocator.free(self.trace_slots);
+        if (self.sconv_descs_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.swa_bak_blob_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.swa_bak_slots.len > 0) self.allocator.free(self.swa_bak_slots);
+
+        const B: usize = self.cfg.block_size;
+        const K_conv: u32 = kv_cache.cfg.sconv_kernel_size;
+        const nm1: usize = @max(@as(usize, K_conv) - 1, 1);
+        var total_trace_bytes: usize = 0;
+        for (kv_cache.conv_slots) |c| {
+            const kv_dim = c.kv_state_bytes / (nm1 * @sizeOf(f32));
+            const hid_dim = c.hidden_state_bytes / (nm1 * @sizeOf(f32));
+            total_trace_bytes += 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes;
+            total_trace_bytes += 2 * B * kv_dim * @sizeOf(u16);
+            total_trace_bytes += 2 * B * hid_dim * @sizeOf(u16);
+        }
+        const blob = try self.hip_ctx.malloc(total_trace_bytes);
+        errdefer self.hip_ctx.free(blob) catch {};
+
+        const slots = try self.allocator.alloc(SconvVisitTrace, n_visits);
+        errdefer self.allocator.free(slots);
+        var off: usize = 0;
+        for (kv_cache.conv_slots, 0..) |c, i| {
+            const kv_dim = c.kv_state_bytes / (nm1 * @sizeOf(f32));
+            const hid_dim = c.hidden_state_bytes / (nm1 * @sizeOf(f32));
+            const kv_in_bytes = B * kv_dim * @sizeOf(u16);
+            const h_in_bytes = B * hid_dim * @sizeOf(u16);
+            slots[i] = .{
+                .k_saved = hip.ptrAdd(blob, off).?,
+                .v_saved = hip.ptrAdd(blob, off + c.kv_state_bytes).?,
+                .attn_saved = hip.ptrAdd(blob, off + 2 * c.kv_state_bytes).?,
+                .mlp_saved = hip.ptrAdd(blob, off + 2 * c.kv_state_bytes + c.hidden_state_bytes).?,
+                .k_inputs = hip.ptrAdd(blob, off + 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes).?,
+                .v_inputs = hip.ptrAdd(blob, off + 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes + kv_in_bytes).?,
+                .attn_inputs = hip.ptrAdd(blob, off + 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes + 2 * kv_in_bytes).?,
+                .mlp_inputs = hip.ptrAdd(blob, off + 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes + 2 * kv_in_bytes + h_in_bytes).?,
+            };
+            off += 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes + 2 * kv_in_bytes + 2 * h_in_bytes;
+        }
+
+        // SWA ring backup buffers for all local KV slots (`~0.75 MiB`)
+        var n_local: usize = 0;
+        var total_swa_bytes: usize = 0;
+        for (kv_cache.kv_slots) |s| {
+            if (s.is_local) {
+                n_local += 1;
+                total_swa_bytes += 2 * B * @as(usize, s.num_kv_heads) * s.head_dim * @sizeOf(u16);
+            }
+        }
+        var swa_blob: ?*anyopaque = null;
+        var swa_slots: []SwaBackupSlot = &.{};
+        if (n_local > 0) {
+            swa_blob = try self.hip_ctx.malloc(total_swa_bytes);
+            errdefer self.hip_ctx.free(swa_blob.?) catch {};
+            swa_slots = try self.allocator.alloc(SwaBackupSlot, n_local);
+            var si: usize = 0;
+            var soff: usize = 0;
+            for (kv_cache.kv_slots, 0..) |s, idx| {
+                if (!s.is_local) continue;
+                const stride: u32 = s.num_kv_heads * s.head_dim;
+                const bbytes = B * @as(usize, stride) * @sizeOf(u16);
+                swa_slots[si] = .{
+                    .slot_idx = idx,
+                    .k_bak = hip.ptrAdd(swa_blob.?, soff).?,
+                    .v_bak = hip.ptrAdd(swa_blob.?, soff + bbytes).?,
+                    .stride = stride,
+                };
+                soff += 2 * bbytes;
+                si += 1;
+            }
+        }
+
+        // Build persistent GPU descriptor table (`n_visits * 4` entries) for 1-launch save & 1-launch rewind!
+        const host_descs = try self.allocator.alloc(SconvBatchDesc, n_visits * 4);
+        defer self.allocator.free(host_descs);
+        for (kv_cache.conv_slots, 0..) |c, i| {
+            const tr = slots[i];
+            const kv_dim: u32 = @intCast(c.kv_state_bytes / (nm1 * @sizeOf(f32)));
+            const hid_dim: u32 = @intCast(c.hidden_state_bytes / (nm1 * @sizeOf(f32)));
+            host_descs[i * 4 + 0] = .{ .live_state = c.k_state.?, .saved_state = tr.k_saved, .step_x = tr.k_inputs, .C = kv_dim, .K = K_conv };
+            host_descs[i * 4 + 1] = .{ .live_state = c.v_state.?, .saved_state = tr.v_saved, .step_x = tr.v_inputs, .C = kv_dim, .K = K_conv };
+            host_descs[i * 4 + 2] = .{ .live_state = c.attn_state.?, .saved_state = tr.attn_saved, .step_x = tr.attn_inputs, .C = hid_dim, .K = K_conv };
+            host_descs[i * 4 + 3] = .{ .live_state = c.mlp_state.?, .saved_state = tr.mlp_saved, .step_x = tr.mlp_inputs, .C = hid_dim, .K = K_conv };
+        }
+        const descs_gpu = try uploadBytes(self.hip_ctx, std.mem.sliceAsBytes(host_descs));
+
+        self.trace_visits = n_visits;
+        self.trace_kv_hash = kv_hash;
+        self.trace_blob_gpu = blob;
+        self.trace_slots = slots;
+        self.sconv_descs_gpu = descs_gpu;
+        self.sconv_descs_count = @intCast(n_visits * 4);
+        self.swa_bak_blob_gpu = swa_blob;
+        self.swa_bak_slots = swa_slots;
+    }
+
+    pub fn savePreStepRollbackState(self: *DsparkEngine, kv_cache: *const HybridKvCache, pos_offset: u32, verify_t: u32, stream: hip.hipStream_t) !void {
+        try self.ensureRollbackBuffers(kv_cache);
+        // 1 launch saves ALL 48*4 ShortConv slots (instead of 192 separate hipMemcpyAsync calls!)
+        var d_ptr: *const anyopaque = self.sconv_descs_gpu.?;
+        var n_v = self.sconv_descs_count;
+        var p_save = [_]?*anyopaque{ @ptrCast(&d_ptr), @ptrCast(&n_v) };
+        try self.hip_ctx.launchKernel(self.fn_sconv_save_all, .{ 4, n_v, 1 }, .{ 256, 1, 1 }, 0, stream, &p_save);
+
+        // Only need SWA ring backup when `pos_offset + verify_t > sliding_window_size`
+        if (pos_offset + verify_t > self.cfg.sliding_window_size) {
+            for (self.swa_bak_slots) |sb| {
+                const slot = &kv_cache.kv_slots[sb.slot_idx];
+                try self.launchSwaRingBackupRestore(slot.k_gpu.?, slot.v_gpu.?, sb.k_bak, sb.v_bak, pos_offset, 0, verify_t, slot.capacity, sb.stride, 0, stream);
+            }
+        }
+    }
+
+    pub fn rollbackToCommitLen(self: *DsparkEngine, kv_cache: *HybridKvCache, pos_offset: u32, verify_t: u32, commit_len: u32, stream: hip.hipStream_t) !void {
+        if (commit_len >= verify_t) return;
+        // 1. Single-launch exact ShortConv 3-tap history rewind for ALL 48*4 slots!
+        var d_ptr: *const anyopaque = self.sconv_descs_gpu.?;
+        var n_v = self.sconv_descs_count;
+        var cl_v = commit_len;
+        var p_rew = [_]?*anyopaque{ @ptrCast(&d_ptr), @ptrCast(&n_v), @ptrCast(&cl_v) };
+        try self.hip_ctx.launchKernel(self.fn_sconv_rewind_all, .{ 4, n_v, 1 }, .{ 256, 1, 1 }, 0, stream, &p_rew);
+        // 2. Restore overwritten SWA ring rows if past window wrap
+        if (pos_offset + verify_t > self.cfg.sliding_window_size) {
+            const restore_cnt = verify_t - commit_len;
+            for (self.swa_bak_slots) |sb| {
+                const slot = &kv_cache.kv_slots[sb.slot_idx];
+                try self.launchSwaRingBackupRestore(slot.k_gpu.?, slot.v_gpu.?, sb.k_bak, sb.v_bak, pos_offset, commit_len, restore_cnt, slot.capacity, sb.stride, 1, stream);
+            }
+        }
+    }
+
+    pub fn captureTapF32(self: *const DsparkEngine, src_f32: *const anyopaque, taps_bf16: *anyopaque, T: u32, tap_idx: u32, stream: hip.hipStream_t) !void {
+        const D = self.cfg.hidden_size;
+        var s = src_f32;
+        var dst = taps_bf16;
+        var t_v = T;
+        var d_v = D;
+        var idx_v = tap_idx;
+        var params = [_]?*anyopaque{ @ptrCast(&s), @ptrCast(&dst), @ptrCast(&t_v), @ptrCast(&d_v), @ptrCast(&idx_v) };
+        const grid_x = @as(u32, @intCast((@as(u64, T) * D + 255) / 256));
+        try self.hip_ctx.launchKernel(self.fn_capture_tap_f32, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    pub fn captureTapBf16(self: *const DsparkEngine, src_bf16: *const anyopaque, taps_bf16: *anyopaque, T: u32, tap_idx: u32, stream: hip.hipStream_t) !void {
+        const D = self.cfg.hidden_size;
+        var s = src_bf16;
+        var dst = taps_bf16;
+        var t_v = T;
+        var d_v = D;
+        var idx_v = tap_idx;
+        var params = [_]?*anyopaque{ @ptrCast(&s), @ptrCast(&dst), @ptrCast(&t_v), @ptrCast(&d_v), @ptrCast(&idx_v) };
+        const grid_x = @as(u32, @intCast((@as(u64, T) * D + 255) / 256));
+        try self.hip_ctx.launchKernel(self.fn_capture_tap_bf16, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// Write target hidden taps `[T, 4, D]` into all 3 DSpark context KV caches at `pos_offset..pos_offset+T`
+    /// and update `f_rnn` from row `T - 1` (the last committed token)!
+    pub fn commitTargetTaps(
+        self: *DsparkEngine,
+        taps_gpu: *const anyopaque,
+        pos_offset: u32,
+        T: u32,
+        blas: *rocm.HipBlasLt,
+        stream: hip.hipStream_t,
+    ) !void {
+        if (T == 0) return;
+        try self.ensureCtxScratch(T);
+        const D = self.cfg.hidden_size;
+        const H_kv = self.cfg.num_key_value_heads;
+        const D_h = self.cfg.head_dim;
+        const kv_dim = H_kv * D_h;
+
+        for (0..3) |li| {
+            const alpha_row = hip.constPtrAdd(self.fuse_alpha_gpu, li * 4 * @sizeOf(f32)).?;
+            try self.launchMixRmsNorm(taps_gpu, alpha_row, self.layers[li].dflare_norm_w.?, self.ctx_mix_gpu.?, T, stream);
+            try blas.gemmBf16(T, kv_dim, D, 1.0, self.ctx_mix_gpu.?, false, self.layers[li].k_proj_ctx.?, true, 0.0, self.ctx_k_gpu.?, stream);
+            try blas.gemmBf16(T, kv_dim, D, 1.0, self.ctx_mix_gpu.?, false, self.layers[li].v_proj_ctx.?, true, 0.0, self.ctx_v_gpu.?, stream);
+            try self.launchQkNormRope(null, self.ctx_k_gpu.?, null, self.layers[li].k_norm_ctx_w.?, pos_offset, T, stream);
+            try self.launchWriteKvCtx(self.ctx_k_gpu.?, self.ctx_v_gpu.?, self.kv_k[li], self.kv_v[li], pos_offset, T, self.kv_cap[li], stream);
+        }
+
+        // Update `f_rnn` from the final committed token's taps (`row = T - 1`)
+        const last_tap = hip.constPtrAdd(taps_gpu, @as(usize, T - 1) * 4 * D * @sizeOf(u16)).?;
+        const alpha_rnn = hip.constPtrAdd(self.fuse_alpha_gpu, 3 * 4 * @sizeOf(f32)).?;
+        try self.launchMixRmsNorm(last_tap, alpha_rnn, self.markov_dflare_norm_w, self.f_rnn_gpu, 1, stream);
+
+        self.ctx_len = pos_offset + T;
+    }
+
+    /// Run 3-layer bidirectional block draft (`B=8`) + 7-step folded Markov RNN -> returns 7 draft tokens!
+    pub fn proposeBlock(
+        self: *DsparkEngine,
+        anchor_embed_host_bf16: []const u16,
+        anchor_tok: u32,
+        pos_offset: u32,
+        lm_head_w: *const anyopaque,
+        blas: *rocm.HipBlasLt,
+        stream: hip.hipStream_t,
+    ) ![7]u32 {
+        const D = self.cfg.hidden_size;
+        const B = self.cfg.block_size; // 8
+        const H_q = self.cfg.num_attention_heads;
+        const H_kv = self.cfg.num_key_value_heads;
+        const D_h = self.cfg.head_dim;
+        const I = self.cfg.intermediate_size;
+        const R = self.cfg.markov_rank;
+        const V = self.unpadded_vocab_size;
+
+        // 1. Upload anchor embedding + anchor token ID, build `[anchor, mask x 7]`
+        try self.hip_ctx.memcpyAsync(self.anchor_embed_gpu, @ptrCast(anchor_embed_host_bf16.ptr), D * @sizeOf(u16), .HostToDevice, stream);
+        self.draft_toks_host[0] = anchor_tok;
+        try self.hip_ctx.memcpyAsync(self.draft_toks_gpu, @ptrCast(self.draft_toks_host), @sizeOf(u32), .HostToDevice, stream);
+        try self.launchPrepareBlockEmbed(self.anchor_embed_gpu, self.mask_embed_gpu, self.block_h_gpu, B, stream);
+
+        // 2. 3 dense BF16 Qwen3-style draft layers (bidirectional within B=8 + cached ctx KV)
+        for (0..3) |li| {
+            const lw = &self.layers[li];
+            const prev_mlp_delta: ?*const anyopaque = if (li == 0) null else self.block_proj_gpu;
+            try self.launchResAddRmsNorm(self.block_h_gpu, prev_mlp_delta, lw.input_layernorm_w.?, self.block_norm_gpu, B, stream);
+
+            try blas.gemmBf16(B, H_q * D_h, D, 1.0, self.block_norm_gpu, false, lw.q_proj.?, true, 0.0, self.block_q_gpu, stream);
+            try blas.gemmBf16(B, H_kv * D_h, D, 1.0, self.block_norm_gpu, false, lw.k_proj.?, true, 0.0, self.block_k_gpu, stream);
+            try blas.gemmBf16(B, H_kv * D_h, D, 1.0, self.block_norm_gpu, false, lw.v_proj.?, true, 0.0, self.block_v_gpu, stream);
+
+            try self.launchQkNormRope(self.block_q_gpu, self.block_k_gpu, lw.q_norm_w.?, lw.k_norm_w.?, pos_offset, B, stream);
+            try self.launchBlockAttn(
+                self.block_q_gpu,
+                self.block_k_gpu,
+                self.block_v_gpu,
+                self.kv_k[li],
+                self.kv_v[li],
+                self.block_attn_o_gpu,
+                self.ctx_len,
+                B,
+                self.kv_cap[li],
+                self.cfg.swaWindow(@intCast(li)),
+                stream,
+            );
+            try blas.gemmBf16(B, D, H_q * D_h, 1.0, self.block_attn_o_gpu, false, lw.o_proj.?, true, 0.0, self.block_proj_gpu, stream);
+
+            try self.launchResAddRmsNorm(self.block_h_gpu, self.block_proj_gpu, lw.post_attention_layernorm_w.?, self.block_norm_gpu, B, stream);
+            try blas.gemmBf16(B, I, D, 1.0, self.block_norm_gpu, false, lw.gate_proj.?, true, 0.0, self.block_gate_gpu, stream);
+            try blas.gemmBf16(B, I, D, 1.0, self.block_norm_gpu, false, lw.up_proj.?, true, 0.0, self.block_up_gpu, stream);
+            try self.launchSwiglu(self.block_gate_gpu, self.block_up_gpu, self.block_act_gpu, @as(u64, B) * I, stream);
+            try blas.gemmBf16(B, D, I, 1.0, self.block_act_gpu, false, lw.down_proj.?, true, 0.0, self.block_proj_gpu, stream);
+        }
+
+        // Final residual add + draft RMSNorm -> `draft_hidden [8, D]`
+        try self.launchResAddRmsNorm(self.block_h_gpu, self.block_proj_gpu, self.norm_w_gpu, self.draft_hidden_gpu, B, stream);
+
+        // 3. Batched base logits for rows 1..gamma (`[gamma, V]` FP32 in 1 hipBLASLt call!)
+        const gamma = @min(self.cfg.verify_gamma, B - 1);
+        const dh_row1 = hip.constPtrAdd(self.draft_hidden_gpu, @as(usize, D) * @sizeOf(u16)).?;
+        try blas.gemmBf16ToF32(gamma, V, D, 1.0, dh_row1, false, lm_head_w, true, 0.0, self.base_logits_f32_gpu, stream);
+
+        // 4. Sequential `gamma`-step folded Markov RNN (zero host sync inside loop!)
+        try self.hip_ctx.memsetAsync(self.rnn_state_a_gpu, 0, R * @sizeOf(u16), stream);
+        var cur_st = self.rnn_state_a_gpu;
+        var nxt_st = self.rnn_state_b_gpu;
+
+        for (0..gamma) |k| {
+            const prev_tok_ptr = hip.constPtrAdd(self.draft_toks_gpu, k * @sizeOf(u32)).?;
+            const out_tok_ptr = hip.ptrAdd(self.draft_toks_gpu, (k + 1) * @sizeOf(u32)).?;
+            const hid_k = hip.constPtrAdd(self.draft_hidden_gpu, (k + 1) * @as(usize, D) * @sizeOf(u16)).?;
+            const base_k = hip.constPtrAdd(self.base_logits_f32_gpu, k * @as(usize, V) * @sizeOf(f32)).?;
+
+            try self.launchRnnProjGemv(cur_st, prev_tok_ptr, hid_k, stream);
+            try self.launchRnnGates(cur_st, nxt_st, stream);
+            try self.launchFoldedArgmax(base_k, out_tok_ptr, stream);
+
+            std.mem.swap(*anyopaque, &cur_st, &nxt_st);
+        }
+
+        // Single small D2H copy for `gamma` draft tokens
+        try self.hip_ctx.memcpyAsync(@ptrCast(self.draft_toks_host), self.draft_toks_gpu, (gamma + 1) * @sizeOf(u32), .DeviceToHost, stream);
+        try self.hip_ctx.streamSynchronize(stream);
+
+        var out: [7]u32 = .{ 0, 0, 0, 0, 0, 0, 0 };
+        for (0..gamma) |k| out[k] = self.draft_toks_host[k + 1];
+        return out;
+    }
+
+    /// Batched GPU greedy + exact softcap30 logprob for `B <= 8` verified target logit rows `[B, V]`.
+    pub fn verifyGreedyBatch(
+        self: *DsparkEngine,
+        logits_f32_gpu: *const anyopaque,
+        B: u32,
+        V: u32,
+        softcap: f32,
+        stream: hip.hipStream_t,
+    ) ![8]VerifyPick {
+        var lg = logits_f32_gpu;
+        var bm = self.argmax_blk_val_gpu;
+        var bi = self.argmax_blk_idx_gpu;
+        var bs = self.argmax_blk_sum_gpu;
+        var b_v = B;
+        var v_v = V;
+        var sc_v = softcap;
+        var p1 = [_]?*anyopaque{ @ptrCast(&lg), @ptrCast(&bm), @ptrCast(&bi), @ptrCast(&bs), @ptrCast(&b_v), @ptrCast(&v_v), @ptrCast(&sc_v) };
+        try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage1, .{ ARGMAX_BLOCKS, B, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
+
+        var pairs = self.verify_pairs_gpu;
+        var nb_v: u32 = ARGMAX_BLOCKS;
+        var p2 = [_]?*anyopaque{ @ptrCast(&bm), @ptrCast(&bi), @ptrCast(&bs), @ptrCast(&pairs), @ptrCast(&b_v), @ptrCast(&nb_v) };
+        try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage2, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
+
+        try self.hip_ctx.memcpyAsync(@ptrCast(self.verify_pairs_host), self.verify_pairs_gpu, @as(usize, B) * 2 * @sizeOf(u32), .DeviceToHost, stream);
+        try self.hip_ctx.streamSynchronize(stream);
+
+        var res: [8]VerifyPick = undefined;
+        for (&res) |*r| r.* = .{ .token = 0, .logprob = 0.0 };
+        for (0..B) |i| {
+            res[i] = .{
+                .token = self.verify_pairs_host[2 * i],
+                .logprob = @bitCast(self.verify_pairs_host[2 * i + 1]),
+            };
+        }
+        return res;
+    }
+
+    // ---- Low-level kernel launchers ----
+
+    fn launchMixRmsNorm(self: *const DsparkEngine, taps: *const anyopaque, alpha: *const anyopaque, norm_w: *const anyopaque, out: *anyopaque, T: u32, stream: hip.hipStream_t) !void {
+        var a0 = taps;
+        var a1 = alpha;
+        var a2 = norm_w;
+        var a3 = out;
+        var a4 = T;
+        var a5 = self.cfg.hidden_size;
+        var a6 = self.cfg.rms_norm_eps;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6) };
+        try self.hip_ctx.launchKernel(self.fn_mix_rmsnorm, .{ T, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchQkNormRope(self: *const DsparkEngine, q: ?*anyopaque, k: *anyopaque, q_nw: ?*const anyopaque, k_nw: *const anyopaque, pos_offset: u32, T: u32, stream: hip.hipStream_t) !void {
+        var a0: ?*anyopaque = q;
+        var a1: ?*anyopaque = k;
+        var a2: ?*const anyopaque = q_nw;
+        var a3: ?*const anyopaque = k_nw;
+        var a4 = pos_offset;
+        var a5 = T;
+        var a6 = self.cfg.num_attention_heads;
+        var a7 = self.cfg.num_key_value_heads;
+        var a8 = self.cfg.head_dim;
+        var a9 = self.cfg.rms_norm_eps;
+        var a10 = self.cfg.rope_theta;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9), @ptrCast(&a10) };
+        const total_h = if (q != null) (self.cfg.num_attention_heads + self.cfg.num_key_value_heads) else self.cfg.num_key_value_heads;
+        try self.hip_ctx.launchKernel(self.fn_qk_norm_rope, .{ T * total_h, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchWriteKvCtx(self: *const DsparkEngine, k_ctx: *const anyopaque, v_ctx: *const anyopaque, k_cache: *anyopaque, v_cache: *anyopaque, pos_offset: u32, T: u32, cap: u32, stream: hip.hipStream_t) !void {
+        var a0 = k_ctx;
+        var a1 = v_ctx;
+        var a2 = k_cache;
+        var a3 = v_cache;
+        var a4 = pos_offset;
+        var a5 = T;
+        var a6 = cap;
+        var a7 = self.cfg.num_key_value_heads;
+        var a8 = self.cfg.head_dim;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8) };
+        const total = @as(u64, T) * self.cfg.num_key_value_heads * self.cfg.head_dim;
+        try self.hip_ctx.launchKernel(self.fn_write_kv_ctx, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchBlockAttn(self: *const DsparkEngine, q: *const anyopaque, k_blk: *const anyopaque, v_blk: *const anyopaque, k_cache: *const anyopaque, v_cache: *const anyopaque, out: *anyopaque, ctx_len: u32, B: u32, cap: u32, swa_win: u32, stream: hip.hipStream_t) !void {
+        var a0 = q;
+        var a1 = k_blk;
+        var a2 = v_blk;
+        var a3 = k_cache;
+        var a4 = v_cache;
+        var a5 = out;
+        var a6 = ctx_len;
+        var a7 = B;
+        var a8 = cap;
+        var a9 = self.cfg.num_attention_heads;
+        var a10 = self.cfg.num_key_value_heads;
+        var a11 = self.cfg.head_dim;
+        var a12 = swa_win;
+        var a13: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9), @ptrCast(&a10), @ptrCast(&a11), @ptrCast(&a12), @ptrCast(&a13) };
+        try self.hip_ctx.launchKernel(self.fn_block_attn, .{ B * self.cfg.num_attention_heads, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchSwiglu(self: *const DsparkEngine, gate: *const anyopaque, up: *const anyopaque, out: *anyopaque, n: u64, stream: hip.hipStream_t) !void {
+        var a0 = gate;
+        var a1 = up;
+        var a2 = out;
+        var a3 = n;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3) };
+        try self.hip_ctx.launchKernel(self.fn_swiglu_bf16, .{ @intCast((n + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchResAddRmsNorm(self: *const DsparkEngine, res: *anyopaque, delta: ?*const anyopaque, norm_w: *const anyopaque, out: *anyopaque, T: u32, stream: hip.hipStream_t) !void {
+        var a0 = res;
+        var a1: ?*const anyopaque = delta;
+        var a2 = norm_w;
+        var a3 = out;
+        var a4 = T;
+        var a5 = self.cfg.hidden_size;
+        var a6 = self.cfg.rms_norm_eps;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6) };
+        try self.hip_ctx.launchKernel(self.fn_res_add_rmsnorm_bf16, .{ T, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchPrepareBlockEmbed(self: *const DsparkEngine, anchor: *const anyopaque, mask: *const anyopaque, out: *anyopaque, B: u32, stream: hip.hipStream_t) !void {
+        var a0 = anchor;
+        var a1 = mask;
+        var a2 = out;
+        var a3 = B;
+        var a4 = self.cfg.hidden_size;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4) };
+        const total = @as(u64, B) * self.cfg.hidden_size;
+        try self.hip_ctx.launchKernel(self.fn_prepare_block_embed, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchRnnProjGemv(self: *const DsparkEngine, state: *const anyopaque, prev_tok_ptr: *const anyopaque, hid_k: *const anyopaque, stream: hip.hipStream_t) !void {
+        var a0 = state;
+        var a1 = prev_tok_ptr;
+        var a2: *const anyopaque = self.markov_w1_gpu;
+        var a3 = hid_k;
+        var a4: *const anyopaque = self.f_rnn_gpu;
+        var a5: *const anyopaque = self.rnn_proj_w_gpu;
+        var a6: *const anyopaque = self.rnn_proj_b_gpu;
+        var a7 = self.rnn_proj_out_gpu;
+        var a8 = self.cfg.markov_rank;
+        var a9 = self.cfg.hidden_size;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
+        const grid_x = (3 * self.cfg.markov_rank + 7) / 8;
+        try self.hip_ctx.launchKernel(self.fn_rnn_proj_gemv, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchRnnGates(self: *const DsparkEngine, state_in: *const anyopaque, state_out: *anyopaque, stream: hip.hipStream_t) !void {
+        var a0: *const anyopaque = self.rnn_proj_out_gpu;
+        var a1 = state_in;
+        var a2 = state_out;
+        var a3 = self.rnn_latent_gpu;
+        var a4 = self.cfg.markov_rank;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4) };
+        const grid_x = (self.cfg.markov_rank + 255) / 256;
+        try self.hip_ctx.launchKernel(self.fn_rnn_gates, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchFoldedArgmax(self: *const DsparkEngine, base_logits: *const anyopaque, out_tok_gpu: *anyopaque, stream: hip.hipStream_t) !void {
+        var a0 = base_logits;
+        var a1: *const anyopaque = self.fold_w_gpu;
+        var a2: *const anyopaque = self.fold_b_gpu;
+        var a3: *const anyopaque = self.rnn_latent_gpu;
+        var a4 = self.argmax_blk_val_gpu;
+        var a5 = self.argmax_blk_idx_gpu;
+        var a6 = self.unpadded_vocab_size;
+        var a7 = self.cfg.markov_rank;
+        var p1 = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7) };
+        try self.hip_ctx.launchKernel(self.fn_folded_argmax_stage1, .{ ARGMAX_BLOCKS, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
+
+        var b0: *const anyopaque = self.argmax_blk_val_gpu;
+        var b1: *const anyopaque = self.argmax_blk_idx_gpu;
+        var b2 = out_tok_gpu;
+        var b3: u32 = ARGMAX_BLOCKS;
+        var p2 = [_]?*anyopaque{ @ptrCast(&b0), @ptrCast(&b1), @ptrCast(&b2), @ptrCast(&b3) };
+        try self.hip_ctx.launchKernel(self.fn_folded_argmax_stage2, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
+    }
+
+    fn launchSconvRewind(self: *const DsparkEngine, saved: *const anyopaque, step_x: *const anyopaque, state_out: *anyopaque, C: u32, K: u32, commit_len: u32, stream: hip.hipStream_t) !void {
+        var a0 = saved;
+        var a1 = step_x;
+        var a2 = state_out;
+        var a3 = C;
+        var a4 = K;
+        var a5 = commit_len;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5) };
+        try self.hip_ctx.launchKernel(self.fn_sconv_rewind, .{ (C + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchSwaRingBackupRestore(self: *const DsparkEngine, k_cache: *anyopaque, v_cache: *anyopaque, k_bak: *anyopaque, v_bak: *anyopaque, pos_offset: u32, start_j: u32, count_j: u32, cap: u32, stride: u32, is_restore: u32, stream: hip.hipStream_t) !void {
+        var a0 = k_cache;
+        var a1 = v_cache;
+        var a2 = k_bak;
+        var a3 = v_bak;
+        var a4 = pos_offset;
+        var a5 = start_j;
+        var a6 = count_j;
+        var a7 = cap;
+        var a8 = stride;
+        var a9 = is_restore;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
+        const total = @as(u64, count_j) * stride;
+        try self.hip_ctx.launchKernel(self.fn_swa_ring_backup_restore, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+};
+
+fn bf16ToF32Host(h: u16) f32 {
+    return @bitCast(@as(u32, h) << 16);
+}
+
+fn uploadBytes(hip_ctx: *const hip.Hip, bytes: []const u8) !*anyopaque {
+    const ptr = try hip_ctx.malloc(bytes.len);
+    errdefer hip_ctx.free(ptr) catch {};
+    try hip_ctx.memcpy(ptr, @ptrCast(bytes.ptr), bytes.len, .HostToDevice);
+    return ptr;
+}
+
+fn uploadTensor(hip_ctx: *const hip.Hip, st: *const safetensors.SafetensorsFile, name: []const u8) !*anyopaque {
+    const tv = st.get(name) orelse return error.MissingMtpTensor;
+    return uploadBytes(hip_ctx, tv.bytes);
+}
+
+fn uploadTensorFmt(hip_ctx: *const hip.Hip, st: *const safetensors.SafetensorsFile, buf: []u8, comptime fmt: []const u8, args: anytype) !*anyopaque {
+    const name = try std.fmt.bufPrint(buf, fmt, args);
+    return uploadTensor(hip_ctx, st, name);
+}
+
+fn readKernelSource(allocator: Allocator, filename: []const u8) ![]u8 {
+    const candidates = [_][]const u8{ "kernels", "../kernels", "../../kernels" };
+    for (candidates) |dir| {
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, filename }, 0);
+        defer allocator.free(path);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) continue;
+        defer _ = close(fd);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var tmp: [16384]u8 = undefined;
+        while (true) {
+            const n = std.c.read(fd, &tmp, tmp.len);
+            if (n <= 0) break;
+            try out.appendSlice(allocator, tmp[0..@intCast(n)]);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+    return error.KernelSourceNotFound;
+}

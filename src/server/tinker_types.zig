@@ -458,6 +458,10 @@ pub const ParsedSampleRequest = struct {
     grammar_kind: GrammarKind = .none,
     grammar_spec: ?[]u8 = null,
     grammar_trigger_token: ?u32 = null,
+    on_token: ?*const fn (ctx: *anyopaque, token: u32) void = null,
+    on_token_ctx: ?*anyopaque = null,
+    prefill_cache_hit_out: ?*u32 = null,
+    enable_prefix_cache: bool = true,
 
     pub fn deinit(self: *ParsedSampleRequest, allocator: Allocator) void {
         if (self.sampling_session_id) |s| allocator.free(s);

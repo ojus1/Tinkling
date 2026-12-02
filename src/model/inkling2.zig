@@ -8,6 +8,8 @@ const config = @import("config.zig");
 const safetensors = @import("safetensors.zig");
 const soft_prompt_mod = @import("soft_prompt.zig");
 const kv_cache_mod = @import("kv_cache.zig");
+const prefix_cache_mod = @import("prefix_kv_cache.zig");
+const dspark_mod = @import("dspark.zig");
 const grammar_mod = @import("grammar.zig");
 
 pub const ModelConfig = config.ModelConfig;
@@ -236,6 +238,8 @@ const HelperKernels = struct {
     fn_moe_small_batch_build_map: rocm.hip.hipFunction_t,
     fn_moe_small_batch_w13_swiglu: rocm.hip.hipFunction_t,
     fn_moe_small_batch_w2_scatter: rocm.hip.hipFunction_t,
+    // Incremental cached-KV prefill attention (`pos_offset > 0`, `T >= 1`)
+    fn_flash_attn_prefill_kv_cache: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -296,6 +300,7 @@ const HelperKernels = struct {
             .fn_moe_small_batch_build_map = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_build_map"),
             .fn_moe_small_batch_w13_swiglu = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w13_swiglu"),
             .fn_moe_small_batch_w2_scatter = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w2_scatter"),
+            .fn_flash_attn_prefill_kv_cache = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_prefill_kv_cache"),
         };
     }
 
@@ -2055,6 +2060,56 @@ const HelperKernels = struct {
         const smem: u32 = 8 * @as(u32, @intCast(I)) * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
+
+    fn flashAttnPrefillKvCache(
+        self: *const HelperKernels,
+        q: ?*const anyopaque,
+        k_cache: ?*const anyopaque,
+        v_cache: ?*const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        sink: ?*const anyopaque,
+        o: ?*anyopaque,
+        T: u32,
+        pos_offset: u32,
+        kv_cap: u32,
+        H_q: u32,
+        H_kv: u32,
+        D: u32,
+        rel_extent: u32,
+        d_rel: u32,
+        swa_win: u32,
+        pin_len: u32,
+        scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_q = q;
+        var p_k = k_cache;
+        var p_v = v_cache;
+        var p_rs = rel_states;
+        var p_rp = rel_proj;
+        var p_sk = sink;
+        var p_o = o;
+        var a_t: i32 = @intCast(T);
+        var a_po: i32 = @intCast(pos_offset);
+        var a_cap: i32 = @intCast(kv_cap);
+        var a_hq: i32 = @intCast(H_q);
+        var a_hkv: i32 = @intCast(H_kv);
+        var a_d: i32 = @intCast(D);
+        var a_re: i32 = @intCast(rel_extent);
+        var a_dr: i32 = @intCast(d_rel);
+        var a_sw: i32 = @intCast(swa_win);
+        var a_pl: i32 = @intCast(pin_len);
+        var a_sc: f32 = scale;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_q),  @ptrCast(&p_k),  @ptrCast(&p_v),   @ptrCast(&p_rs),
+            @ptrCast(&p_rp), @ptrCast(&p_sk), @ptrCast(&p_o),   @ptrCast(&a_t),
+            @ptrCast(&a_po), @ptrCast(&a_cap), @ptrCast(&a_hq), @ptrCast(&a_hkv),
+            @ptrCast(&a_d),  @ptrCast(&a_re), @ptrCast(&a_dr),  @ptrCast(&a_sw),
+            @ptrCast(&a_pl), @ptrCast(&a_sc),
+        };
+        try self.hip_ctx.launchKernel(self.fn_flash_attn_prefill_kv_cache, .{ H_q, T, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
 };
 
 pub const ExpertFormat = enum {
@@ -2542,6 +2597,16 @@ pub const SamplingParams = struct {
     loopcd: LoopCDConfig = .{},
     /// Optional incremental grammar / JSON-schema / regex constrained decoder.
     grammar: ?*grammar_mod.GrammarMatcher = null,
+    /// Optional token-by-token live streaming callback (invoked immediately as each token is generated).
+    on_token: ?*const fn (ctx: *anyopaque, token: u32) void = null,
+    on_token_ctx: ?*anyopaque = null,
+    /// Optional pointer updated with `prompt_cache_hit_tokens` right after prefix lookup (before first `on_token`).
+    prefill_cache_hit_out: ?*u32 = null,
+    /// Enable 3-tier multi-turn prefix KV cache reuse (`VRAM <-> Pinned DDR4 <-> SSD`).
+    /// Disabled by default for raw `engine.sample()` microbenchmarks; enabled on HTTP server endpoints.
+    enable_prefix_cache: bool = false,
+    /// Enable lossless DSpark speculative decoding when `mtp.safetensors` is loaded.
+    enable_speculative: bool = true,
 };
 
 pub const SampleResult = struct {
@@ -2552,6 +2617,7 @@ pub const SampleResult = struct {
     active_passes: u32,
     loop_share_cache: bool,
     loopcd_applied: bool,
+    prompt_cache_hit_tokens: u32 = 0,
 
     pub fn deinit(self: *SampleResult) void {
         self.allocator.free(self.tokens);
@@ -2641,6 +2707,19 @@ pub const Inkling2Engine = struct {
     cached_kv: ?HybridKvCache = null,
     /// Reusable lightweight suffix KV + SConv state for lockstep batched GRPO decoding (`B <= 4`).
     batch_decode_state: ?kv_cache_mod.BatchDecodeState = null,
+    /// 3-tier multi-turn inference prefix KV + ShortConv cache (VRAM <-> Pinned DDR4 <-> NVMe/SSD).
+    prefix_cache: prefix_cache_mod.PrefixKvCache = undefined,
+    /// Optional lossless DSpark speculator (`mtp.safetensors`, auto-loaded if present in model dir).
+    dspark: ?*dspark_mod.DsparkEngine = null,
+    /// Scoped active speculative tap-capture / SConv-trace hooks (null outside DSpark prefill/verify).
+    active_spec_hooks: ?*SpecVerifyHooks = null,
+
+    const SpecVerifyHooks = struct {
+        dspark: *dspark_mod.DsparkEngine,
+        taps_gpu: *anyopaque,
+        record_sconv_trace: bool = false,
+        verify_picks_out: ?*[8]dspark_mod.VerifyPick = null,
+    };
 
     pub fn initSynthetic(
         allocator: std.mem.Allocator,
@@ -2717,6 +2796,11 @@ pub const Inkling2Engine = struct {
 
         eng.memory_pool = try hetero.ElmMemoryPool.init(allocator, cfg.hidden_size, memory_dir, &eng.igpu);
         _ = eng.memory_pool.loadAllFromDisk() catch 0;
+        eng.prefix_cache = try prefix_cache_mod.PrefixKvCache.init(allocator, &eng.hip_ctx, .{
+            .max_tier1_bytes = if (cfg.hidden_size <= 512) 16 * 1024 * 1024 else 512 * 1024 * 1024,
+            .max_entries = 64,
+            .min_prefix_tokens = if (cfg.hidden_size <= 512) 4 else 16,
+        });
 
         return eng;
     }
@@ -2813,13 +2897,42 @@ pub const Inkling2Engine = struct {
 
         eng.memory_pool = try hetero.ElmMemoryPool.init(allocator, cfg.hidden_size, memory_dir, &eng.igpu);
         _ = eng.memory_pool.loadAllFromDisk() catch 0;
+        eng.prefix_cache = try prefix_cache_mod.PrefixKvCache.init(allocator, &eng.hip_ctx, .{
+            .max_tier1_bytes = if (cfg.hidden_size <= 512) 16 * 1024 * 1024 else 512 * 1024 * 1024,
+            .max_entries = 64,
+            .min_prefix_tokens = if (cfg.hidden_size <= 512) 4 else 16,
+        });
+
+        // Auto-load lossless DSpark speculator (`mtp.safetensors`, ~0.592 GiB) if bundled in `model_dir`
+        if (cfg.hidden_size == 2304 and cfg.loop_config.num_passes == 3 and eng.weights.lm_head_w != null) {
+            eng.dspark = dspark_mod.DsparkEngine.tryInitFromModelDir(
+                allocator,
+                &eng.hip_ctx,
+                &eng.hiprtc,
+                &eng.blas,
+                model_dir,
+                eng.weights.lm_head_w.?,
+                cfg.unpadded_vocab_size,
+                eng.compute_stream,
+            ) catch |err| blk: {
+                std.log.warn("[DSpark] Failed to initialize mtp.safetensors (continuing without speculator): {s}", .{@errorName(err)});
+                break :blk null;
+            };
+        }
 
         return eng;
+    }
+
+    /// Configure optional Tier-2 NVMe/SSD spill directory for multi-turn inference prefix KV cache.
+    pub fn configurePrefixSpillDir(self: *Inkling2Engine, spill_dir: []const u8) !void {
+        try self.prefix_cache.setSpillDir(spill_dir);
     }
 
     pub fn deinit(self: *Inkling2Engine) void {
         self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
         self.invalidateDecodeGraph();
+        if (self.dspark) |ds| ds.deinit();
+        self.prefix_cache.deinit();
         if (self.decode_graph_io_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.prefill_logits_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.batch_decode_state) |*bds| bds.deinit();
@@ -3290,7 +3403,9 @@ pub const Inkling2Engine = struct {
 
         // 4. Q/K/V/Rel/Sink/Gate linear projections
         //    Fast path for T == 1: single-launch Wave32 BF16 fused GEMV (bypasses slow M=1 hipBLASLt)
+        //    Fast path for 2 <= T <= 8: single-launch Wave32 BF16 batched GEMV (bypasses 8x slow M<=8 hipBLASLt!)
         const use_t1_gemv = (T == 1 and D <= 4096 and H_q * D_h <= 4096);
+        const use_tb_gemv = (T >= 2 and T <= 8 and D <= 4096 and H_q * D_h <= 3072 and (@as(usize, T) * H_q * D_h * @sizeOf(u16) <= 56 * 1024));
         const q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
@@ -3339,6 +3454,42 @@ pub const Inkling2Engine = struct {
                 m_dyn,
                 self.compute_stream,
             );
+        } else if (use_tb_gemv) {
+            const m_dyn: u32 = if (!lw.is_local) H_kv * K_conv else 0;
+            const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
+            try self.helpers.gemvAttnInB(
+                T,
+                q_norm_bf16,
+                k_norm_bf16,
+                v_norm_bf16,
+                lw.wq,
+                lw.gate_attn,
+                lw.wr,
+                lw.sink_proj,
+                lw.wk,
+                lw.wv,
+                lw.k_sconv_dyn_proj,
+                lw.v_sconv_dyn_proj,
+                q_raw,
+                gate_pre,
+                rel_raw,
+                sink_th,
+                k_raw,
+                v_raw,
+                k_dyn,
+                v_dyn,
+                D,
+                H_q * D_h,
+                H_q * D_h,
+                H_q * d_rel,
+                H_q,
+                H_kv * D_h,
+                H_kv * D_h,
+                m_dyn,
+                m_dyn,
+                self.compute_stream,
+            );
+            try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
         } else {
             const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
             try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
@@ -3438,11 +3589,20 @@ pub const Inkling2Engine = struct {
             const k_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
             const v_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
 
+            if (self.active_spec_hooks) |sh| {
+                if (sh.record_sconv_trace and conv_slot != null and !readonly_cache) {
+                    const tr = &sh.dspark.trace_slots[self.cfg.convLayerId(layer_idx, pass_idx)];
+                    const kv_bytes = @as(usize, T) * H_kv * D_h * @sizeOf(u16);
+                    try self.hip_ctx.memcpyAsync(tr.k_inputs, k_raw, kv_bytes, .DeviceToDevice, self.compute_stream);
+                    try self.hip_ctx.memcpyAsync(tr.v_inputs, v_raw, kv_bytes, .DeviceToDevice, self.compute_stream);
+                }
+            }
+
             if (lw.is_local) {
                 try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, k_state_in, k_conv, k_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
                 try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, v_state_in, v_conv, v_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
             } else {
-                if (!use_t1_gemv) {
+                if (!use_t1_gemv and !use_tb_gemv) {
                     try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
                     try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
                 }
@@ -3553,27 +3713,52 @@ pub const Inkling2Engine = struct {
                     }, self.compute_stream);
                 }
             } else {
-                // Prefill path
+                // Prefill path (full `pos_offset == 0` OR incremental cached-KV `pos_offset > 0`)
                 try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
-                try self.attn.flashAttnFwd(.{
-                    .q = q_clipped,
-                    .k = k_clipped,
-                    .v = v_normed,
-                    .rel_states = rel_clipped,
-                    .rel_proj = lw.rel_proj,
-                    .sink = sink_ht,
-                    .o = attn_out,
-                    .lse = null,
-                }, .{
-                    .T = T,
-                    .H_q = H_q,
-                    .H_kv = H_kv,
-                    .D = D_h,
-                    .rel_extent = rel_ext,
-                    .d_rel = d_rel,
-                    .sliding_window = swa_win,
-                    .pinned_prefix_len = pin_len,
-                }, self.compute_stream);
+                if (pos_offset > 0) {
+                    const slot = kvc.kvSlot(layer_idx, pass_idx);
+                    try self.helpers.flashAttnPrefillKvCache(
+                        q_clipped,
+                        slot.k_gpu,
+                        slot.v_gpu,
+                        rel_clipped,
+                        lw.rel_proj,
+                        sink_ht,
+                        attn_out,
+                        T,
+                        pos_offset,
+                        slot.capacity,
+                        H_q,
+                        H_kv,
+                        D_h,
+                        rel_ext,
+                        d_rel,
+                        swa_win,
+                        pin_len,
+                        1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                        self.compute_stream,
+                    );
+                } else {
+                    try self.attn.flashAttnFwd(.{
+                        .q = q_clipped,
+                        .k = k_clipped,
+                        .v = v_normed,
+                        .rel_states = rel_clipped,
+                        .rel_proj = lw.rel_proj,
+                        .sink = sink_ht,
+                        .o = attn_out,
+                        .lse = null,
+                    }, .{
+                        .T = T,
+                        .H_q = H_q,
+                        .H_kv = H_kv,
+                        .D = D_h,
+                        .rel_extent = rel_ext,
+                        .d_rel = d_rel,
+                        .sliding_window = swa_win,
+                        .pinned_prefix_len = pin_len,
+                    }, self.compute_stream);
+                }
             }
         } else {
             try self.attn.flashAttnFwd(.{
@@ -3629,6 +3814,8 @@ pub const Inkling2Engine = struct {
             const proj_out = try self.arena.alloc(td_bf16);
             if (use_t1_gemv) {
                 try self.helpers.gemvGatedWoT1(attn_out, gate_pre, lw.wo, proj_out, null, null, null, null, D, H_q * D_h, 0, false, self.compute_stream);
+            } else if (use_tb_gemv) {
+                try self.helpers.gemvGatedWoB(T, attn_out, gate_pre, lw.wo, proj_out, null, null, null, null, D, H_q * D_h, 0, false, self.compute_stream);
             } else {
                 const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
                 try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
@@ -3657,6 +3844,12 @@ pub const Inkling2Engine = struct {
             } else {
                 const attn_conv_out = try self.arena.alloc(td_bf16);
                 const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+                if (self.active_spec_hooks) |sh| {
+                    if (sh.record_sconv_trace and conv_slot != null and !readonly_cache) {
+                        const tr = &sh.dspark.trace_slots[self.cfg.convLayerId(layer_idx, pass_idx)];
+                        try self.hip_ctx.memcpyAsync(tr.attn_inputs, proj_out, td_bf16, .DeviceToDevice, self.compute_stream);
+                    }
+                }
                 try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, attn_st_io, attn_conv_out, attn_st_out, T, D, K_conv, self.compute_stream);
                 if (conv_slot != null and !readonly_cache) {
                     try self.hip_ctx.memcpyAsync(conv_slot.?.attn_state, attn_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
@@ -3749,6 +3942,12 @@ pub const Inkling2Engine = struct {
         } else {
             const mlp_conv_out = try self.arena.alloc(td_bf16);
             const mlp_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+            if (self.active_spec_hooks) |sh| {
+                if (sh.record_sconv_trace and conv_slot != null and !readonly_cache) {
+                    const tr = &sh.dspark.trace_slots[self.cfg.convLayerId(layer_idx, pass_idx)];
+                    try self.hip_ctx.memcpyAsync(tr.mlp_inputs, moe_out_bf16, td_bf16, .DeviceToDevice, self.compute_stream);
+                }
+            }
             try self.attn.sconvStaticFwd(moe_out_bf16, lw.mlp_sconv_w, null, mlp_st_io, mlp_conv_out, mlp_st_out, T, D, K_conv, self.compute_stream);
             if (conv_slot != null and !readonly_cache) {
                 try self.hip_ctx.memcpyAsync(conv_slot.?.mlp_state, mlp_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
@@ -5337,7 +5536,7 @@ pub const Inkling2Engine = struct {
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| kvc.deinit();
 
-        const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else if (max_seq <= 1024) blk: {
+        const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else if (max_seq <= 4096) blk: {
             const need_alloc = if (self.cached_kv) |*kvc|
                 !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq)
             else
@@ -5345,6 +5544,8 @@ pub const Inkling2Engine = struct {
             if (need_alloc) {
                 try self.hip_ctx.streamSynchronize(self.compute_stream);
                 self.invalidateDecodeGraph();
+                self.prefix_cache.invalidateTier0();
+                if (self.dspark) |ds| ds.invalidateSync();
                 if (self.cached_kv) |*old| {
                     old.deinit();
                     self.cached_kv = null;
@@ -5358,20 +5559,42 @@ pub const Inkling2Engine = struct {
             break :blk &owned_kv.?;
         };
         kv_cache.pinned_prefix_len = pin_len;
-        try kv_cache.reset(self.compute_stream);
+
+        // 3-Tier Multi-Turn Prefix KV Cache Lookup (Tier-0 VRAM -> Tier-1 Pinned DDR4 -> Tier-2 SSD)
+        const use_prefix_cache = params.enable_prefix_cache and (external_kv == null) and (soft_prompt == null) and !params.loopcd.enabled;
+        const prefix_key = prefix_cache_mod.PrefixKvCache.MatchKey{
+            .passes = passes,
+            .loop_share_cache = share_kv,
+            .pinned_prefix_len = pin_len,
+            .soft_prompt_hash = 0,
+        };
+        var prompt_cache_hit: u32 = 0;
+        if (use_prefix_cache and prompt_tokens.len > 1) {
+            const lookup = self.prefix_cache.findBestPrefix(prefix_key, prompt_tokens, kv_cache.max_seq_len);
+            if (lookup.hit_tokens > 0) {
+                prompt_cache_hit = try self.prefix_cache.restorePrefix(lookup, kv_cache, self.compute_stream);
+            } else {
+                self.prefix_cache.stats.misses += 1;
+                try kv_cache.reset(self.compute_stream);
+            }
+        } else {
+            if (external_kv == null) self.prefix_cache.invalidateTier0();
+            try kv_cache.reset(self.compute_stream);
+        }
+        if (params.prefill_cache_hit_out) |out_hit| out_hit.* = prompt_cache_hit;
 
         const V: usize = self.cfg.unpadded_vocab_size;
         const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
-        const use_gpu_sample = (prefill_len > 0) and
-            (params.grammar == null) and
+        const can_gpu_base = (prefill_len > 0) and
             !(params.loopcd.enabled and params.loopcd.mode == .logits) and
             (self.cfg.hidden_size <= 4096) and
             ((params.temperature <= 1e-6) or (params.top_p >= 1.0 - 1e-6 and params.top_k == 0));
 
-        const logits_expert: []f32 = if (use_gpu_sample) &.{} else try self.allocator.alloc(f32, V);
-        defer if (!use_gpu_sample) self.allocator.free(logits_expert);
-        const logits_amateur: []f32 = if (use_gpu_sample) &.{} else try self.allocator.alloc(f32, V);
-        defer if (!use_gpu_sample) self.allocator.free(logits_amateur);
+        const need_host_logits = !can_gpu_base or (params.grammar != null);
+        const logits_expert: []f32 = if (!need_host_logits) &.{} else try self.allocator.alloc(f32, V);
+        defer if (need_host_logits) self.allocator.free(logits_expert);
+        const logits_amateur: []f32 = if (!need_host_logits) &.{} else try self.allocator.alloc(f32, V);
+        defer if (need_host_logits) self.allocator.free(logits_amateur);
 
         var out_tokens: std.ArrayList(u32) = .empty;
         errdefer out_tokens.deinit(self.allocator);
@@ -5381,80 +5604,339 @@ pub const Inkling2Engine = struct {
         var prng = std.Random.DefaultPrng.init(params.seed);
         const rng = prng.random();
 
-        // Prefill `[soft_prompt, prompt_tokens]`
+        // Prefill `[soft_prompt, prompt_tokens[prompt_cache_hit..]]` at `pos_offset = prompt_cache_hit`
         var loopcd_applied = false;
         var gpu_pick: SamplePick = .{ .token = 0, .logprob = 0.0 };
-        const gpu_pick_ptr: ?*SamplePick = if (use_gpu_sample) &gpu_pick else null;
+        var step_use_gpu = can_gpu_base and (params.grammar == null or !params.grammar.?.active);
         const inv_temp_bits: u32 = if (params.temperature > 1e-6) @bitCast(@as(f32, 1.0 / params.temperature)) else 0;
-        if (prefill_len > 0) {
+
+        // Check lossless DSpark speculative decoding eligibility
+        const dspark_eligible = params.enable_speculative and
+            (self.dspark != null) and
+            (passes == 3) and
+            (soft_prompt == null) and
+            !params.loopcd.enabled and
+            (params.temperature <= 1e-6) and
+            (params.max_tokens > 1) and
+            (max_seq <= self.dspark.?.cfg.max_seq_len) and
+            (self.cfg.hidden_size == self.dspark.?.cfg.hidden_size) and
+            (self.weights.lm_head_w != null) and
+            (prompt_cache_hit == 0 or self.dspark.?.hasSyncedPrefix(prompt_tokens, prompt_cache_hit));
+
+        if (!dspark_eligible) {
+            if (self.dspark) |ds| ds.invalidateSync();
+        }
+
+        if (prefill_len > prompt_cache_hit) {
             const step_seed0: u64 = if (inv_temp_bits != 0) splitmix64Host(params.seed) else 0;
+            const suffix_tokens = prompt_tokens[prompt_cache_hit..];
+            var prefill_hooks: SpecVerifyHooks = undefined;
+            if (dspark_eligible) {
+                const ds = self.dspark.?;
+                prefill_hooks = .{
+                    .dspark = ds,
+                    .taps_gpu = try ds.ensureTapsBuffer(@intCast(suffix_tokens.len)),
+                    .record_sconv_trace = false,
+                    .verify_picks_out = null,
+                };
+                self.active_spec_hooks = &prefill_hooks;
+            }
+            defer self.active_spec_hooks = null;
+
             loopcd_applied = try self.runInferenceStep(
-                prompt_tokens,
-                soft_prompt,
-                0,
+                suffix_tokens,
+                if (prompt_cache_hit == 0) soft_prompt else null,
+                prompt_cache_hit,
                 passes,
                 pin_len,
                 params.loopcd,
                 kv_cache,
                 logits_expert,
                 logits_amateur,
-                gpu_pick_ptr,
+                if (step_use_gpu) &gpu_pick else null,
                 .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed0 },
                 null,
             );
+            self.active_spec_hooks = null;
             kv_cache.seq_len = prefill_len;
+
+            if (dspark_eligible) {
+                const ds = self.dspark.?;
+                try ds.commitTargetTaps(prefill_hooks.taps_gpu, prompt_cache_hit, @intCast(suffix_tokens.len), &self.blas, self.compute_stream);
+                try ds.recordSyncedTokens(prompt_cache_hit, suffix_tokens);
+            }
+
+            // Snapshot exact prompt boundary into Tier-1 DDR4 so multi-turn agentic loops hit even if
+            // the client re-serializes assistant tool-call JSON with slightly different whitespace!
+            if (use_prefix_cache and owned_kv == null and
+                prompt_tokens.len >= self.prefix_cache.cfg.min_prefix_tokens and
+                prompt_cache_hit + 8 <= prompt_tokens.len)
+            {
+                self.prefix_cache.saveSnapshot(prefix_key, prompt_tokens, kv_cache, self.compute_stream) catch {};
+            }
         }
 
-        // Autoregressive decode loop
+        // Autoregressive / Lossless DSpark Speculative decode loop
+        // (with live `on_token` callback + dynamic Thinking->Grammar handoff!)
         var gen: u32 = 0;
-        while (gen < params.max_tokens) : (gen += 1) {
-            if (!use_gpu_sample) {
+        var fed_gen_tokens: usize = 0;
+
+        if (dspark_eligible and params.max_tokens > 0) {
+            const ds = self.dspark.?;
+            // 1. Emit the first prefill-sampled token (`pick0`)
+            if (!step_use_gpu) {
+                if (params.grammar) |gm| gm.maskLogits(logits_expert);
+            }
+            var last_pick = if (step_use_gpu) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
+            try out_tokens.append(self.allocator, last_pick.token);
+            try out_logprobs.append(self.allocator, last_pick.logprob);
+            if (params.on_token) |cb| cb(params.on_token_ctx.?, last_pick.token);
+            if (params.grammar) |gm| gm.advance(last_pick.token);
+            gen = 1;
+
+            var stopped = isStopToken(last_pick.token, self.cfg.eos_token_id, params.stop_token_id, params.extra_stop_tokens);
+
+            // 2. Speculative block loop (`block_size = 8`, `gamma = 7`) while grammar is inactive
+            const anchor_embed_host = try self.allocator.alloc(u16, self.cfg.hidden_size);
+            defer self.allocator.free(anchor_embed_host);
+            const steps_start = ds.stats.steps;
+            const acc_start = ds.stats.accepted_draft_tokens;
+            const emit_start = ds.stats.emitted_tokens;
+            var propose_ns: i128 = 0;
+            var verify_ns: i128 = 0;
+
+            const verify_gamma = @min(ds.cfg.verify_gamma, ds.cfg.block_size - 1);
+            const verify_t = verify_gamma + 1;
+
+            while (!stopped and gen < params.max_tokens and
+                (params.grammar == null or !params.grammar.?.active) and
+                (params.max_tokens - gen >= 2) and
+                (kv_cache.seq_len + verify_t <= kv_cache.max_seq_len) and
+                (kv_cache.seq_len + verify_t <= ds.cfg.max_seq_len))
+            {
+                const t_p0 = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+                const pos0 = kv_cache.seq_len;
+                const single_anchor = [_]u32{last_pick.token};
+                self.embed.gatherToBf16(&single_anchor, anchor_embed_host, true, 1);
+
+                const draft_7 = try ds.proposeBlock(
+                    anchor_embed_host,
+                    last_pick.token,
+                    pos0,
+                    self.weights.lm_head_w.?,
+                    &self.blas,
+                    self.compute_stream,
+                );
+                const t_p1 = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+                propose_ns += t_p0.durationTo(t_p1).nanoseconds;
+                var verify_toks: [8]u32 = undefined;
+                verify_toks[0] = last_pick.token;
+                for (0..verify_gamma) |k| verify_toks[k + 1] = draft_7[k];
+
+                try ds.savePreStepRollbackState(kv_cache, pos0, verify_t, self.compute_stream);
+
+                var verify_picks: [8]dspark_mod.VerifyPick = undefined;
+                var vhooks = SpecVerifyHooks{
+                    .dspark = ds,
+                    .taps_gpu = try ds.ensureTapsBuffer(verify_t),
+                    .record_sconv_trace = true,
+                    .verify_picks_out = &verify_picks,
+                };
+                self.active_spec_hooks = &vhooks;
+                defer self.active_spec_hooks = null;
+
+                _ = try self.runInferenceStep(
+                    verify_toks[0..verify_t],
+                    null,
+                    pos0,
+                    passes,
+                    pin_len,
+                    params.loopcd,
+                    kv_cache,
+                    logits_expert,
+                    logits_amateur,
+                    null,
+                    .{},
+                    null,
+                );
+                self.active_spec_hooks = null;
+                const t_v1 = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+                verify_ns += t_p1.durationTo(t_v1).nanoseconds;
+
+                // Lossless exact greedy verification: accept drafts while `verify_picks[j].token == draft_7[j]`,
+                // then emit exact target bonus token `verify_picks[a]`.
+                var accepted_drafts: u32 = 0;
+                var emitted: u32 = 0;
+                var grammar_activated = false;
+                for (0..verify_t) |j| {
+                    const vp = verify_picks[j];
+                    try out_tokens.append(self.allocator, vp.token);
+                    try out_logprobs.append(self.allocator, vp.logprob);
+                    if (params.on_token) |cb| cb(params.on_token_ctx.?, vp.token);
+                    if (params.grammar) |gm| {
+                        gm.advance(vp.token);
+                        if (gm.active) grammar_activated = true;
+                    }
+                    last_pick = .{ .token = vp.token, .logprob = vp.logprob };
+                    emitted += 1;
+                    gen += 1;
+
+                    if (isStopToken(vp.token, self.cfg.eos_token_id, params.stop_token_id, params.extra_stop_tokens)) {
+                        stopped = true;
+                        break;
+                    }
+                    if (gen >= params.max_tokens) {
+                        stopped = true;
+                        break;
+                    }
+                    if (grammar_activated) break;
+
+                    if (j < verify_gamma and vp.token == draft_7[j]) {
+                        accepted_drafts += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Exact rollback of target ShortConv + SWA ring + KV to `pos0 + emitted`
+                const commit_len: u32 = emitted;
+                try ds.rollbackToCommitLen(kv_cache, pos0, verify_t, commit_len, self.compute_stream);
+                kv_cache.seq_len = pos0 + commit_len;
+                fed_gen_tokens += commit_len;
+
+                try ds.commitTargetTaps(vhooks.taps_gpu, pos0, commit_len, &self.blas, self.compute_stream);
+                try ds.recordSyncedTokens(pos0, verify_toks[0..commit_len]);
+
+                ds.stats.steps += 1;
+                ds.stats.proposed_tokens += verify_gamma;
+                ds.stats.accepted_draft_tokens += accepted_drafts;
+                ds.stats.emitted_tokens += emitted;
+            }
+            const d_steps = ds.stats.steps - steps_start;
+            if (d_steps > 0) {
+                const d_acc = ds.stats.accepted_draft_tokens - acc_start;
+                const d_emit = ds.stats.emitted_tokens - emit_start;
+                const avg_tok = @as(f64, @floatFromInt(d_emit)) / @as(f64, @floatFromInt(d_steps));
+                const avg_p_ms = (@as(f64, @floatFromInt(propose_ns)) / 1.0e6) / @as(f64, @floatFromInt(d_steps));
+                const avg_v_ms = (@as(f64, @floatFromInt(verify_ns)) / 1.0e6) / @as(f64, @floatFromInt(d_steps));
+                std.log.info("[DSpark] gamma={d} steps={d} acc={d}/{d} avg_tok/step={d:.2} propose={d:.2}ms verify={d:.2}ms", .{
+                    verify_gamma, d_steps, d_acc, d_steps * verify_gamma, avg_tok, avg_p_ms, avg_v_ms,
+                });
+            }
+
+            // 3. Tail fallback if we exited speculative loop early (grammar activated, <2 tokens left, or near max_seq)
+            if (!stopped and gen < params.max_tokens) {
+                ds.invalidateSync();
+                // Feed `last_pick.token` first to obtain logits for next token
+                step_use_gpu = can_gpu_base and (params.grammar == null or !params.grammar.?.active);
+                const single0 = [_]u32{last_pick.token};
+                loopcd_applied = try self.runInferenceStep(
+                    &single0,
+                    null,
+                    kv_cache.seq_len,
+                    passes,
+                    pin_len,
+                    params.loopcd,
+                    kv_cache,
+                    logits_expert,
+                    logits_amateur,
+                    if (step_use_gpu) &gpu_pick else null,
+                    .{},
+                    null,
+                );
+                kv_cache.seq_len += 1;
+                fed_gen_tokens += 1;
+
+                while (gen < params.max_tokens) : (gen += 1) {
+                    if (!step_use_gpu) {
+                        if (params.grammar) |gm| gm.maskLogits(logits_expert);
+                    }
+                    const pick = if (step_use_gpu) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
+                    try out_tokens.append(self.allocator, pick.token);
+                    try out_logprobs.append(self.allocator, pick.logprob);
+                    if (params.on_token) |cb| cb(params.on_token_ctx.?, pick.token);
+                    if (params.grammar) |gm| gm.advance(pick.token);
+                    if (isStopToken(pick.token, self.cfg.eos_token_id, params.stop_token_id, params.extra_stop_tokens)) break;
+                    if (gen + 1 >= params.max_tokens) break;
+
+                    step_use_gpu = can_gpu_base and (params.grammar == null or !params.grammar.?.active);
+                    const single = [_]u32{pick.token};
+                    loopcd_applied = try self.runInferenceStep(
+                        &single,
+                        null,
+                        kv_cache.seq_len,
+                        passes,
+                        pin_len,
+                        params.loopcd,
+                        kv_cache,
+                        logits_expert,
+                        logits_amateur,
+                        if (step_use_gpu) &gpu_pick else null,
+                        .{},
+                        null,
+                    );
+                    kv_cache.seq_len += 1;
+                    fed_gen_tokens += 1;
+                }
+            }
+        } else {
+            while (gen < params.max_tokens) : (gen += 1) {
+                if (!step_use_gpu) {
+                    if (params.grammar) |gm| {
+                        gm.maskLogits(logits_expert);
+                    }
+                }
+                const pick = if (step_use_gpu) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
+                try out_tokens.append(self.allocator, pick.token);
+                try out_logprobs.append(self.allocator, pick.logprob);
+
+                if (params.on_token) |cb| {
+                    cb(params.on_token_ctx.?, pick.token);
+                }
+
                 if (params.grammar) |gm| {
-                    gm.maskLogits(logits_expert);
+                    gm.advance(pick.token);
                 }
-            }
-            const pick = if (use_gpu_sample) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
-            try out_tokens.append(self.allocator, pick.token);
-            try out_logprobs.append(self.allocator, pick.logprob);
 
-            if (params.grammar) |gm| {
-                gm.advance(pick.token);
-            }
+                if (isStopToken(pick.token, self.cfg.eos_token_id, params.stop_token_id, params.extra_stop_tokens)) break;
+                if (gen + 1 >= params.max_tokens) break;
 
-            if (pick.token == self.cfg.eos_token_id) break;
-            if (params.stop_token_id) |st| {
-                if (pick.token == st) break;
+                step_use_gpu = can_gpu_base and (params.grammar == null or !params.grammar.?.active);
+                const single = [_]u32{pick.token};
+                const step_seed_next: u64 = if (inv_temp_bits != 0)
+                    splitmix64Host(params.seed ^ (@as(u64, gen + 1) *% 0x9E3779B97F4A7C15))
+                else
+                    0;
+                loopcd_applied = try self.runInferenceStep(
+                    &single,
+                    null,
+                    kv_cache.seq_len,
+                    passes,
+                    pin_len,
+                    params.loopcd,
+                    kv_cache,
+                    logits_expert,
+                    logits_amateur,
+                    if (step_use_gpu) &gpu_pick else null,
+                    .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed_next },
+                    null,
+                );
+                kv_cache.seq_len += 1;
+                fed_gen_tokens += 1;
             }
-            var hit_extra_stop = false;
-            for (params.extra_stop_tokens) |est| {
-                if (pick.token == est) {
-                    hit_extra_stop = true;
-                    break;
-                }
-            }
-            if (hit_extra_stop) break;
-            if (gen + 1 >= params.max_tokens) break;
+        }
 
-            const single = [_]u32{pick.token};
-            const step_seed_next: u64 = if (inv_temp_bits != 0)
-                splitmix64Host(params.seed ^ (@as(u64, gen + 1) *% 0x9E3779B97F4A7C15))
-            else
-                0;
-            loopcd_applied = try self.runInferenceStep(
-                &single,
-                null,
-                kv_cache.seq_len,
-                passes,
-                pin_len,
-                params.loopcd,
-                kv_cache,
-                logits_expert,
-                logits_amateur,
-                gpu_pick_ptr,
-                .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed_next },
-                null,
-            );
-            kv_cache.seq_len += 1;
+        // Update 3-tier prefix cache with exact tokens currently stored in `kv_cache` (`prompt ++ out_tokens[0..fed_gen_tokens]`)
+        if (use_prefix_cache and owned_kv == null and kv_cache.seq_len == prompt_tokens.len + fed_gen_tokens) {
+            const total_fed = prompt_tokens.len + fed_gen_tokens;
+            const full_seq = try self.allocator.alloc(u32, total_fed);
+            defer self.allocator.free(full_seq);
+            @memcpy(full_seq[0..prompt_tokens.len], prompt_tokens);
+            if (fed_gen_tokens > 0) {
+                @memcpy(full_seq[prompt_tokens.len..], out_tokens.items[0..fed_gen_tokens]);
+            }
+            self.prefix_cache.recordTier0(prefix_key, full_seq) catch {};
+            self.prefix_cache.saveSnapshot(prefix_key, full_seq, kv_cache, self.compute_stream) catch {};
         }
 
         return .{
@@ -5464,6 +5946,7 @@ pub const Inkling2Engine = struct {
             .active_passes = passes,
             .loop_share_cache = share_kv,
             .loopcd_applied = loopcd_applied,
+            .prompt_cache_hit_tokens = prompt_cache_hit,
         };
     }
 
@@ -5502,6 +5985,10 @@ pub const Inkling2Engine = struct {
             ((params.temperature <= 1e-6) or (params.top_p >= 1.0 - 1e-6 and params.top_k == 0));
         const no_swa_wrap = (self.cfg.sliding_window_size == 0) or (prefill_len + params.max_tokens <= self.cfg.sliding_window_size);
         const can_share_prefix = (n > 1) and use_gpu_sample and no_swa_wrap and (params.max_tokens > 0);
+        if (can_share_prefix) {
+            self.prefix_cache.invalidateTier0();
+            if (self.dspark) |ds| ds.invalidateSync();
+        }
         const use_loopcd = params.loopcd.enabled and passes >= 2 and params.loopcd.contrast_pass >= 1 and params.loopcd.contrast_pass < passes;
         const hq_max: u32 = @max(self.cfg.numHeads(0), self.cfg.numHeads(self.cfg.num_hidden_layers - 1));
         const dh_max: u32 = @max(self.cfg.headDim(0), self.cfg.headDim(self.cfg.num_hidden_layers - 1));
@@ -5805,6 +6292,7 @@ pub const Inkling2Engine = struct {
         const can_use_graph = (T == 1) and (pos_offset > 0) and within_swa_linear and
             (pos_offset + 1 <= kv_cache.max_seq_len) and (soft_prompt == null) and
             !use_loopcd and (greedy_pick_out != null) and (save_logits_gpu == null) and
+            (self.active_spec_hooks == null) and
             (D <= 4096) and (self.cfg.intermediate_size <= 2048) and
             (self.cfg.n_routed_experts <= 512) and (self.cfg.num_experts_per_tok <= 16) and
             (hq_max * dh_max <= 4096) and
@@ -5894,6 +6382,10 @@ pub const Inkling2Engine = struct {
         const pre_loop_h: *anyopaque = cur_h;
         const pre_loop_blocks: *anyopaque = cur_blocks;
         const pre_loop_n_blocks = cur_n_blocks;
+        // DSpark Tap #0 (visit 5 = right after Prelude, before Loop Core pass 0)
+        if (self.active_spec_hooks) |sh| {
+            try sh.dspark.captureTapF32(pre_loop_h, sh.taps_gpu, T, 0, self.compute_stream);
+        }
 
         // LoopCD amateur capture buffers
         const amateur_h = if (use_loopcd) try self.arena.alloc(td_f32) else null;
@@ -5946,6 +6438,12 @@ pub const Inkling2Engine = struct {
             var cl: u32 = 0;
             while (cl < core_len) : (cl += 1) {
                 const phys_l = core_start + cl;
+                // DSpark Tap #1 (visit 23 = before pass_idx=1, cl=6: 5 + 12 + 6 = 23)
+                if (self.active_spec_hooks) |sh| {
+                    if (pass_idx == 1 and cl == 6) {
+                        try sh.dspark.captureTapF32(cur_h, sh.taps_gpu, T, 1, self.compute_stream);
+                    }
+                }
                 var maybe_msgs: ?*const anyopaque = null;
                 var pre_attn_res: ?*const anyopaque = null;
                 if (pass_idx > 0) {
@@ -6022,6 +6520,11 @@ pub const Inkling2Engine = struct {
                     work_blocks_1 = old_prev_b;
                 }
             }
+        }
+
+        // DSpark Tap #2 (visit 41 = right after Loop Core ends, before Coda)
+        if (self.active_spec_hooks) |sh| {
+            try sh.dspark.captureTapF32(cur_h, sh.taps_gpu, T, 2, self.compute_stream);
         }
 
         // 3. Branch B: LoopCD-Hidden extrapolates BOTH `(B_last, h)` in-place before Coda (0% extra FLOPs!)
@@ -6110,15 +6613,35 @@ pub const Inkling2Engine = struct {
         }
 
         // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
+        const cap = self.cfg.final_logit_softcapping;
         const last_norm_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
         const logits_gpu = try self.arena.alloc(@as(usize, V) * @sizeOf(f32));
-        if (T == 1 and D <= 4096 and cur_n_blocks + 1 <= 16) {
+        if (T == 1 and D <= 4096 and cur_n_blocks + 1 <= 16 and (self.active_spec_hooks == null or readonly_cache)) {
             try self.helpers.blockAttnResT1(
                 cur_blocks, cur_h, self.weights.final_query_f32, null,
                 self.weights.final_norm_w, null, null,
                 last_norm_bf16, null, null,
                 cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream,
             );
+        } else if (self.active_spec_hooks != null and !readonly_cache) {
+            const sh = self.active_spec_hooks.?;
+            const final_res_f32 = try self.arena.alloc(td_f32);
+            const final_res_bf16 = try self.arena.alloc(@as(usize, T) * D * @sizeOf(u16));
+            const final_norm_all_bf16 = try self.arena.alloc(@as(usize, T) * D * @sizeOf(u16));
+            try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+            try self.moe.fp32ToBf16(final_res_f32, final_res_bf16, @as(usize, T) * D, self.compute_stream);
+            try self.attn.rmsNormFwd(final_res_bf16, self.weights.final_norm_w, null, final_norm_all_bf16, null, T, D, self.cfg.rms_norm_eps, self.compute_stream);
+            // DSpark Tap #3 (visit 48 = post final BlockAttnRes + final RMSNorm!)
+            try sh.dspark.captureTapBf16(final_norm_all_bf16, sh.taps_gpu, T, 3, self.compute_stream);
+            if (sh.verify_picks_out) |vp| {
+                // Batched T<=8 LM head GEMM + GPU greedy + exact softcap30 logprob (0 [T,V] D2H copy!)
+                const all_logits_f32 = try self.arena.alloc(@as(usize, T) * V * @sizeOf(f32));
+                try self.blas.gemmBf16ToF32(T, V, D, 1.0, final_norm_all_bf16, false, self.weights.lm_head_w, true, 0.0, all_logits_f32, self.compute_stream);
+                vp.* = try sh.dspark.verifyGreedyBatch(all_logits_f32, T, V, cap, self.compute_stream);
+                return;
+            }
+            const last_row = rocm.hip.constPtrAdd(final_norm_all_bf16, @as(usize, T - 1) * D * @sizeOf(u16));
+            try self.hip_ctx.memcpyAsync(last_norm_bf16, last_row, @as(usize, D) * @sizeOf(u16), .DeviceToDevice, self.compute_stream);
         } else {
             const final_res_f32 = try self.arena.alloc(td_f32);
             try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
@@ -6126,7 +6649,6 @@ pub const Inkling2Engine = struct {
             try self.helpers.rmsnormF32ToBf16T1(1, last_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
         }
 
-        const cap = self.cfg.final_logit_softcapping;
         if (D <= 4096) {
             // Custom 4-rows/warp Wave32 BF16 GEMV + fused softcap on GPU (bypasses slow M=1 hipBLASLt & CPU tanh!)
             try self.helpers.gemvLmHeadT1(last_norm_bf16, self.weights.lm_head_w, logits_gpu, V, D, cap, self.compute_stream);
@@ -6938,4 +7460,15 @@ pub fn applyLoopCDAndSample(
         .token = chosen,
         .logprob = logits_expert[chosen] * inv_temp - lse,
     };
+}
+
+fn isStopToken(tok: u32, eos_id: u32, stop_opt: ?u32, extras: []const u32) bool {
+    if (tok == eos_id) return true;
+    if (stop_opt) |st| {
+        if (tok == st) return true;
+    }
+    for (extras) |est| {
+        if (tok == est) return true;
+    }
+    return false;
 }

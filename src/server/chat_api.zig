@@ -351,6 +351,7 @@ fn parseToolCallJson(allocator: Allocator, json_body: []const u8, seq: usize) !?
 const GenOutput = struct {
     tokens: []u32,
     prompt_tokens_count: usize,
+    prompt_cache_hit_tokens: u32 = 0,
     decoded_raw: []u8,
     parsed: ParsedAssistantOutput,
     hit_stop_seq: ?[]const u8,
@@ -362,6 +363,461 @@ const GenOutput = struct {
         self.parsed.deinit(allocator);
     }
 };
+
+const ApiProtocol = enum { openai, anthropic };
+
+const LiveSseSink = struct {
+    allocator: Allocator,
+    tok: *const Tokenizer,
+    bw: *http.BodyWriter,
+    protocol: ApiProtocol,
+    model_name: []const u8,
+    block_kind: enum { none, thinking, text, tool } = .none,
+    anth_started: bool = false,
+    anth_block_open: bool = false,
+    anth_block_idx: usize = 0,
+    oai_sent_role: bool = false,
+    tool_seq: usize = 0,
+    tool_json_buf: std.ArrayList(u8) = .empty,
+    tool_stream_active: bool = false,
+    tool_stream_done: bool = false,
+    tool_stream_idx: usize = 0,
+    tool_args_depth: i32 = 0,
+    tool_args_in_str: bool = false,
+    tool_args_esc: bool = false,
+    tool_stream_pos: usize = 0,
+    prompt_tokens_count: usize = 0,
+    live_cache_hit: u32 = 0,
+    failed: bool = false,
+
+    fn init(
+        allocator: Allocator,
+        tok: *const Tokenizer,
+        bw: *http.BodyWriter,
+        protocol: ApiProtocol,
+        model_name: []const u8,
+        prefill_suffix: []const u8,
+    ) LiveSseSink {
+        var s = LiveSseSink{
+            .allocator = allocator,
+            .tok = tok,
+            .bw = bw,
+            .protocol = protocol,
+            .model_name = model_name,
+        };
+        if (std.mem.endsWith(u8, prefill_suffix, "<|content_text|>")) {
+            s.block_kind = .text;
+        } else if (std.mem.endsWith(u8, prefill_suffix, "<|content_invoke_tool_json|>")) {
+            s.block_kind = .tool;
+        } else if (std.mem.endsWith(u8, prefill_suffix, "<|content_thinking|>")) {
+            s.block_kind = .thinking;
+        }
+        return s;
+    }
+
+    fn deinit(self: *LiveSseSink) void {
+        self.tool_json_buf.deinit(self.allocator);
+    }
+
+    fn writeFlush(self: *LiveSseSink, data: []const u8) void {
+        if (self.failed or data.len == 0) return;
+        self.bw.writer.writeAll(data) catch {
+            self.failed = true;
+            return;
+        };
+        self.bw.writer.flush() catch {
+            self.failed = true;
+            return;
+        };
+        self.bw.flush() catch {
+            self.failed = true;
+        };
+    }
+
+    fn closeAnthBlock(self: *LiveSseSink) void {
+        if (self.protocol != .anthropic or !self.anth_block_open) return;
+        var buf: [128]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.anth_block_idx}) catch return;
+        self.writeFlush(s);
+        self.anth_block_open = false;
+        self.anth_block_idx += 1;
+    }
+
+    fn ensureAnthMessageStart(self: *LiveSseSink, prompt_tokens: usize, cached_tokens: u32) void {
+        if (self.protocol != .anthropic or self.anth_started) return;
+        self.anth_started = true;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_inkling\",\"type\":\"message\",\"role\":\"assistant\",\"model\":") catch return;
+        appendJsonString(self.allocator, &out, self.model_name) catch return;
+        var ubuf: [160]u8 = undefined;
+        const us = std.fmt.bufPrint(&ubuf, ",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":0}}}}\n\n", .{ prompt_tokens, cached_tokens }) catch return;
+        out.appendSlice(self.allocator, us) catch return;
+        self.writeFlush(out.items);
+    }
+
+    fn emitTextOrThinkDelta(self: *LiveSseSink, is_thinking: bool, chunk: []const u8) void {
+        if (chunk.len == 0 or self.failed) return;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        if (self.protocol == .openai) {
+            out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
+            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{") catch return;
+            if (!self.oai_sent_role) {
+                out.appendSlice(self.allocator, "\"role\":\"assistant\",") catch return;
+                self.oai_sent_role = true;
+            }
+            out.appendSlice(self.allocator, if (is_thinking) "\"reasoning_content\":" else "\"content\":") catch return;
+            appendJsonString(self.allocator, &out, chunk) catch return;
+            out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n") catch return;
+            self.writeFlush(out.items);
+        } else {
+            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
+            if (!self.anth_block_open) {
+                var bbuf: [160]u8 = undefined;
+                const bs = if (is_thinking)
+                    std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n", .{self.anth_block_idx}) catch return
+                else
+                    std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{self.anth_block_idx}) catch return;
+                out.appendSlice(self.allocator, bs) catch return;
+                self.anth_block_open = true;
+            }
+            var dbuf: [128]u8 = undefined;
+            const ds = if (is_thinking)
+                std.fmt.bufPrint(&dbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":", .{self.anth_block_idx}) catch return
+            else
+                std.fmt.bufPrint(&dbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"text_delta\",\"text\":", .{self.anth_block_idx}) catch return;
+            out.appendSlice(self.allocator, ds) catch return;
+            appendJsonString(self.allocator, &out, chunk) catch return;
+            out.appendSlice(self.allocator, "}}\n\n") catch return;
+            self.writeFlush(out.items);
+        }
+    }
+
+    fn emitToolArgsDelta(self: *LiveSseSink, args_chunk: []const u8) void {
+        if (args_chunk.len == 0 or self.failed) return;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        if (self.protocol == .openai) {
+            out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
+            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            var ibuf: [256]u8 = undefined;
+            const is = std.fmt.bufPrint(&ibuf, ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{self.tool_stream_idx}) catch return;
+            out.appendSlice(self.allocator, is) catch return;
+            appendJsonString(self.allocator, &out, args_chunk) catch return;
+            out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n") catch return;
+            self.writeFlush(out.items);
+        } else {
+            var bbuf: [256]u8 = undefined;
+            const ds = std.fmt.bufPrint(&bbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{self.anth_block_idx}) catch return;
+            out.appendSlice(self.allocator, ds) catch return;
+            appendJsonString(self.allocator, &out, args_chunk) catch return;
+            out.appendSlice(self.allocator, "}}\n\n") catch return;
+            self.writeFlush(out.items);
+        }
+    }
+
+    fn processToolStreamArgs(self: *LiveSseSink) void {
+        if (!self.tool_stream_active or self.tool_stream_done) return;
+        const buf = self.tool_json_buf.items;
+        if (self.tool_stream_pos >= buf.len) return;
+        const start = self.tool_stream_pos;
+        var end = start;
+        while (end < buf.len) : (end += 1) {
+            const c = buf[end];
+            if (self.tool_args_in_str) {
+                if (self.tool_args_esc) {
+                    self.tool_args_esc = false;
+                } else if (c == '\\') {
+                    self.tool_args_esc = true;
+                } else if (c == '"') {
+                    self.tool_args_in_str = false;
+                }
+            } else {
+                if (c == '"') {
+                    self.tool_args_in_str = true;
+                } else if (c == '{') {
+                    self.tool_args_depth += 1;
+                } else if (c == '}') {
+                    self.tool_args_depth -= 1;
+                    if (self.tool_args_depth <= 0) {
+                        end += 1;
+                        self.tool_stream_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.tool_stream_pos = end;
+        if (end > start) {
+            self.emitToolArgsDelta(buf[start..end]);
+        }
+        if (self.tool_stream_done and self.protocol == .anthropic) {
+            self.closeAnthBlock();
+        }
+    }
+
+    fn tryStartToolStream(self: *LiveSseSink) void {
+        if (self.tool_stream_active or self.tool_stream_done) return;
+        const buf = self.tool_json_buf.items;
+        // Detect `{"name":"<fn>","args":{...` (tolerating optional whitespace)
+        const name_key = std.mem.indexOf(u8, buf, "\"name\"") orelse return;
+        const args_key = std.mem.indexOfPos(u8, buf, name_key + 6, "\"args\"") orelse return;
+        // Extract tool name between quotes after `"name"`
+        var p = name_key + 6;
+        while (p < args_key and (buf[p] == ' ' or buf[p] == '\t' or buf[p] == '\r' or buf[p] == '\n' or buf[p] == ':')) : (p += 1) {}
+        if (p >= args_key or buf[p] != '"') return;
+        const nm_start = p + 1;
+        var nm_end = nm_start;
+        while (nm_end < args_key and buf[nm_end] != '"') : (nm_end += 1) {
+            if (buf[nm_end] == '\\') nm_end += 1;
+        }
+        if (nm_end >= args_key or nm_end <= nm_start) return;
+        const fn_name = buf[nm_start..nm_end];
+
+        // Wait until the opening `{` of `args` has arrived
+        var q = args_key + 6;
+        while (q < buf.len and (buf[q] == ' ' or buf[q] == '\t' or buf[q] == '\r' or buf[q] == '\n' or buf[q] == ':')) : (q += 1) {}
+        if (q >= buf.len or buf[q] != '{') return;
+
+        // Emit header immediately!
+        const idx = self.tool_seq;
+        self.tool_seq += 1;
+        self.tool_stream_active = true;
+        self.tool_stream_done = false;
+        self.tool_stream_idx = idx;
+        self.tool_args_depth = 0;
+        self.tool_args_in_str = false;
+        self.tool_args_esc = false;
+        self.tool_stream_pos = q;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        if (self.protocol == .openai) {
+            out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
+            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{") catch return;
+            if (!self.oai_sent_role) {
+                out.appendSlice(self.allocator, "\"role\":\"assistant\",") catch return;
+                self.oai_sent_role = true;
+            }
+            var ibuf: [256]u8 = undefined;
+            const is = std.fmt.bufPrint(&ibuf, "\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}\",\"type\":\"function\",\"function\":{{\"name\":", .{ idx, idx + 1 }) catch return;
+            out.appendSlice(self.allocator, is) catch return;
+            appendJsonString(self.allocator, &out, fn_name) catch return;
+            out.appendSlice(self.allocator, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n") catch return;
+            self.writeFlush(out.items);
+        } else {
+            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
+            self.closeAnthBlock();
+            var bbuf: [256]u8 = undefined;
+            const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, idx + 1 }) catch return;
+            out.appendSlice(self.allocator, bs) catch return;
+            appendJsonString(self.allocator, &out, fn_name) catch return;
+            out.appendSlice(self.allocator, ",\"input\":{}}}\n\n") catch return;
+            self.anth_block_open = true;
+            self.writeFlush(out.items);
+        }
+        self.processToolStreamArgs();
+    }
+
+    fn flushBufferedToolCall(self: *LiveSseSink) void {
+        if (self.tool_stream_active) {
+            self.processToolStreamArgs();
+            self.tool_stream_active = false;
+            self.tool_stream_done = false;
+            self.tool_json_buf.clearRetainingCapacity();
+            self.closeAnthBlock();
+            return;
+        }
+        if (self.tool_json_buf.items.len == 0 or self.failed) return;
+        const body = std.mem.trim(u8, self.tool_json_buf.items, " \t\r\n");
+        defer self.tool_json_buf.clearRetainingCapacity();
+
+        const tc_opt = parseToolCallJson(self.allocator, body, self.tool_seq + 1) catch return;
+        if (tc_opt == null) return;
+        var tc = tc_opt.?;
+        defer tc.deinit(self.allocator);
+        const idx = self.tool_seq;
+        self.tool_seq += 1;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        if (self.protocol == .openai) {
+            out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
+            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{") catch return;
+            if (!self.oai_sent_role) {
+                out.appendSlice(self.allocator, "\"role\":\"assistant\",") catch return;
+                self.oai_sent_role = true;
+            }
+            var ibuf: [48]u8 = undefined;
+            const is = std.fmt.bufPrint(&ibuf, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{idx}) catch return;
+            out.appendSlice(self.allocator, is) catch return;
+            appendJsonString(self.allocator, &out, tc.id) catch return;
+            out.appendSlice(self.allocator, ",\"type\":\"function\",\"function\":{\"name\":") catch return;
+            appendJsonString(self.allocator, &out, tc.name) catch return;
+            out.appendSlice(self.allocator, ",\"arguments\":") catch return;
+            appendJsonString(self.allocator, &out, tc.args_json) catch return;
+            out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n") catch return;
+            self.writeFlush(out.items);
+        } else {
+            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
+            self.closeAnthBlock();
+            var bbuf: [160]u8 = undefined;
+            const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, idx + 1 }) catch return;
+            out.appendSlice(self.allocator, bs) catch return;
+            appendJsonString(self.allocator, &out, tc.name) catch return;
+            out.appendSlice(self.allocator, ",\"input\":{}}}\n\n") catch return;
+            const ds = std.fmt.bufPrint(&bbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{self.anth_block_idx}) catch return;
+            out.appendSlice(self.allocator, ds) catch return;
+            appendJsonString(self.allocator, &out, tc.args_json) catch return;
+            out.appendSlice(self.allocator, "}}\n\n") catch return;
+            const es = std.fmt.bufPrint(&bbuf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.anth_block_idx}) catch return;
+            out.appendSlice(self.allocator, es) catch return;
+            self.anth_block_idx += 1;
+            self.writeFlush(out.items);
+        }
+    }
+
+    fn onTokenCallback(ctx: *anyopaque, tid: u32) void {
+        const self: *LiveSseSink = @ptrCast(@alignCast(ctx));
+        if (self.failed) return;
+
+        if (self.tok.id_model_end_sampling != null and tid == self.tok.id_model_end_sampling.?) {
+            if (self.block_kind == .tool) self.flushBufferedToolCall();
+            self.closeAnthBlock();
+            self.block_kind = .none;
+            return;
+        }
+        if (self.tok.id_endoftext != null and tid == self.tok.id_endoftext.?) {
+            if (self.block_kind == .tool) self.flushBufferedToolCall();
+            self.closeAnthBlock();
+            self.block_kind = .none;
+            return;
+        }
+        if (self.tok.id_message_model != null and tid == self.tok.id_message_model.?) return;
+        if (self.tok.id_content_thinking != null and tid == self.tok.id_content_thinking.?) {
+            self.closeAnthBlock();
+            self.block_kind = .thinking;
+            return;
+        }
+        if (self.tok.id_content_text != null and tid == self.tok.id_content_text.?) {
+            self.closeAnthBlock();
+            self.block_kind = .text;
+            return;
+        }
+        if (self.tok.id_content_invoke_tool_json != null and tid == self.tok.id_content_invoke_tool_json.?) {
+            self.closeAnthBlock();
+            self.tool_json_buf.clearRetainingCapacity();
+            self.tool_stream_active = false;
+            self.tool_stream_done = false;
+            self.block_kind = .tool;
+            return;
+        }
+        if (self.tok.id_end_message != null and tid == self.tok.id_end_message.?) {
+            if (self.block_kind == .tool) self.flushBufferedToolCall();
+            self.closeAnthBlock();
+            self.block_kind = .none;
+            return;
+        }
+        if (self.tok.special_by_id.contains(tid)) return;
+
+        if (tid < self.tok.id_to_bytes.len) {
+            const bytes = self.tok.id_to_bytes[tid];
+            if (bytes.len == 0) return;
+            switch (self.block_kind) {
+                .thinking => self.emitTextOrThinkDelta(true, bytes),
+                .text, .none => self.emitTextOrThinkDelta(false, bytes),
+                .tool => {
+                    self.tool_json_buf.appendSlice(self.allocator, bytes) catch {};
+                    if (!self.tool_stream_active) {
+                        self.tryStartToolStream();
+                    } else {
+                        self.processToolStreamArgs();
+                    }
+                },
+            }
+        }
+    }
+
+    fn finish(self: *LiveSseSink, gen: *const GenOutput, finish_reason: []const u8) void {
+        if (self.block_kind == .tool and self.tool_json_buf.items.len > 0) {
+            self.flushBufferedToolCall();
+        }
+        self.closeAnthBlock();
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        if (self.protocol == .openai) {
+            out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
+            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":") catch return;
+            appendJsonString(self.allocator, &out, finish_reason) catch return;
+            var ubuf: [224]u8 = undefined;
+            const us = std.fmt.bufPrint(&ubuf, "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n", .{
+                gen.prompt_tokens_count,
+                gen.tokens.len,
+                gen.prompt_tokens_count + gen.tokens.len,
+                gen.prompt_cache_hit_tokens,
+            }) catch return;
+            out.appendSlice(self.allocator, us) catch return;
+            self.writeFlush(out.items);
+        } else {
+            if (!self.anth_started) self.ensureAnthMessageStart(gen.prompt_tokens_count, gen.prompt_cache_hit_tokens);
+            out.appendSlice(self.allocator, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":") catch return;
+            appendJsonString(self.allocator, &out, finish_reason) catch return;
+            var ubuf: [192]u8 = undefined;
+            const us = std.fmt.bufPrint(&ubuf, ",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{
+                gen.prompt_tokens_count,
+                gen.prompt_cache_hit_tokens,
+                gen.tokens.len,
+            }) catch return;
+            out.appendSlice(self.allocator, us) catch return;
+            self.writeFlush(out.items);
+        }
+    }
+};
+
+/// Fast check used by `http.zig` to route `stream: true` OpenAI/Anthropic requests
+/// through live token-by-token chunked SSE streaming instead of full-response buffering.
+pub fn wantsLiveStream(raw_target: []const u8, body: []const u8) bool {
+    const path = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    if (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/v1/messages")) return false;
+    // Quick substring check before JSON parsing
+    if (std.mem.indexOf(u8, body, "\"stream\"") == null) return false;
+    return std.mem.indexOf(u8, body, "\"stream\":true") != null or std.mem.indexOf(u8, body, "\"stream\": true") != null;
+}
+
+pub fn handleStreamingHttpRequest(
+    allocator: Allocator,
+    scheduler: *Scheduler,
+    raw_target: []const u8,
+    body: []const u8,
+    req: *http.Server.Request,
+    keep_alive: bool,
+) !void {
+    const path = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    var sse_buf: [8192]u8 = undefined;
+    var bw = try req.respondStreaming(&sse_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .keep_alive = keep_alive,
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "text/event-stream" },
+                .{ .name = "cache-control", .value = "no-cache" },
+                .{ .name = "x-tinker-engine", .value = "inkling-tinker-zig" },
+            },
+        },
+    });
+    if (std.mem.eql(u8, path, "/v1/chat/completions")) {
+        _ = try handleOpenAiChatCompletionsEx(allocator, scheduler, body, &bw);
+    } else {
+        _ = try handleAnthropicMessagesEx(allocator, scheduler, body, &bw);
+    }
+    try bw.end();
+}
 
 fn runChatGeneration(
     allocator: Allocator,
@@ -378,20 +834,21 @@ fn runChatGeneration(
     grammar_spec: ?[]const u8,
     grammar_trigger_tok: ?u32,
     stop_strings: []const []const u8,
+    live_sink: ?*LiveSseSink,
 ) !GenOutput {
     const prompt_ids = try tok.encode(allocator, prompt_text);
     errdefer allocator.free(prompt_ids);
     const prompt_len = prompt_ids.len;
+    if (live_sink) |ls| {
+        ls.prompt_tokens_count = prompt_len;
+        ls.live_cache_hit = 0;
+    }
 
     // Collect Inkling stop token IDs
     var stop_ids: std.ArrayList(u32) = .empty;
     errdefer stop_ids.deinit(allocator);
     if (tok.id_model_end_sampling) |id| try stop_ids.append(allocator, id);
     if (tok.id_endoftext) |id| try stop_ids.append(allocator, id);
-    // When constraining directly (no trigger token, e.g. prefilled `<|content_invoke_tool_json|>`
-    // or direct `<|content_text|>`), allow `<|end_message|>` to terminate the constrained block cleanly.
-    // When `grammar_trigger_tok != null` (thinking enabled before `<|content_text|>`), do NOT stop on
-    // `<|end_message|>` because `<|end_message|>` ends the thinking block before `<|content_text|>` starts!
     if (grammar_kind != .none and grammar_trigger_tok == null) {
         if (tok.id_end_message) |id| try stop_ids.append(allocator, id);
     }
@@ -409,6 +866,10 @@ fn runChatGeneration(
         .grammar_kind = grammar_kind,
         .grammar_spec = if (grammar_spec) |gs| try allocator.dupe(u8, gs) else null,
         .grammar_trigger_token = grammar_trigger_tok,
+        .on_token = if (live_sink != null) LiveSseSink.onTokenCallback else null,
+        .on_token_ctx = if (live_sink) |ls| @ptrCast(ls) else null,
+        .prefill_cache_hit_out = if (live_sink) |ls| &ls.live_cache_hit else null,
+        .enable_prefix_cache = true,
     };
 
     const req_id = try scheduler.submitJob(.{ .sample = req }, null);
@@ -434,7 +895,11 @@ fn runChatGeneration(
 
     var gen_toks: std.ArrayList(u32) = .empty;
     errdefer gen_toks.deinit(allocator);
+    var cache_hit_toks: u32 = 0;
     if (parsed_resp.value == .object) {
+        if (types.getJsonInt(parsed_resp.value.object, "prompt_cache_hit_tokens")) |ch| {
+            if (ch > 0) cache_hit_toks = @intCast(ch);
+        }
         if (parsed_resp.value.object.get("sequences")) |sv| {
             if (sv == .array and sv.array.items.len > 0 and sv.array.items[0] == .object) {
                 if (sv.array.items[0].object.get("tokens")) |tv| {
@@ -463,6 +928,7 @@ fn runChatGeneration(
     return .{
         .tokens = owned_toks,
         .prompt_tokens_count = prompt_len,
+        .prompt_cache_hit_tokens = cache_hit_toks,
         .decoded_raw = decoded_raw,
         .parsed = parsed_out.parsed,
         .hit_stop_seq = parsed_out.hit_stop_seq,
@@ -488,6 +954,15 @@ pub fn handleOpenAiModels(allocator: Allocator, scheduler: *Scheduler) !RouteRes
 }
 
 pub fn handleOpenAiChatCompletions(allocator: Allocator, scheduler: *Scheduler, body: []const u8) !RouteResponse {
+    return handleOpenAiChatCompletionsEx(allocator, scheduler, body, null);
+}
+
+fn handleOpenAiChatCompletionsEx(
+    allocator: Allocator,
+    scheduler: *Scheduler,
+    body: []const u8,
+    live_bw: ?*http.BodyWriter,
+) !RouteResponse {
     const tok = scheduler.config.tokenizer orelse
         return errorJson(allocator, .service_unavailable, "tokenizer not initialized on server");
 
@@ -774,6 +1249,12 @@ pub fn handleOpenAiChatCompletions(allocator: Allocator, scheduler: *Scheduler, 
         }
     }
 
+    var live_sink_opt: ?LiveSseSink = if (live_bw) |bw|
+        LiveSseSink.init(allocator, tok, bw, .openai, model_name, prefill_suffix)
+    else
+        null;
+    defer if (live_sink_opt) |*ls| ls.deinit();
+
     var gen = try runChatGeneration(
         allocator,
         scheduler,
@@ -789,6 +1270,7 @@ pub fn handleOpenAiChatCompletions(allocator: Allocator, scheduler: *Scheduler, 
         grammar_spec_owned,
         grammar_trigger,
         stop_list.items,
+        if (live_sink_opt) |*ls| ls else null,
     );
     defer gen.deinit(allocator);
 
@@ -798,6 +1280,11 @@ pub fn handleOpenAiChatCompletions(allocator: Allocator, scheduler: *Scheduler, 
         "length"
     else
         "stop";
+
+    if (live_sink_opt) |*ls| {
+        ls.finish(&gen, finish_reason);
+        return .{ .status = .ok, .body = try allocator.alloc(u8, 0), .content_type = "text/event-stream" };
+    }
 
     if (stream) {
         return formatOpenAiSse(allocator, model_name, &gen, finish_reason);
@@ -836,11 +1323,12 @@ pub fn handleOpenAiChatCompletions(allocator: Allocator, scheduler: *Scheduler, 
     }
     try resp_buf.appendSlice(allocator, "},\"finish_reason\":");
     try appendJsonString(allocator, &resp_buf, finish_reason);
-    var usage_buf: [128]u8 = undefined;
-    const usage_s = try std.fmt.bufPrint(&usage_buf, "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
+    var usage_buf: [224]u8 = undefined;
+    const usage_s = try std.fmt.bufPrint(&usage_buf, "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}", .{
         gen.prompt_tokens_count,
         gen.tokens.len,
         gen.prompt_tokens_count + gen.tokens.len,
+        gen.prompt_cache_hit_tokens,
     });
     try resp_buf.appendSlice(allocator, usage_s);
 
@@ -908,6 +1396,15 @@ fn formatOpenAiSse(
 // ============================================================================
 
 pub fn handleAnthropicMessages(allocator: Allocator, scheduler: *Scheduler, body: []const u8) !RouteResponse {
+    return handleAnthropicMessagesEx(allocator, scheduler, body, null);
+}
+
+fn handleAnthropicMessagesEx(
+    allocator: Allocator,
+    scheduler: *Scheduler,
+    body: []const u8,
+    live_bw: ?*http.BodyWriter,
+) !RouteResponse {
     const tok = scheduler.config.tokenizer orelse
         return anthropicError(allocator, .service_unavailable, "api_error", "tokenizer not initialized on server");
 
@@ -1170,6 +1667,12 @@ pub fn handleAnthropicMessages(allocator: Allocator, scheduler: *Scheduler, body
         }
     }
 
+    var live_sink_opt: ?LiveSseSink = if (live_bw) |bw|
+        LiveSseSink.init(allocator, tok, bw, .anthropic, model_name, prefill_suffix)
+    else
+        null;
+    defer if (live_sink_opt) |*ls| ls.deinit();
+
     var gen = try runChatGeneration(
         allocator,
         scheduler,
@@ -1185,6 +1688,7 @@ pub fn handleAnthropicMessages(allocator: Allocator, scheduler: *Scheduler, body
         grammar_spec_owned,
         grammar_trigger,
         stop_list.items,
+        if (live_sink_opt) |*ls| ls else null,
     );
     defer gen.deinit(allocator);
 
@@ -1196,6 +1700,11 @@ pub fn handleAnthropicMessages(allocator: Allocator, scheduler: *Scheduler, body
         "max_tokens"
     else
         "end_turn";
+
+    if (live_sink_opt) |*ls| {
+        ls.finish(&gen, stop_reason);
+        return .{ .status = .ok, .body = try allocator.alloc(u8, 0), .content_type = "text/event-stream" };
+    }
 
     if (stream) {
         return formatAnthropicSse(allocator, model_name, &gen, stop_reason);
@@ -1247,9 +1756,10 @@ pub fn handleAnthropicMessages(allocator: Allocator, scheduler: *Scheduler, body
     } else {
         try resp_buf.appendSlice(allocator, "null");
     }
-    var ubuf: [128]u8 = undefined;
-    const us = try std.fmt.bufPrint(&ubuf, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}", .{
+    var ubuf: [192]u8 = undefined;
+    const us = try std.fmt.bufPrint(&ubuf, ",\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}}}", .{
         gen.prompt_tokens_count,
+        gen.prompt_cache_hit_tokens,
         gen.tokens.len,
     });
     try resp_buf.appendSlice(allocator, us);
