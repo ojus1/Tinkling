@@ -1501,8 +1501,8 @@ const HelperKernels = struct {
         M_vdyn: u32,
         stream: rocm.hip.hipStream_t,
     ) !void {
-        const gx: u32 = ((M_q + 7) / 8) + ((M_gate + 7) / 8) + ((M_r + 7) / 8) + ((M_sink + 7) / 8) +
-            ((M_k + 7) / 8) + ((M_v + 7) / 8) + ((M_kdyn + 7) / 8) + ((M_vdyn + 7) / 8);
+        const gx: u32 = ((M_q + 15) / 16) + ((M_gate + 15) / 16) + ((M_r + 15) / 16) + ((M_sink + 15) / 16) +
+            ((M_k + 15) / 16) + ((M_v + 15) / 16) + ((M_kdyn + 15) / 16) + ((M_vdyn + 15) / 16);
         if (B == 0 or gx == 0) return;
         var p_xq = x_q;
         var p_xk = x_k;
@@ -1609,7 +1609,7 @@ const HelperKernels = struct {
             @ptrCast(&p_x), @ptrCast(&p_w), @ptrCast(&p_o), @ptrCast(&a_b),
             @ptrCast(&a_v), @ptrCast(&a_d), @ptrCast(&a_sc),
         };
-        const gx: u32 = (V + 7) / 8;
+        const gx: u32 = (V + 15) / 16;
         const smem: u32 = B * D * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
@@ -2840,6 +2840,7 @@ const VerifyGraphKey = struct {
     arena_base: usize,
     taps_gpu: usize,
     trace_blob_gpu: usize,
+    sconv_descs_gpu: usize,
     verify_t: u32,
     passes: u32,
     pinned_prefix_len: u32,
@@ -6119,7 +6120,30 @@ pub const Inkling2Engine = struct {
                 verify_toks[0] = last_pick.token;
                 for (0..verify_gamma) |k| verify_toks[k + 1] = draft_7[k];
 
-                try ds.savePreStepRollbackState(kv_cache, pos0, verify_t, self.compute_stream);
+                try ds.ensureRollbackBuffers(kv_cache);
+                // SWA ring backup is only needed once we wrap past sliding_window_size;
+                // ShortConv state snapshot (`dspark_sconv_save_all`) runs inline as Node 0 inside the verify HIP Graph!
+                if (pos0 + verify_t > ds.cfg.sliding_window_size) {
+                    for (ds.swa_bak_slots) |sb| {
+                        const slot = &kv_cache.kv_slots[sb.slot_idx];
+                        var a0 = slot.k_gpu.?;
+                        var a1 = slot.v_gpu.?;
+                        var a2 = sb.k_bak;
+                        var a3 = sb.v_bak;
+                        var a4 = pos0;
+                        var a5: u32 = 0;
+                        var a6 = verify_t;
+                        var a7 = slot.capacity;
+                        var a8 = sb.stride;
+                        var a9: u32 = 0;
+                        var swa_params = [_]?*anyopaque{
+                            @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4),
+                            @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9),
+                        };
+                        const total = @as(u64, verify_t) * sb.stride;
+                        try self.hip_ctx.launchKernel(ds.fn_swa_ring_backup_restore, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, self.compute_stream, &swa_params);
+                    }
+                }
 
                 var verify_picks: [8]dspark_mod.VerifyPick = undefined;
                 var vhooks = SpecVerifyHooks{
@@ -6750,6 +6774,7 @@ pub const Inkling2Engine = struct {
                 .arena_base = @intFromPtr(self.arena.base),
                 .taps_gpu = @intFromPtr(sh.taps_gpu),
                 .trace_blob_gpu = @intFromPtr(sh.dspark.trace_blob_gpu),
+                .sconv_descs_gpu = @intFromPtr(sh.dspark.sconv_descs_gpu),
                 .verify_t = T,
                 .passes = passes,
                 .pinned_prefix_len = pinned_prefix_len,
@@ -6812,6 +6837,15 @@ pub const Inkling2Engine = struct {
 
         var cur_h = try self.arena.alloc(td_f32);
         var next_h = try self.arena.alloc(td_f32);
+        // Inline DSpark pre-step ShortConv snapshot inside the captured verify HIP Graph (or fallback stream)
+        if (self.active_spec_hooks) |sh| {
+            if (sh.record_sconv_trace and sh.dspark.sconv_descs_gpu != null) {
+                var d_ptr: *const anyopaque = sh.dspark.sconv_descs_gpu.?;
+                var n_v = sh.dspark.sconv_descs_count;
+                var p_save = [_]?*anyopaque{ @ptrCast(&d_ptr), @ptrCast(&n_v) };
+                try self.hip_ctx.launchKernel(sh.dspark.fn_sconv_save_all, .{ 4, n_v, 1 }, .{ 256, 1, 1 }, 0, self.compute_stream, &p_save);
+            }
+        }
         try self.moe.bf16ToFp32(hidden_bf16, cur_h, @as(usize, T) * D, self.compute_stream);
 
         var cur_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
