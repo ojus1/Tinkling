@@ -138,7 +138,9 @@ pub const PrefixKvCache = struct {
     handoff_cursor: u32 = 0,
     event_pool: std.ArrayList(hip.hipEvent_t) = .empty,
     last_copy_event: hip.hipEvent_t = null,
+    last_conv_event: hip.hipEvent_t = null,
     last_copy_min_swa_cap: u32 = 0,
+    conv_copy_pending: bool = false,
 
     pub fn init(allocator: Allocator, hip_ctx: *const hip.Hip, cfg: Config) !PrefixKvCache {
         const sd = if (cfg.spill_dir) |d| try allocator.dupe(u8, d) else null;
@@ -154,6 +156,7 @@ pub const PrefixKvCache = struct {
 
         cache.copy_stream = hip_ctx.streamCreate(hip.hipStreamNonBlocking) catch null;
         cache.last_copy_event = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
+        cache.last_conv_event = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
         for (&cache.handoff_events) |*ev| {
             ev.* = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
         }
@@ -204,6 +207,10 @@ pub const PrefixKvCache = struct {
             self.hip_ctx.eventDestroy(self.last_copy_event) catch {};
             self.last_copy_event = null;
         }
+        if (self.last_conv_event != null) {
+            self.hip_ctx.eventDestroy(self.last_conv_event) catch {};
+            self.last_conv_event = null;
+        }
         if (self.copy_stream != null) {
             self.hip_ctx.streamDestroy(self.copy_stream) catch {};
             self.copy_stream = null;
@@ -220,6 +227,7 @@ pub const PrefixKvCache = struct {
         if (self.last_copy_event != null) {
             self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
         }
+        self.conv_copy_pending = false;
         self.tier0_valid = false;
         self.tier0_tokens.clearRetainingCapacity();
     }
@@ -301,15 +309,23 @@ pub const PrefixKvCache = struct {
     ) !u32 {
         switch (lookup.tier) {
             .miss => {
+                self.conv_copy_pending = false;
                 self.stats.misses += 1;
                 return 0;
             },
             .tier0_vram => {
+                // Non-blocking GPU-side barrier: ensures prior turn's async ShortConv D2H (~3.8 MiB on SDMA copy_stream)
+                // completed before compute_stream overwrites conv_slots (0 CPU stall; typically already done during HTTP RTT!).
+                if (self.conv_copy_pending and self.last_conv_event != null) {
+                    try self.hip_ctx.streamWaitEvent(stream, self.last_conv_event, 0);
+                    self.conv_copy_pending = false;
+                }
                 kv_cache.seq_len = lookup.hit_tokens;
                 self.stats.tier0_hits += 1;
                 return lookup.hit_tokens;
             },
             .tier1_ddr4, .tier2_ssd => {
+                self.conv_copy_pending = false;
                 const idx = lookup.entry_idx orelse return 0;
                 if (idx >= self.entries.items.len) return 0;
 
@@ -447,23 +463,11 @@ pub const PrefixKvCache = struct {
 
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
 
-        // 1. Copy tiny ShortConv states (~3.8 MiB) in-order on `stream` before the next turn overwrites them,
-        //    guaranteeing ZERO `streamWaitEvent` stall on subsequent Tier-0 VRAM multi-turn hits!
-        var conv_off: usize = kv_total_bytes;
-        for (kv_cache.conv_slots) |c| {
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.k_state, c.kv_state_bytes, .DeviceToHost, stream);
-            conv_off += c.kv_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.v_state, c.kv_state_bytes, .DeviceToHost, stream);
-            conv_off += c.kv_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.attn_state, c.hidden_state_bytes, .DeviceToHost, stream);
-            conv_off += c.hidden_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.mlp_state, c.hidden_state_bytes, .DeviceToHost, stream);
-            conv_off += c.hidden_state_bytes;
-        }
-
-        // 2. Overlap bulk KV D2H (~12-20 MiB) on dedicated SDMA `copy_stream` whenever SWA ring has
-        //    ample headroom before wrapping!
-        var use_async_kv_stream = (self.copy_stream != null and self.last_copy_event != null and sync_ev != null);
+        // Offload BOTH ShortConv (~3.8 MiB, 192 transfers) and bulk KV (~12-20 MiB, 96 transfers) D2H
+        // onto dedicated SDMA `copy_stream` whenever SWA ring has headroom before wrapping, leaving
+        // ZERO PCIe D2H copies on `compute_stream`! `last_conv_event` guards ShortConv via GPU-side
+        // `streamWaitEvent` on subsequent Tier-0 hits while KV D2H overlaps with Turn-2 suffix prefill.
+        var use_async_kv_stream = (self.copy_stream != null and self.last_copy_event != null and self.last_conv_event != null and sync_ev != null);
         var min_swa_cap: u32 = std.math.maxInt(u32);
         if (use_async_kv_stream) {
             for (kv_cache.kv_slots) |slot| {
@@ -486,6 +490,26 @@ pub const PrefixKvCache = struct {
             break :blk self.copy_stream;
         } else stream;
 
+        // 1. Copy tiny ShortConv states (~3.8 MiB) FIRST on `kv_stream` and signal `last_conv_event`
+        var conv_off: usize = kv_total_bytes;
+        for (kv_cache.conv_slots) |c| {
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.k_state, c.kv_state_bytes, .DeviceToHost, kv_stream);
+            conv_off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.v_state, c.kv_state_bytes, .DeviceToHost, kv_stream);
+            conv_off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.attn_state, c.hidden_state_bytes, .DeviceToHost, kv_stream);
+            conv_off += c.hidden_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.mlp_state, c.hidden_state_bytes, .DeviceToHost, kv_stream);
+            conv_off += c.hidden_state_bytes;
+        }
+        if (use_async_kv_stream) {
+            try self.hip_ctx.eventRecord(self.last_conv_event, kv_stream);
+            self.conv_copy_pending = true;
+        } else {
+            self.conv_copy_pending = false;
+        }
+
+        // 2. Copy bulk KV tensors (~12-20 MiB) on `kv_stream` (overlaps with next turn's Tier-0 suffix prefill)
         var kv_off: usize = 0;
         for (kv_spans) |span| {
             const slot = &kv_cache.kv_slots[span.slot_idx];
