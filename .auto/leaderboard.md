@@ -20,3 +20,5 @@
 | 16 | 8 | **crash** | `2cee610` | — | — | — | — | — | — | — | — | round12-consolidated-audited: W8A16 DSpark + init pre-autotune + coalesced MoE/CE + T<48 TM6/TM8 cached TTFT (reverted B<=4 dedup ping-pong) |
 | 17 | 8 | **discard** | `2e331b4` | 154.01 | -0.40% | 1145 | 508 | 81.26 | 3.15 | 6.58s / 1867 | 20.46 | round12-consolidated-audited: W8A16 DSpark + init pre-autotune + coalesced MoE/CE + T<48 TM6/TM8 cached TTFT (reverted B<=4 dedup ping-pong) |
 | 18 | 8 | **keep** | `2e331b4` | 156.34 | +1.11% | 1145 | 511 | 81.12 | 3.15 | 6.56s / 1874 | 20.44 | round12-consolidated-audited-verify: confirm steady-state DSpark + GRPO G=4 508ms + cached TTFT 113ms |
+| 19 | 8 | **crash** | `45452bc` | — | — | — | — | — | — | — | — | round13-consolidated-merge: 64B-sector 2x-pipelined WMMA MoE fwd+bwd + Cauchy-Schwarz W8A16 DSpark |
+| 20 | 8 | **keep** | `45452bc` | 168.82 | +7.98% | 933 | 450 | 81.15 | 3.14 | 6.59s / 1864 | 20.46 | round13-consolidated-merge: 64B-sector 2x-pipelined WMMA MoE fwd+bwd + Cauchy-Schwarz W8A16 DSpark |
