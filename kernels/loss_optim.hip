@@ -11,11 +11,25 @@ typedef float f32x4 __attribute__((ext_vector_type(4)));
 
 #define LOG2E_F32 1.4426950408889634074f
 
-// Fast hardware exp2f-based tanh (< 2e-7 max error, ~4-5x faster than libm tanhf on gfx1100)
+// Native RDNA3 (gfx1100) single-instruction 1-ULP FP32 reciprocal
+__device__ __forceinline__ float fast_rcp_f32(float x) {
+    float out;
+    asm("v_rcp_f32 %0, %1" : "=v"(out) : "v"(x));
+    return out;
+}
+
+// Fast hardware exp2f + v_rcp_f32 tanh (< 3e-7 max error on gfx1100)
 __device__ __forceinline__ float fast_tanh_f32(float x) {
     const float ax = fabsf(x);
     const float e = exp2f(-2.8853900817779268147f * ax);
-    const float t = (1.0f - e) / (1.0f + e);
+    const float t = (1.0f - e) * fast_rcp_f32(1.0f + e);
+    return (x < 0.0f) ? -t : t;
+}
+
+__device__ __forceinline__ float fast_tanh_scaled_f32(float x, float neg2_log2e_inv_cap) {
+    const float ax = fabsf(x);
+    const float e = exp2f(neg2_log2e_inv_cap * ax);
+    const float t = (1.0f - e) * fast_rcp_f32(1.0f + e);
     return (x < 0.0f) ? -t : t;
 }
 
@@ -131,27 +145,29 @@ extern "C" __global__ __launch_bounds__(256) void softcap_ce_fused_fwd_bwd(
     const float x_tgt = (threadIdx.x == 0) ? row_in[tgt] : 0.0f;
 
     // Pass 1: LSE of softcapped logits
+    const float neg2_log2e_inv_cap = -2.8853900817779268147f * inv_cap;
     float lse;
     if (use_cap && softcap <= 40.0f) {
         // Bounded z in [-40, +40] -> exp(z) in [4.25e-18, 2.35e+17], never overflows/underflows FP32!
         const float cap_log2e = softcap * LOG2E_F32;
-        float local_s = 0.0f;
+        float local_s0 = 0.0f;
+        float local_s1 = 0.0f;
         if (can_vec4) {
             const int V4 = V >> 2;
             const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
             for (int v4 = threadIdx.x; v4 < V4; v4 += blockDim.x) {
                 f32x4 xv = in4[v4];
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[0] * inv_cap));
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[1] * inv_cap));
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[2] * inv_cap));
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[3] * inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[0], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[1], neg2_log2e_inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[2], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[3], neg2_log2e_inv_cap));
             }
         } else {
             for (int v = threadIdx.x; v < V; v += blockDim.x) {
-                local_s += exp2f(cap_log2e * fast_tanh_f32(row_in[v] * inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(row_in[v], neg2_log2e_inv_cap));
             }
         }
-        const float global_s = block_reduce_sum_256(local_s, sh_warp);
+        const float global_s = block_reduce_sum_256(local_s0 + local_s1, sh_warp);
         lse = logf(global_s);
     } else {
         float local_m = -3.402823466e+38f;
@@ -224,17 +240,19 @@ extern "C" __global__ __launch_bounds__(256) void softcap_ce_fused_fwd_bwd(
         const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
         f32x4* out4      = reinterpret_cast<f32x4*>(row_out);
         if (use_cap) {
+            const float cap_log2e = softcap * LOG2E_F32;
+            const float neg_lse_log2 = -lse * LOG2E_F32;
             for (int v4 = threadIdx.x; v4 < V4; v4 += blockDim.x) {
                 const int vb = v4 << 2;
                 f32x4 xv = in4[v4];
-                float th0 = fast_tanh_f32(xv[0] * inv_cap);
-                float th1 = fast_tanh_f32(xv[1] * inv_cap);
-                float th2 = fast_tanh_f32(xv[2] * inv_cap);
-                float th3 = fast_tanh_f32(xv[3] * inv_cap);
-                float p0 = exp2f((softcap * th0 - lse) * LOG2E_F32);
-                float p1 = exp2f((softcap * th1 - lse) * LOG2E_F32);
-                float p2 = exp2f((softcap * th2 - lse) * LOG2E_F32);
-                float p3 = exp2f((softcap * th3 - lse) * LOG2E_F32);
+                float th0 = fast_tanh_scaled_f32(xv[0], neg2_log2e_inv_cap);
+                float th1 = fast_tanh_scaled_f32(xv[1], neg2_log2e_inv_cap);
+                float th2 = fast_tanh_scaled_f32(xv[2], neg2_log2e_inv_cap);
+                float th3 = fast_tanh_scaled_f32(xv[3], neg2_log2e_inv_cap);
+                float p0 = exp2f(fmaf(cap_log2e, th0, neg_lse_log2));
+                float p1 = exp2f(fmaf(cap_log2e, th1, neg_lse_log2));
+                float p2 = exp2f(fmaf(cap_log2e, th2, neg_lse_log2));
+                float p3 = exp2f(fmaf(cap_log2e, th3, neg_lse_log2));
                 f32x4 ov;
                 ov[0] = grad_scale * (p0 - ((vb     == tgt) ? 1.0f : 0.0f)) * (1.0f - th0 * th0);
                 ov[1] = grad_scale * (p1 - ((vb + 1 == tgt) ? 1.0f : 0.0f)) * (1.0f - th1 * th1);
@@ -306,26 +324,28 @@ extern "C" __global__ __launch_bounds__(256) void softcap_logprobs_fwd(
         return;
     }
 
+    const float neg2_log2e_inv_cap = -2.8853900817779268147f * inv_cap;
     float lse;
     if (use_cap && softcap <= 40.0f) {
         const float cap_log2e = softcap * LOG2E_F32;
-        float local_s = 0.0f;
+        float local_s0 = 0.0f;
+        float local_s1 = 0.0f;
         if (can_vec4) {
             const int V4 = V >> 2;
             const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
             for (int v4 = threadIdx.x; v4 < V4; v4 += blockDim.x) {
                 f32x4 xv = in4[v4];
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[0] * inv_cap));
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[1] * inv_cap));
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[2] * inv_cap));
-                local_s += exp2f(cap_log2e * fast_tanh_f32(xv[3] * inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[0], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[1], neg2_log2e_inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[2], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[3], neg2_log2e_inv_cap));
             }
         } else {
             for (int v = threadIdx.x; v < V; v += blockDim.x) {
-                local_s += exp2f(cap_log2e * fast_tanh_f32(row_in[v] * inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(row_in[v], neg2_log2e_inv_cap));
             }
         }
-        const float global_s = block_reduce_sum_256(local_s, sh_warp);
+        const float global_s = block_reduce_sum_256(local_s0 + local_s1, sh_warp);
         lse = logf(global_s);
     } else {
         float local_m = -3.402823466e+38f;
@@ -425,17 +445,20 @@ extern "C" __global__ __launch_bounds__(256) void softcap_logprobs_bwd(
         const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
         f32x4* out4      = reinterpret_cast<f32x4*>(row_out);
         if (use_cap) {
+            const float neg2_log2e_inv_cap = -2.8853900817779268147f * inv_cap;
+            const float cap_log2e = softcap * LOG2E_F32;
+            const float neg_lse_log2 = -lse * LOG2E_F32;
             for (int v4 = threadIdx.x; v4 < V4; v4 += blockDim.x) {
                 const int vb = v4 << 2;
                 f32x4 xv = in4[v4];
-                float th0 = fast_tanh_f32(xv[0] * inv_cap);
-                float th1 = fast_tanh_f32(xv[1] * inv_cap);
-                float th2 = fast_tanh_f32(xv[2] * inv_cap);
-                float th3 = fast_tanh_f32(xv[3] * inv_cap);
-                float p0 = exp2f((softcap * th0 - lse) * LOG2E_F32);
-                float p1 = exp2f((softcap * th1 - lse) * LOG2E_F32);
-                float p2 = exp2f((softcap * th2 - lse) * LOG2E_F32);
-                float p3 = exp2f((softcap * th3 - lse) * LOG2E_F32);
+                float th0 = fast_tanh_scaled_f32(xv[0], neg2_log2e_inv_cap);
+                float th1 = fast_tanh_scaled_f32(xv[1], neg2_log2e_inv_cap);
+                float th2 = fast_tanh_scaled_f32(xv[2], neg2_log2e_inv_cap);
+                float th3 = fast_tanh_scaled_f32(xv[3], neg2_log2e_inv_cap);
+                float p0 = exp2f(fmaf(cap_log2e, th0, neg_lse_log2));
+                float p1 = exp2f(fmaf(cap_log2e, th1, neg_lse_log2));
+                float p2 = exp2f(fmaf(cap_log2e, th2, neg_lse_log2));
+                float p3 = exp2f(fmaf(cap_log2e, th3, neg_lse_log2));
                 f32x4 ov;
                 ov[0] = dlp * (((vb     == tgt) ? 1.0f : 0.0f) - p0) * (1.0f - th0 * th0);
                 ov[1] = dlp * (((vb + 1 == tgt) ? 1.0f : 0.0f) - p1) * (1.0f - th1 * th1);

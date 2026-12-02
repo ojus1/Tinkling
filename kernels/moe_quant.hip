@@ -27,8 +27,18 @@ __device__ __forceinline__ unsigned short f32_to_bf16(float f) {
     return (unsigned short)(((u & 0x7FFFFFFFu) > 0x7F800000u) ? nan_res : rounded);
 }
 
+__device__ __forceinline__ unsigned short f32_to_bf16_fast(float f) {
+    unsigned int u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (unsigned short)(u >> 16);
+}
+
 __device__ __forceinline__ unsigned int pack_bf16x2(float f0, float f1) {
     return (unsigned int)f32_to_bf16(f0) | ((unsigned int)f32_to_bf16(f1) << 16);
+}
+
+__device__ __forceinline__ unsigned int pack_bf16x2_fast(float f0, float f1) {
+    return (unsigned int)f32_to_bf16_fast(f0) | ((unsigned int)f32_to_bf16_fast(f1) << 16);
 }
 
 // Native RDNA3 (gfx1100) hardware fire-and-forget FP32 global atomic add (eliminates CAS loop)
@@ -43,16 +53,30 @@ __device__ __forceinline__ float dot2_f32_bf16(unsigned int a, unsigned int b, f
     return out;
 }
 
-// Fast hardware exp2f-based tanh & sigmoid (< 2e-7 max error, ~4-5x faster than libm on gfx1100)
+// Native RDNA3 (gfx1100) single-instruction 1-ULP FP32 reciprocal (eliminates multi-cycle IEEE div)
+__device__ __forceinline__ float fast_rcp_f32(float x) {
+    float out;
+    asm("v_rcp_f32 %0, %1" : "=v"(out) : "v"(x));
+    return out;
+}
+
+// Fast hardware exp2f + v_rcp_f32 tanh & sigmoid (< 3e-7 max error on gfx1100)
 __device__ __forceinline__ float fast_tanh_f32(float x) {
     const float ax = fabsf(x);
     const float e = exp2f(-2.8853900817779268147f * ax);
-    const float t = (1.0f - e) / (1.0f + e);
+    const float t = (1.0f - e) * fast_rcp_f32(1.0f + e);
+    return (x < 0.0f) ? -t : t;
+}
+
+__device__ __forceinline__ float fast_tanh_scaled_f32(float x, float neg2_log2e_inv_cap) {
+    const float ax = fabsf(x);
+    const float e = exp2f(neg2_log2e_inv_cap * ax);
+    const float t = (1.0f - e) * fast_rcp_f32(1.0f + e);
     return (x < 0.0f) ? -t : t;
 }
 
 __device__ __forceinline__ float fast_sigmoid_f32(float x) {
-    return 1.0f / (1.0f + exp2f(-1.4426950408889634074f * x));
+    return fast_rcp_f32(1.0f + exp2f(-1.4426950408889634074f * x));
 }
 
 // Branchless bit-exact NVFP4 E2M1 4-bit nibble -> FP32
@@ -154,51 +178,10 @@ extern "C" __global__ void dequant_nvfp4_to_bf16(
     }
 }
 
-// Vectorized 128-bit NVFP4 -> BF16 (2 threads per 16-elem block, 100% coalesced u32 reads + u32x4 stores, 0 divisions)
+// Vectorized 128-bit NVFP4 -> BF16 (2 threads per 16-elem block: 100% coalesced u32 reads +
+// 100% contiguous 512B/wave u32x4 stores, LDS E2M1 LUT, block-hoisted o_scale, zero per-thread divs)
 // Grid: (ceilDiv(rows * (cols / 8), 256), num_experts, 1), Block: (256, 1, 1)
-extern "C" __global__ void dequant_nvfp4_to_bf16_vec8(
-    const unsigned char* __restrict__ packed,
-    const unsigned char* __restrict__ block_scales,
-    const float* __restrict__ expert_amax,
-    float outer_scale_denominator,
-    unsigned short* __restrict__ out_bf16,
-    int num_experts,
-    int rows,
-    int cols
-) {
-    const int e = (int)blockIdx.y;
-    if (e >= num_experts) return;
-
-    const long long blocks_per_expert = (long long)rows * (long long)(cols >> 4);
-    const long long half_per_expert   = blocks_per_expert << 1;
-    const long long half_idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
-    if (half_idx >= half_per_expert) return;
-
-    const long long blk_global  = (long long)e * blocks_per_expert + (half_idx >> 1);
-    const long long half_global = (long long)e * half_per_expert + half_idx;
-
-    const float b_scale = f8_e4m3fn_to_f32_fast((unsigned int)block_scales[blk_global]);
-    const float o_scale = (expert_amax != nullptr) ? (expert_amax[e] / outer_scale_denominator) : 1.0f;
-    const float scale   = b_scale * o_scale;
-
-    const unsigned int pk = reinterpret_cast<const unsigned int*>(packed)[half_global];
-
-    u32x4 out4;
-    out4[0] = pack_bf16x2(e2m1_to_f32_fast( pk        & 0xFu) * scale,
-                          e2m1_to_f32_fast((pk >>  4) & 0xFu) * scale);
-    out4[1] = pack_bf16x2(e2m1_to_f32_fast((pk >>  8) & 0xFu) * scale,
-                          e2m1_to_f32_fast((pk >> 12) & 0xFu) * scale);
-    out4[2] = pack_bf16x2(e2m1_to_f32_fast((pk >> 16) & 0xFu) * scale,
-                          e2m1_to_f32_fast((pk >> 20) & 0xFu) * scale);
-    out4[3] = pack_bf16x2(e2m1_to_f32_fast((pk >> 24) & 0xFu) * scale,
-                          e2m1_to_f32_fast((pk >> 28) & 0xFu) * scale);
-    reinterpret_cast<u32x4*>(out_bf16)[half_global] = out4;
-}
-
-// Vectorized 16-elem/thread NVFP4 -> BF16 (1 thread per full [1,16] block: 1 scale load, u32x2 read, 2x u32x4 stores)
-// Uses 64-byte zero-bank-conflict LDS E2M1 LUT (16 entries -> 1 entry/bank, hardware broadcast, 1 ds_read_b32/nibble).
-// Grid: (ceilDiv(rows * (cols / 16), 256), num_experts, 1), Block: (256, 1, 1)
-extern "C" __global__ void dequant_nvfp4_to_bf16_vec16(
+extern "C" __global__ __launch_bounds__(256) void dequant_nvfp4_to_bf16_vec8(
     const unsigned char* __restrict__ packed,
     const unsigned char* __restrict__ block_scales,
     const float* __restrict__ expert_amax,
@@ -212,8 +195,63 @@ extern "C" __global__ void dequant_nvfp4_to_bf16_vec16(
     if (e >= num_experts) return;
 
     __shared__ float s_e2m1[16];
+    __shared__ float s_o_scale;
     if (threadIdx.x < 16) {
         s_e2m1[threadIdx.x] = e2m1_to_f32_fast(threadIdx.x);
+    }
+    if (threadIdx.x == 0) {
+        s_o_scale = (expert_amax != nullptr) ? (expert_amax[e] / outer_scale_denominator) : 1.0f;
+    }
+    __syncthreads();
+
+    const long long blocks_per_expert = (long long)rows * (long long)(cols >> 4);
+    const long long half_per_expert   = blocks_per_expert << 1;
+    const long long half_idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    if (half_idx >= half_per_expert) return;
+
+    const long long blk_global  = (long long)e * blocks_per_expert + (half_idx >> 1);
+    const long long half_global = (long long)e * half_per_expert + half_idx;
+
+    const float b_scale = f8_e4m3fn_to_f32_fast((unsigned int)block_scales[blk_global]);
+    const float scale   = b_scale * s_o_scale;
+
+    const unsigned int pk = reinterpret_cast<const unsigned int*>(packed)[half_global];
+
+    u32x4 out4;
+    out4[0] = pack_bf16x2_fast(s_e2m1[ pk        & 0xFu] * scale,
+                               s_e2m1[(pk >>  4) & 0xFu] * scale);
+    out4[1] = pack_bf16x2_fast(s_e2m1[(pk >>  8) & 0xFu] * scale,
+                               s_e2m1[(pk >> 12) & 0xFu] * scale);
+    out4[2] = pack_bf16x2_fast(s_e2m1[(pk >> 16) & 0xFu] * scale,
+                               s_e2m1[(pk >> 20) & 0xFu] * scale);
+    out4[3] = pack_bf16x2_fast(s_e2m1[(pk >> 24) & 0xFu] * scale,
+                               s_e2m1[(pk >> 28) & 0xFu] * scale);
+    reinterpret_cast<u32x4*>(out_bf16)[half_global] = out4;
+}
+
+// Vectorized 16-elem/thread NVFP4 -> BF16 (1 thread per full [1,16] block: 1 scale load, u32x2 read, 2x u32x4 stores)
+// Uses 64-byte zero-bank-conflict LDS E2M1 LUT + block-hoisted s_o_scale.
+// Grid: (ceilDiv(rows * (cols / 16), 256), num_experts, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256) void dequant_nvfp4_to_bf16_vec16(
+    const unsigned char* __restrict__ packed,
+    const unsigned char* __restrict__ block_scales,
+    const float* __restrict__ expert_amax,
+    float outer_scale_denominator,
+    unsigned short* __restrict__ out_bf16,
+    int num_experts,
+    int rows,
+    int cols
+) {
+    const int e = (int)blockIdx.y;
+    if (e >= num_experts) return;
+
+    __shared__ float s_e2m1[16];
+    __shared__ float s_o_scale;
+    if (threadIdx.x < 16) {
+        s_e2m1[threadIdx.x] = e2m1_to_f32_fast(threadIdx.x);
+    }
+    if (threadIdx.x == 0) {
+        s_o_scale = (expert_amax != nullptr) ? (expert_amax[e] / outer_scale_denominator) : 1.0f;
     }
     __syncthreads();
 
@@ -224,31 +262,30 @@ extern "C" __global__ void dequant_nvfp4_to_bf16_vec16(
     const long long blk_global = (long long)e * blocks_per_expert + blk_idx;
 
     const float b_scale = f8_e4m3fn_to_f32_fast((unsigned int)block_scales[blk_global]);
-    const float o_scale = (expert_amax != nullptr) ? (expert_amax[e] / outer_scale_denominator) : 1.0f;
-    const float scale   = b_scale * o_scale;
+    const float scale   = b_scale * s_o_scale;
 
     const u32x2 pk = reinterpret_cast<const u32x2*>(packed)[blk_global];
     const unsigned int pk0 = pk[0];
     const unsigned int pk1 = pk[1];
 
     u32x4 out0, out1;
-    out0[0] = pack_bf16x2(s_e2m1[ pk0        & 0xFu] * scale,
-                          s_e2m1[(pk0 >>  4) & 0xFu] * scale);
-    out0[1] = pack_bf16x2(s_e2m1[(pk0 >>  8) & 0xFu] * scale,
-                          s_e2m1[(pk0 >> 12) & 0xFu] * scale);
-    out0[2] = pack_bf16x2(s_e2m1[(pk0 >> 16) & 0xFu] * scale,
-                          s_e2m1[(pk0 >> 20) & 0xFu] * scale);
-    out0[3] = pack_bf16x2(s_e2m1[(pk0 >> 24) & 0xFu] * scale,
-                          s_e2m1[(pk0 >> 28) & 0xFu] * scale);
+    out0[0] = pack_bf16x2_fast(s_e2m1[ pk0        & 0xFu] * scale,
+                               s_e2m1[(pk0 >>  4) & 0xFu] * scale);
+    out0[1] = pack_bf16x2_fast(s_e2m1[(pk0 >>  8) & 0xFu] * scale,
+                               s_e2m1[(pk0 >> 12) & 0xFu] * scale);
+    out0[2] = pack_bf16x2_fast(s_e2m1[(pk0 >> 16) & 0xFu] * scale,
+                               s_e2m1[(pk0 >> 20) & 0xFu] * scale);
+    out0[3] = pack_bf16x2_fast(s_e2m1[(pk0 >> 24) & 0xFu] * scale,
+                               s_e2m1[(pk0 >> 28) & 0xFu] * scale);
 
-    out1[0] = pack_bf16x2(s_e2m1[ pk1        & 0xFu] * scale,
-                          s_e2m1[(pk1 >>  4) & 0xFu] * scale);
-    out1[1] = pack_bf16x2(s_e2m1[(pk1 >>  8) & 0xFu] * scale,
-                          s_e2m1[(pk1 >> 12) & 0xFu] * scale);
-    out1[2] = pack_bf16x2(s_e2m1[(pk1 >> 16) & 0xFu] * scale,
-                          s_e2m1[(pk1 >> 20) & 0xFu] * scale);
-    out1[3] = pack_bf16x2(s_e2m1[(pk1 >> 24) & 0xFu] * scale,
-                          s_e2m1[(pk1 >> 28) & 0xFu] * scale);
+    out1[0] = pack_bf16x2_fast(s_e2m1[ pk1        & 0xFu] * scale,
+                               s_e2m1[(pk1 >>  4) & 0xFu] * scale);
+    out1[1] = pack_bf16x2_fast(s_e2m1[(pk1 >>  8) & 0xFu] * scale,
+                               s_e2m1[(pk1 >> 12) & 0xFu] * scale);
+    out1[2] = pack_bf16x2_fast(s_e2m1[(pk1 >> 16) & 0xFu] * scale,
+                               s_e2m1[(pk1 >> 20) & 0xFu] * scale);
+    out1[3] = pack_bf16x2_fast(s_e2m1[(pk1 >> 24) & 0xFu] * scale,
+                               s_e2m1[(pk1 >> 28) & 0xFu] * scale);
 
     u32x4* dst4 = reinterpret_cast<u32x4*>(out_bf16);
     dst4[blk_global << 1]       = out0;
@@ -287,8 +324,9 @@ extern "C" __global__ void dequant_mxfp8_to_bf16(
     out_bf16[idx] = f32_to_bf16(w * s);
 }
 
-// Vectorized 128-bit MXFP8 -> BF16 (exact OCP MX [1, 32] scales for cols % 32 == 0, u32x2 loads + u32x4 stores)
-extern "C" __global__ void dequant_mxfp8_to_bf16_vec8(
+// Vectorized 128-bit MXFP8 -> BF16 (exact OCP MX [1, 32] scales for cols % 32 == 0,
+// 100% coalesced 256B/wave u32x2 loads + 512B/wave u32x4 stores, branchless BF16 pack)
+extern "C" __global__ __launch_bounds__(256) void dequant_mxfp8_to_bf16_vec8(
     const unsigned char* __restrict__ fp8_weights,
     const unsigned char* __restrict__ ue8m0_scales,
     unsigned short* __restrict__ out_bf16,
@@ -303,19 +341,19 @@ extern "C" __global__ void dequant_mxfp8_to_bf16_vec8(
     const unsigned int w1 = pk[1];
 
     u32x4 out4;
-    out4[0] = pack_bf16x2(f8_e4m3fn_to_f32_fast( w0        & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast((w0 >>  8) & 0xFFu) * s);
-    out4[1] = pack_bf16x2(f8_e4m3fn_to_f32_fast((w0 >> 16) & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast( w0 >> 24         ) * s);
-    out4[2] = pack_bf16x2(f8_e4m3fn_to_f32_fast( w1        & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast((w1 >>  8) & 0xFFu) * s);
-    out4[3] = pack_bf16x2(f8_e4m3fn_to_f32_fast((w1 >> 16) & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast( w1 >> 24         ) * s);
+    out4[0] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w0        & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast((w0 >>  8) & 0xFFu) * s);
+    out4[1] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w0 >> 16) & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast( w0 >> 24         ) * s);
+    out4[2] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w1        & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast((w1 >>  8) & 0xFFu) * s);
+    out4[3] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w1 >> 16) & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast( w1 >> 24         ) * s);
     reinterpret_cast<u32x4*>(out_bf16)[v_idx] = out4;
 }
 
 // Vectorized 16-elem/thread MXFP8 -> BF16 (exact OCP MX [1, 32] scales for cols % 32 == 0, u32x4 load + 2x u32x4 stores)
-extern "C" __global__ void dequant_mxfp8_to_bf16_vec16(
+extern "C" __global__ __launch_bounds__(256) void dequant_mxfp8_to_bf16_vec16(
     const unsigned char* __restrict__ fp8_weights,
     const unsigned char* __restrict__ ue8m0_scales,
     unsigned short* __restrict__ out_bf16,
@@ -332,23 +370,23 @@ extern "C" __global__ void dequant_mxfp8_to_bf16_vec16(
     const unsigned int w3 = pk[3];
 
     u32x4 out0, out1;
-    out0[0] = pack_bf16x2(f8_e4m3fn_to_f32_fast( w0        & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast((w0 >>  8) & 0xFFu) * s);
-    out0[1] = pack_bf16x2(f8_e4m3fn_to_f32_fast((w0 >> 16) & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast( w0 >> 24         ) * s);
-    out0[2] = pack_bf16x2(f8_e4m3fn_to_f32_fast( w1        & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast((w1 >>  8) & 0xFFu) * s);
-    out0[3] = pack_bf16x2(f8_e4m3fn_to_f32_fast((w1 >> 16) & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast( w1 >> 24         ) * s);
+    out0[0] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w0        & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast((w0 >>  8) & 0xFFu) * s);
+    out0[1] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w0 >> 16) & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast( w0 >> 24         ) * s);
+    out0[2] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w1        & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast((w1 >>  8) & 0xFFu) * s);
+    out0[3] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w1 >> 16) & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast( w1 >> 24         ) * s);
 
-    out1[0] = pack_bf16x2(f8_e4m3fn_to_f32_fast( w2        & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast((w2 >>  8) & 0xFFu) * s);
-    out1[1] = pack_bf16x2(f8_e4m3fn_to_f32_fast((w2 >> 16) & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast( w2 >> 24         ) * s);
-    out1[2] = pack_bf16x2(f8_e4m3fn_to_f32_fast( w3        & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast((w3 >>  8) & 0xFFu) * s);
-    out1[3] = pack_bf16x2(f8_e4m3fn_to_f32_fast((w3 >> 16) & 0xFFu) * s,
-                          f8_e4m3fn_to_f32_fast( w3 >> 24         ) * s);
+    out1[0] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w2        & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast((w2 >>  8) & 0xFFu) * s);
+    out1[1] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w2 >> 16) & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast( w2 >> 24         ) * s);
+    out1[2] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w3        & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast((w3 >>  8) & 0xFFu) * s);
+    out1[3] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w3 >> 16) & 0xFFu) * s,
+                               f8_e4m3fn_to_f32_fast( w3 >> 24         ) * s);
 
     u32x4* dst4 = reinterpret_cast<u32x4*>(out_bf16);
     dst4[v_idx << 1]       = out0;
@@ -667,7 +705,7 @@ extern "C" __global__ void moe_gather_bf16_vec8(
 }
 
 // Backward of Gather (row-per-block, zero divisions, pipelined BF16 preloads & coalesced FP32 L2 atomics)
-extern "C" __global__ void moe_gather_bwd_add_kernel(
+extern "C" __global__ __launch_bounds__(256) void moe_gather_bwd_add_kernel(
     const unsigned short* __restrict__ d_gathered_bf16, // [M_chunk, D]
     const int* __restrict__ sorted_token_ids,           // [M_chunk]
     float* __restrict__ d_x_fp32,                       // [T, D]
@@ -719,7 +757,7 @@ extern "C" __global__ void moe_gather_bwd_add_kernel(
 }
 
 // Weighted Scatter-Add Forward (row-per-block, zero divisions, pipelined BF16 preloads & coalesced FP32 L2 atomics)
-extern "C" __global__ void moe_scatter_add_fwd_kernel(
+extern "C" __global__ __launch_bounds__(256) void moe_scatter_add_fwd_kernel(
     const unsigned short* __restrict__ expert_out_bf16, // [M_chunk, D]
     const int* __restrict__ sorted_token_ids,           // [M_chunk]
     const float* __restrict__ sorted_weights,           // [M_chunk]
@@ -922,8 +960,47 @@ extern "C" __global__ void moe_swiglu_softcap_fwd(
     act_bf16[idx] = f32_to_bf16(swiglu_softcap_elem_fwd(g, u, gate_cap, inv_gc, up_cap, inv_uc));
 }
 
-// Vectorized 128-bit SwiGLU Forward (row-per-block, u32x4 loads/stores, zero integer divisions)
-extern "C" __global__ void moe_swiglu_softcap_fwd_vec8(
+__device__ __forceinline__ float swiglu_softcap_elem_fwd_fast(
+    float g, float u, float gate_cap, float neg2_log2e_inv_gc, float up_cap, float neg2_log2e_inv_uc
+) {
+    const float g_sc = (gate_cap > 0.0f) ? (gate_cap * fast_tanh_scaled_f32(g, neg2_log2e_inv_gc)) : g;
+    const float u_sc = (up_cap > 0.0f)   ? (up_cap * fast_tanh_scaled_f32(u, neg2_log2e_inv_uc))   : u;
+    const float sig  = fast_sigmoid_f32(g);
+    return g_sc * sig * u_sc;
+}
+
+__device__ __forceinline__ void swiglu_softcap_elem_bwd_fast(
+    float g, float u, float da,
+    float gate_cap, float neg2_log2e_inv_gc, float up_cap, float neg2_log2e_inv_uc,
+    float& dg, float& du
+) {
+    float g_sc, dg_sc;
+    if (gate_cap > 0.0f) {
+        float tg = fast_tanh_scaled_f32(g, neg2_log2e_inv_gc);
+        g_sc = gate_cap * tg;
+        dg_sc = 1.0f - tg * tg;
+    } else {
+        g_sc = g;
+        dg_sc = 1.0f;
+    }
+
+    float u_sc, du_sc;
+    if (up_cap > 0.0f) {
+        float tu = fast_tanh_scaled_f32(u, neg2_log2e_inv_uc);
+        u_sc = up_cap * tu;
+        du_sc = 1.0f - tu * tu;
+    } else {
+        u_sc = u;
+        du_sc = 1.0f;
+    }
+
+    const float sig = fast_sigmoid_f32(g);
+    dg = da * u_sc * (dg_sc * sig + g_sc * sig * (1.0f - sig));
+    du = da * (g_sc * sig) * du_sc;
+}
+
+// Vectorized 128-bit SwiGLU Forward (row-per-block or 2-row-per-block for I=1152 with 0 idle lanes)
+extern "C" __global__ __launch_bounds__(288) void moe_swiglu_softcap_fwd_vec8(
     const unsigned short* __restrict__ gate_up_bf16, // [M, 2 * I]
     unsigned short* __restrict__ act_bf16,           // [M, I]
     int M,
@@ -931,13 +1008,38 @@ extern "C" __global__ void moe_swiglu_softcap_fwd_vec8(
     float gate_cap,
     float up_cap
 ) {
+    const float k_gc = (gate_cap > 0.0f) ? (-2.8853900817779268147f / gate_cap) : 0.0f;
+    const float k_uc = (up_cap > 0.0f)   ? (-2.8853900817779268147f / up_cap)   : 0.0f;
+
+    if (I == 1152 && blockDim.x == 288) {
+        const int half_row = (threadIdx.x >= 144) ? 1 : 0;
+        const int m = (blockIdx.x << 1) + half_row;
+        if (m >= M) return;
+        const int v = half_row ? (threadIdx.x - 144) : threadIdx.x;
+        const unsigned short* row_gu = gate_up_bf16 + (long long)m * 2304LL;
+        const u32x4 gv = reinterpret_cast<const u32x4*>(row_gu)[v];
+        const u32x4 uv = reinterpret_cast<const u32x4*>(row_gu + 1152)[v];
+        u32x4 ov;
+        ov[0] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[0]), bf16_lo_to_f32(uv[0]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[0]), bf16_hi_to_f32(uv[0]), gate_cap, k_gc, up_cap, k_uc));
+        ov[1] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[1]), bf16_lo_to_f32(uv[1]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[1]), bf16_hi_to_f32(uv[1]), gate_cap, k_gc, up_cap, k_uc));
+        ov[2] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[2]), bf16_lo_to_f32(uv[2]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[2]), bf16_hi_to_f32(uv[2]), gate_cap, k_gc, up_cap, k_uc));
+        ov[3] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[3]), bf16_lo_to_f32(uv[3]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[3]), bf16_hi_to_f32(uv[3]), gate_cap, k_gc, up_cap, k_uc));
+        reinterpret_cast<u32x4*>(act_bf16 + (long long)m * 1152LL)[v] = ov;
+        return;
+    }
+
     const int m = blockIdx.x;
     if (m >= M) return;
 
     const int I8 = I >> 3;
-    const float inv_gc = (gate_cap > 0.0f) ? (1.0f / gate_cap) : 0.0f;
-    const float inv_uc = (up_cap > 0.0f)   ? (1.0f / up_cap)   : 0.0f;
-
     const unsigned short* row_gu = gate_up_bf16 + (long long)m * (2LL * I);
     const u32x4* g4 = reinterpret_cast<const u32x4*>(row_gu);
     const u32x4* u4 = reinterpret_cast<const u32x4*>(row_gu + I);
@@ -947,18 +1049,18 @@ extern "C" __global__ void moe_swiglu_softcap_fwd_vec8(
         u32x4 gv = g4[v];
         u32x4 uv = u4[v];
         u32x4 ov;
-        ov[0] = pack_bf16x2(
-            swiglu_softcap_elem_fwd(bf16_lo_to_f32(gv[0]), bf16_lo_to_f32(uv[0]), gate_cap, inv_gc, up_cap, inv_uc),
-            swiglu_softcap_elem_fwd(bf16_hi_to_f32(gv[0]), bf16_hi_to_f32(uv[0]), gate_cap, inv_gc, up_cap, inv_uc));
-        ov[1] = pack_bf16x2(
-            swiglu_softcap_elem_fwd(bf16_lo_to_f32(gv[1]), bf16_lo_to_f32(uv[1]), gate_cap, inv_gc, up_cap, inv_uc),
-            swiglu_softcap_elem_fwd(bf16_hi_to_f32(gv[1]), bf16_hi_to_f32(uv[1]), gate_cap, inv_gc, up_cap, inv_uc));
-        ov[2] = pack_bf16x2(
-            swiglu_softcap_elem_fwd(bf16_lo_to_f32(gv[2]), bf16_lo_to_f32(uv[2]), gate_cap, inv_gc, up_cap, inv_uc),
-            swiglu_softcap_elem_fwd(bf16_hi_to_f32(gv[2]), bf16_hi_to_f32(uv[2]), gate_cap, inv_gc, up_cap, inv_uc));
-        ov[3] = pack_bf16x2(
-            swiglu_softcap_elem_fwd(bf16_lo_to_f32(gv[3]), bf16_lo_to_f32(uv[3]), gate_cap, inv_gc, up_cap, inv_uc),
-            swiglu_softcap_elem_fwd(bf16_hi_to_f32(gv[3]), bf16_hi_to_f32(uv[3]), gate_cap, inv_gc, up_cap, inv_uc));
+        ov[0] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[0]), bf16_lo_to_f32(uv[0]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[0]), bf16_hi_to_f32(uv[0]), gate_cap, k_gc, up_cap, k_uc));
+        ov[1] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[1]), bf16_lo_to_f32(uv[1]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[1]), bf16_hi_to_f32(uv[1]), gate_cap, k_gc, up_cap, k_uc));
+        ov[2] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[2]), bf16_lo_to_f32(uv[2]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[2]), bf16_hi_to_f32(uv[2]), gate_cap, k_gc, up_cap, k_uc));
+        ov[3] = pack_bf16x2_fast(
+            swiglu_softcap_elem_fwd_fast(bf16_lo_to_f32(gv[3]), bf16_lo_to_f32(uv[3]), gate_cap, k_gc, up_cap, k_uc),
+            swiglu_softcap_elem_fwd_fast(bf16_hi_to_f32(gv[3]), bf16_hi_to_f32(uv[3]), gate_cap, k_gc, up_cap, k_uc));
         out4[v] = ov;
     }
 }
@@ -999,8 +1101,8 @@ extern "C" __global__ void moe_swiglu_softcap_bwd(
     d_gate_up_bf16[base + I + i] = f32_to_bf16(du);
 }
 
-// Vectorized 128-bit SwiGLU Backward (row-per-block, safe in-place when d_gate_up == gate_up)
-extern "C" __global__ void moe_swiglu_softcap_bwd_vec8(
+// Vectorized 128-bit SwiGLU Backward (row-per-block or 2-row-per-block for I=1152, safe in-place)
+extern "C" __global__ __launch_bounds__(288) void moe_swiglu_softcap_bwd_vec8(
     const unsigned short* __restrict__ gate_up_bf16, // [M, 2 * I]
     const unsigned short* __restrict__ d_act_bf16,   // [M, I]
     unsigned short* __restrict__ d_gate_up_bf16,     // [M, 2 * I]
@@ -1009,13 +1111,51 @@ extern "C" __global__ void moe_swiglu_softcap_bwd_vec8(
     float gate_cap,
     float up_cap
 ) {
+    const float k_gc = (gate_cap > 0.0f) ? (-2.8853900817779268147f / gate_cap) : 0.0f;
+    const float k_uc = (up_cap > 0.0f)   ? (-2.8853900817779268147f / up_cap)   : 0.0f;
+
+    if (I == 1152 && blockDim.x == 288) {
+        const int half_row = (threadIdx.x >= 144) ? 1 : 0;
+        const int m = (blockIdx.x << 1) + half_row;
+        if (m >= M) return;
+        const int v = half_row ? (threadIdx.x - 144) : threadIdx.x;
+        const unsigned short* row_gu = gate_up_bf16 + (long long)m * 2304LL;
+        unsigned short* row_dgu      = d_gate_up_bf16 + (long long)m * 2304LL;
+        const u32x4 gv  = reinterpret_cast<const u32x4*>(row_gu)[v];
+        const u32x4 uv  = reinterpret_cast<const u32x4*>(row_gu + 1152)[v];
+        const u32x4 dav = reinterpret_cast<const u32x4*>(d_act_bf16 + (long long)m * 1152LL)[v];
+        u32x4 dgv, duv;
+        float dg0, du0, dg1, du1;
+
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[0]), bf16_lo_to_f32(uv[0]), bf16_lo_to_f32(dav[0]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[0]), bf16_hi_to_f32(uv[0]), bf16_hi_to_f32(dav[0]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[0] = pack_bf16x2_fast(dg0, dg1);
+        duv[0] = pack_bf16x2_fast(du0, du1);
+
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[1]), bf16_lo_to_f32(uv[1]), bf16_lo_to_f32(dav[1]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[1]), bf16_hi_to_f32(uv[1]), bf16_hi_to_f32(dav[1]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[1] = pack_bf16x2_fast(dg0, dg1);
+        duv[1] = pack_bf16x2_fast(du0, du1);
+
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[2]), bf16_lo_to_f32(uv[2]), bf16_lo_to_f32(dav[2]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[2]), bf16_hi_to_f32(uv[2]), bf16_hi_to_f32(dav[2]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[2] = pack_bf16x2_fast(dg0, dg1);
+        duv[2] = pack_bf16x2_fast(du0, du1);
+
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[3]), bf16_lo_to_f32(uv[3]), bf16_lo_to_f32(dav[3]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[3]), bf16_hi_to_f32(uv[3]), bf16_hi_to_f32(dav[3]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[3] = pack_bf16x2_fast(dg0, dg1);
+        duv[3] = pack_bf16x2_fast(du0, du1);
+
+        reinterpret_cast<u32x4*>(row_dgu)[v]        = dgv;
+        reinterpret_cast<u32x4*>(row_dgu + 1152)[v] = duv;
+        return;
+    }
+
     const int m = blockIdx.x;
     if (m >= M) return;
 
     const int I8 = I >> 3;
-    const float inv_gc = (gate_cap > 0.0f) ? (1.0f / gate_cap) : 0.0f;
-    const float inv_uc = (up_cap > 0.0f)   ? (1.0f / up_cap)   : 0.0f;
-
     const unsigned short* row_gu = gate_up_bf16 + (long long)m * (2LL * I);
     unsigned short* row_dgu      = d_gate_up_bf16 + (long long)m * (2LL * I);
     const u32x4* g4  = reinterpret_cast<const u32x4*>(row_gu);
@@ -1031,29 +1171,61 @@ extern "C" __global__ void moe_swiglu_softcap_bwd_vec8(
         u32x4 dgv, duv;
         float dg0, du0, dg1, du1;
 
-        swiglu_softcap_elem_bwd(bf16_lo_to_f32(gv[0]), bf16_lo_to_f32(uv[0]), bf16_lo_to_f32(dav[0]), gate_cap, inv_gc, up_cap, inv_uc, dg0, du0);
-        swiglu_softcap_elem_bwd(bf16_hi_to_f32(gv[0]), bf16_hi_to_f32(uv[0]), bf16_hi_to_f32(dav[0]), gate_cap, inv_gc, up_cap, inv_uc, dg1, du1);
-        dgv[0] = pack_bf16x2(dg0, dg1);
-        duv[0] = pack_bf16x2(du0, du1);
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[0]), bf16_lo_to_f32(uv[0]), bf16_lo_to_f32(dav[0]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[0]), bf16_hi_to_f32(uv[0]), bf16_hi_to_f32(dav[0]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[0] = pack_bf16x2_fast(dg0, dg1);
+        duv[0] = pack_bf16x2_fast(du0, du1);
 
-        swiglu_softcap_elem_bwd(bf16_lo_to_f32(gv[1]), bf16_lo_to_f32(uv[1]), bf16_lo_to_f32(dav[1]), gate_cap, inv_gc, up_cap, inv_uc, dg0, du0);
-        swiglu_softcap_elem_bwd(bf16_hi_to_f32(gv[1]), bf16_hi_to_f32(uv[1]), bf16_hi_to_f32(dav[1]), gate_cap, inv_gc, up_cap, inv_uc, dg1, du1);
-        dgv[1] = pack_bf16x2(dg0, dg1);
-        duv[1] = pack_bf16x2(du0, du1);
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[1]), bf16_lo_to_f32(uv[1]), bf16_lo_to_f32(dav[1]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[1]), bf16_hi_to_f32(uv[1]), bf16_hi_to_f32(dav[1]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[1] = pack_bf16x2_fast(dg0, dg1);
+        duv[1] = pack_bf16x2_fast(du0, du1);
 
-        swiglu_softcap_elem_bwd(bf16_lo_to_f32(gv[2]), bf16_lo_to_f32(uv[2]), bf16_lo_to_f32(dav[2]), gate_cap, inv_gc, up_cap, inv_uc, dg0, du0);
-        swiglu_softcap_elem_bwd(bf16_hi_to_f32(gv[2]), bf16_hi_to_f32(uv[2]), bf16_hi_to_f32(dav[2]), gate_cap, inv_gc, up_cap, inv_uc, dg1, du1);
-        dgv[2] = pack_bf16x2(dg0, dg1);
-        duv[2] = pack_bf16x2(du0, du1);
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[2]), bf16_lo_to_f32(uv[2]), bf16_lo_to_f32(dav[2]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[2]), bf16_hi_to_f32(uv[2]), bf16_hi_to_f32(dav[2]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[2] = pack_bf16x2_fast(dg0, dg1);
+        duv[2] = pack_bf16x2_fast(du0, du1);
 
-        swiglu_softcap_elem_bwd(bf16_lo_to_f32(gv[3]), bf16_lo_to_f32(uv[3]), bf16_lo_to_f32(dav[3]), gate_cap, inv_gc, up_cap, inv_uc, dg0, du0);
-        swiglu_softcap_elem_bwd(bf16_hi_to_f32(gv[3]), bf16_hi_to_f32(uv[3]), bf16_hi_to_f32(dav[3]), gate_cap, inv_gc, up_cap, inv_uc, dg1, du1);
-        dgv[3] = pack_bf16x2(dg0, dg1);
-        duv[3] = pack_bf16x2(du0, du1);
+        swiglu_softcap_elem_bwd_fast(bf16_lo_to_f32(gv[3]), bf16_lo_to_f32(uv[3]), bf16_lo_to_f32(dav[3]), gate_cap, k_gc, up_cap, k_uc, dg0, du0);
+        swiglu_softcap_elem_bwd_fast(bf16_hi_to_f32(gv[3]), bf16_hi_to_f32(uv[3]), bf16_hi_to_f32(dav[3]), gate_cap, k_gc, up_cap, k_uc, dg1, du1);
+        dgv[3] = pack_bf16x2_fast(dg0, dg1);
+        duv[3] = pack_bf16x2_fast(du0, du1);
 
         dg4[v] = dgv;
         du4[v] = duv;
     }
+}
+
+// Coalesced 128-bit FP32 -> 64-bit BF16 (512B/wave contiguous load + 256B/wave contiguous store, zero stride-2 gap)
+extern "C" __global__ __launch_bounds__(256) void fp32_to_bf16_vec4(
+    const float* __restrict__ in_fp32,
+    unsigned short* __restrict__ out_bf16,
+    long long N4
+) {
+    const long long idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    if (idx >= N4) return;
+    f32x4 a = reinterpret_cast<const f32x4*>(in_fp32)[idx];
+    u32x2 out2;
+    out2[0] = pack_bf16x2(a[0], a[1]);
+    out2[1] = pack_bf16x2(a[2], a[3]);
+    reinterpret_cast<u32x2*>(out_bf16)[idx] = out2;
+}
+
+// Coalesced 64-bit BF16 -> 128-bit FP32 (256B/wave contiguous load + 512B/wave contiguous store, zero stride-2 gap)
+extern "C" __global__ __launch_bounds__(256) void bf16_to_fp32_vec4(
+    const unsigned short* __restrict__ in_bf16,
+    float* __restrict__ out_fp32,
+    long long N4
+) {
+    const long long idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
+    if (idx >= N4) return;
+    u32x2 pk = reinterpret_cast<const u32x2*>(in_bf16)[idx];
+    f32x4 a;
+    a[0] = bf16_lo_to_f32(pk[0]);
+    a[1] = bf16_hi_to_f32(pk[0]);
+    a[2] = bf16_lo_to_f32(pk[1]);
+    a[3] = bf16_hi_to_f32(pk[1]);
+    reinterpret_cast<f32x4*>(out_fp32)[idx] = a;
 }
 
 // Utility conversion kernels (scalar fallback + 128-bit vectorized vec8)
