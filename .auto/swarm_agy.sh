@@ -29,7 +29,7 @@ cd "$ROOT"
 AGY_BIN="${AGY_BIN:-$(command -v agy || echo "$HOME/.local/bin/agy")}"
 ITERS="${ITERS:-10}"
 AGY_EFFORT="${AGY_EFFORT:-}"
-AGY_TIMEOUT="${AGY_TIMEOUT:-18m}"
+AGY_TIMEOUT="${AGY_TIMEOUT:-22m}"
 AGY_MODEL="${AGY_MODEL:-}"
 AGY_PERMS="${AGY_PERMS:---dangerously-skip-permissions}"
 AR_SYNTHETIC="${AR_SYNTHETIC:-1}"
@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("dspark-http-r10" "verify-grpo-r10" "train-fa2-r10")
+LANES=("dspark-http-r11" "verify-grpo-r11" "train-fa2-r11")
 
 lane_files() {
   case "$1" in
-    dspark-http-r10) echo "kernels/dspark.hip src/model/dspark.zig src/model/prefix_kv_cache.zig src/server/chat_api.zig src/server/tokenizer.zig src/server/http.zig" ;;
-    verify-grpo-r10) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
-    train-fa2-r10)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip kernels/moe_quant.hip kernels/loss_optim.hip src/kernels/moe_loss.zig src/rocm/hipblaslt.zig" ;;
+    dspark-http-r11) echo "kernels/dspark.hip src/model/dspark.zig src/model/prefix_kv_cache.zig src/server/chat_api.zig src/server/tokenizer.zig src/server/http.zig" ;;
+    verify-grpo-r11) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
+    train-fa2-r11)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip kernels/moe_quant.hip kernels/loss_optim.hip src/kernels/moe_loss.zig src/rocm/hipblaslt.zig" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    dspark-http-r10) echo "real" ;;
-    verify-grpo-r10) echo "real" ;;
-    train-fa2-r10)   echo "real" ;;
+    dspark-http-r11) echo "real" ;;
+    verify-grpo-r11) echo "real" ;;
+    train-fa2-r11)   echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    dspark-http-r10)
-      echo "DSPARK SPECULATOR + LIVE OPENAI/ANTHROPIC HTTP TTFT & TPS (45% of combined_score: 20% HTTP TPS + 15% dspark_tok_s + 10% HTTP cold+cached TTFT!). Round 9 already HIP-Graphed proposeBlock and tuned gamma=4 (DSpark 44.7 -> 55.1 tok/s, agentic_TPS 73.8, AIME25_TPS 57.6, cold_TTFT 390ms, cached_TTFT 204ms). Next big wins: (1) Optimize dspark_verify_greedy_stage1 (vectorized float4 loads + fast tanh softcap) and fuse/accelerate DSpark commitTargetTaps + proposeBlock further (e.g. v_dot2_f32_bf16 in dspark_b8_qkv/gemm/gate_up_swiglu/block_attn & dspark_folded_argmax_stage1 with u32x4 fold_w loads). (2) Cut live HTTP cold_TTFT & cached_TTFT: avoid synchronous streamSynchronize stalling during prefix_kv_cache saveSnapshot (copy async or defer until after first token / end of turn!), fix Turn-3 assistant tool-call JSON formatting in chat_api.zig so Turn 3 matches ~380 cached tokens instead of 312, and optimize BPE tokenizer/SSE hot paths. MUST keep dspark_parity_ok=true, cached_tokens_total>=400, Peak VRAM < 22.5 GiB!"
+    dspark-http-r11)
+      echo "DSPARK SPECULATOR + LIVE OPENAI/ANTHROPIC HTTP TTFT & TPS (Round 10 hit combined_score=130.70: DSpark=83.9 tok/s, agentic_TPS=102.5, AIME25_TPS=97.1, cold_TTFT=356ms, cached_TTFT=112.9ms w/ 709 hits!). NOW THAT T<=8 TARGET VERIFY IS HIP-GRAPHED WITH B<=8 DEDUP MoE, ATTACK: (1) Re-evaluate verify_gamma (5, 6, or 7 vs 4 — with HIP-Graphed dedup verify, higher gamma may massively boost agentic_TPS & AIME25_TPS and dspark_tok_s!). (2) Optimize kernels/dspark.hip with RDNA3 v_dot2_f32_bf16 + u32x4 loads in dspark_b8_qkv_bf16, dspark_b8_gemm_bf16, dspark_b8_gate_up_swiglu_bf16, dspark_folded_argmax_stage1 (vectorized fold_w), dspark_rnn_proj_gemv, dspark_block_attn, and float4 dspark_verify_greedy_stage1. (3) Push cached_TTFT < 80ms & cold_TTFT < 320ms via faster prefix_kv_cache/tokenizer/chat_api (e.g. skip redundant Tier-1 snapshot before token 0, or sync dspark_kv across Tier-1 hits!). MUST keep dspark_parity_ok=true, cached_tokens_total>=400, Peak VRAM < 22.5 GiB!"
       ;;
-    verify-grpo-r10)
-      echo "HIP-GRAPH DSPARK T=5 VERIFY (35ms -> <18ms!) + DEDUP/FAST T<=8 MoE + E2E GRPO RL (65% combined_score impact!). THIS IS THE #1 LEVER LEFT IN THE ENTIRE ENGINE: B=4 GRPO HIP Graph runs 4 tokens in 18ms, while ungraphed T=5 DSpark verify takes ~35ms (nearly 2x slower for 5 tokens)! Attack: (1) Capture T=5 (or T<=8) DSpark verify inside a dedicated HIP Graph (passing pos_offset via GPU io buffer, eliminating ~1,500 eager ROCm launches + 192 separate trace memcpys per verify step!). (2) Speed up T<=8 MoE WITHOUT regressing T=128 prefill/FwdOnly (Round 9 lesson: modifying T=128 moe_small_batch regressed FwdOnly 263->278ms and cold_TTFT 390->410ms! Keep T>=16 path fast and ONLY specialize T<=8 with compact max_active=min(E, T*K_top) + m_tile==1/2 unrolled fast paths or extending B<=4 dedup MoE to B<=8!). (3) Fuse T<=8 BlockAttnRes + RMSNorm + MessageGate + AttnPrepKv (writing sconv trace directly inside the kernel!) + optimize flash_attn_prefill_kv_cache. MUST keep dspark_parity_ok=true, T=1-vs-PF max_diff < 0.08, Paris canary > -1.5, Peak VRAM < 22.5 GiB!"
+    verify-grpo-r11)
+      echo "PUSH HIP-GRAPHED T<=8 DSPARK VERIFY & GRPO G=4 & T=1 DECODE PAST 600+ GB/s (Round 10 hit DSpark=83.9 tok/s, agentic_TPS=102.5, AIME25_TPS=97.1, GRPO G=4=561ms, E2E RL=1785ms, T=1=81.0 tok/s!). Attack the remaining bottlenecks inside verify & GRPO HIP Graphs: (1) Optimize moe_decode_w13_swiglu_dedup_b & moe_decode_w2_reduce_dedup_b (used by BOTH DSpark verify AND GRPO G=4!): use RDNA3 v_dot2_f32_bf16, 1 KiB LDS s_e4m3[256] LUT + u32x4 for MXFP8, and tighter bitmask-driven active-batch loops (skip inactive batch lanes cleanly!). (2) Optimize gemv_attn_in_b, gemv_gated_wo_b, gemv_lm_head_b, and T=1 gemv_attn_in_t1/gemv_gated_wo_t1/gemv_lm_head_t1 with v_dot2_f32_bf16 + 2-row-per-warp ILP! (3) Inline dspark_sconv_save_all inside the verify HIP Graph + optimize flash_attn_prefill_kv_cache (also lowers cold_TTFT & cached_TTFT!). MUST keep dspark_parity_ok=true, T=1-vs-PF max_diff < 0.08, Paris canary > -1.5, Peak VRAM < 22.5 GiB!"
       ;;
-    train-fa2-r10)
-      echo "12K P=3 TRAINING KERNELS (20% train_p3_tok_s, currently 1846.6 tok/s / 6.65s) + E2E FwdOnly/ELM FwdBwd (25%) + 64K DECODE ATTN (5%)! Breakdown: 48x MoE-128 = 3.46s (52%, 44/48 visits are NVFP4!), 40x SWA FA2 = 0.85s (13%), 8x Global FA2 = 0.65s (10%), CE-30 = 0.31s (5%), MessageGate = 0.28s (4%). Attack: (1) kernels/moe_quant.hip: optimize NVFP4 dequant (2x/4x vectorized output stores, reduced register pressure) + moe_scatter_add_bwd / moe_gather_bwd_add / moe_chunk_build_map (NOTE: Round 9 showed MXFP8 LDS LUT was neutral since 44/48 layers are NVFP4 — target NVFP4 + gather/scatter/swiglu bwd!). (2) kernels/flash_attn_inkling.hip: v_dot2_f32_bf16 in FA2 fwd & bwd_dkv, small-T (T=128) occupancy boost for real FwdOnly/ELM FwdBwd, and 64K decode attention Split-K. (3) kernels/loop_res.hip: vectorized MessageGate / BlockAttnRes fwd+bwd. MUST pass all 7/7 FP64 guards-oracle checks!"
+    train-fa2-r11)
+      echo "12K P=3 TRAINING (6.67s / 1843 tok/s) + REAL PREFILL/FwdOnly (255.9ms) + ELM FwdBwd (967ms) + 64K DECODE ATTN (3.13ms)! Round 10 landed -munsafe-fp-atomics + v_dot2 scatter_bwd (Prefill 565->584 tok/s, FwdOnly 262->256ms, cold_TTFT 391->378ms). Next high-impact targets: (1) kernels/flash_attn_inkling.hip: v_dot2_f32_bf16 in FA2 fwd & bwd_dkv (Global + SWA = 22.7% of 12K train AND speeds up real prefill/cold_TTFT/FwdOnly/ELM FwdBwd!) + 64K decode attention Split-K optimization; (2) kernels/moe_quant.hip: optimize NVFP4 dequant / moe_gather_bwd_add / moe_swiglu_softcap_bwd (48x MoE = 51.8% of 12K train!); (3) kernels/loop_res.hip & src/rocm/hipblaslt.zig: vectorized BlockAttnRes/MessageGate bwd & small-M (M=128..256) GEMM heuristics. MUST pass all 7/7 FP64 guards-oracle checks!"
       ;;
   esac
 }
