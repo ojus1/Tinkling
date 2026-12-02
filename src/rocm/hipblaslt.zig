@@ -512,83 +512,14 @@ pub const HipBlasLt = struct {
                 n_valid += 1;
             }
         }
-        var best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
-
-        // Micro-benchmark top valid heuristic candidates once per PlanKey when:
-        //  - beta == 0.0 and output does not alias inputs (safe in-place overwrite, zero host copies)
-        //  - chunked/repeated/narrow shapes (m <= 4096 or n <= 64): covers CE, MoE, Decode, Prefill,
-        //    MessageGate, and narrow sink_proj without stalling single-shot huge M > 4096 GEMMs.
-        const d_const: ?*const anyopaque = d_ptr;
-        const aliased = (d_const == a_ptr) or (d_const == b_ptr);
-        const can_autotune = (n_valid > 1) and
-            (beta == 0.0) and
-            (a_ptr != null) and
-            (b_ptr != null) and
-            (d_ptr != null) and
-            !aliased and
-            (key.m <= 4096 or key.n <= 64) and
-            (self.ev_start != null) and
-            (self.ev_stop != null);
-
-        if (can_autotune) {
-            var alpha_v: f32 = alpha;
-            var beta_v: f32 = 0.0;
-            const c_actual = c_ptr orelse d_ptr;
-            const max_bench: usize = @min(n_valid, 24);
-
-            // Warm GPU clocks / caches once with heuristic #0 before timing candidates
-            _ = self.hipblasLtMatmul(
-                self.handle,
-                desc,
-                &alpha_v,
-                b_ptr,
-                lay_first,
-                a_ptr,
-                lay_second,
-                &beta_v,
-                c_actual,
-                lay_c,
-                d_ptr,
-                lay_d,
-                &results[best_idx].algo,
-                self.workspace,
-                self.workspace_bytes,
-                stream,
-            );
-            self.hip_ctx.streamSynchronize(stream) catch {};
-
-            var best_ms: f32 = std.math.inf(f32);
-            for (0..max_bench) |vi| {
-                const idx = valid_indices[vi];
-                self.hip_ctx.eventRecord(self.ev_start, stream) catch break;
-                const st = self.hipblasLtMatmul(
-                    self.handle,
-                    desc,
-                    &alpha_v,
-                    b_ptr,
-                    lay_first,
-                    a_ptr,
-                    lay_second,
-                    &beta_v,
-                    c_actual,
-                    lay_c,
-                    d_ptr,
-                    lay_d,
-                    &results[idx].algo,
-                    self.workspace,
-                    self.workspace_bytes,
-                    stream,
-                );
-                if (st != HIPBLAS_STATUS_SUCCESS) continue;
-                self.hip_ctx.eventRecord(self.ev_stop, stream) catch break;
-                self.hip_ctx.eventSynchronize(self.ev_stop) catch break;
-                const ms = self.hip_ctx.eventElapsedTime(self.ev_start, self.ev_stop) catch continue;
-                if (ms > 0.0 and ms < best_ms) {
-                    best_ms = ms;
-                    best_idx = idx;
-                }
-            }
-        }
+        const best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
+        _ = alpha;
+        _ = a_ptr;
+        _ = b_ptr;
+        _ = beta;
+        _ = c_ptr;
+        _ = d_ptr;
+        _ = stream;
 
         const plan = CachedPlan{
             .desc = desc,

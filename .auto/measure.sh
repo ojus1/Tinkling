@@ -71,6 +71,10 @@ if peak_vram >= 22.5:
     print(f"VRAM GUARD FAILED: peak_vram_gib={peak_vram:.3f} >= 22.5", file=sys.stderr)
     sys.exit(1)
 
+if float(d["decode_base_tok_per_s"]) > 5000.0 or float(d["decode_base_ms_per_tok"]) < 0.05:
+    print(f"TIMING SANITY GUARD FAILED: bogus decode_tok_s={d['decode_base_tok_per_s']} (likely first-call prefill stall inflating pf_ms)", file=sys.stderr)
+    sys.exit(1)
+
 # Round-3 Baseline anchors (RX 7900 XTX post-Round-2 merged baseline -> combined_score = 100.0)
 BASE_TRAIN_TOK_S = 826.6
 BASE_DECODE_TOK_S = 68.19 if d["mode"] == "real_checkpoint" else 447.45
