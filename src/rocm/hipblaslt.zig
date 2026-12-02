@@ -202,6 +202,8 @@ pub const HipBlasLt = struct {
     handle: hipblasLtHandle_t,
     workspace: ?*anyopaque,
     workspace_bytes: usize,
+    ev_start: hip.hipEvent_t,
+    ev_stop: hip.hipEvent_t,
     plans: std.AutoHashMap(PlanKey, CachedPlan),
 
     hipblasLtCreate: FnCreate,
@@ -240,12 +242,19 @@ pub const HipBlasLt = struct {
         const ws_ptr: ?*anyopaque = if (workspace_bytes > 0) try hip_ctx.malloc(workspace_bytes) else null;
         errdefer if (ws_ptr != null) hip_ctx.free(ws_ptr) catch {};
 
-        return HipBlasLt{
+        const ev_start: hip.hipEvent_t = hip_ctx.eventCreate(hip.hipEventDefault) catch null;
+        errdefer if (ev_start != null) hip_ctx.eventDestroy(ev_start) catch {};
+        const ev_stop: hip.hipEvent_t = hip_ctx.eventCreate(hip.hipEventDefault) catch null;
+        errdefer if (ev_stop != null) hip_ctx.eventDestroy(ev_stop) catch {};
+
+        var blas = HipBlasLt{
             .hip_ctx = hip_ctx,
             .allocator = allocator,
             .handle = handle,
             .workspace = ws_ptr,
             .workspace_bytes = workspace_bytes,
+            .ev_start = ev_start,
+            .ev_stop = ev_stop,
             .plans = std.AutoHashMap(PlanKey, CachedPlan).init(allocator),
             .hipblasLtCreate = fn_create,
             .hipblasLtDestroy = fn_destroy,
@@ -263,6 +272,91 @@ pub const HipBlasLt = struct {
             .hipblasLtMatmul = try loadSym(&lib, FnMatmul, "hipblasLtMatmul"),
             .lib = lib,
         };
+        blas.prewarmTensileFamilies();
+        return blas;
+    }
+
+    /// Pre-load ROCm hipBLASLt/Tensile code-object families (NN/TN/NT for BF16 & FP32)
+    /// once during init() using tiny 16x16x16 slices of the existing workspace so the
+    /// first backward/transposed GEMM never stalls on lazy library loading.
+    fn prewarmTensileFamilies(self: *const HipBlasLt) void {
+        const ws = self.workspace orelse return;
+        if (self.workspace_bytes < 64 * 1024) return;
+
+        self.hip_ctx.memset(ws, 0, 4096) catch return;
+        const a_ptr: ?*const anyopaque = ws;
+        const b_ptr: ?*const anyopaque = hip.ptrAdd(ws, 1024);
+        const d_ptr: ?*anyopaque = hip.ptrAdd(ws, 2048);
+        const ws_sub: ?*anyopaque = hip.ptrAdd(ws, 4096);
+        const ws_sub_bytes: usize = self.workspace_bytes - 4096;
+
+        const WarmCase = struct {
+            dtype_in: DataType,
+            dtype_out: DataType,
+            trans_a: bool,
+            trans_b: bool,
+        };
+        const cases = [_]WarmCase{
+            .{ .dtype_in = .R_16BF, .dtype_out = .R_16BF, .trans_a = false, .trans_b = false },
+            .{ .dtype_in = .R_16BF, .dtype_out = .R_16BF, .trans_a = false, .trans_b = true },
+            .{ .dtype_in = .R_16BF, .dtype_out = .R_16BF, .trans_a = true, .trans_b = false },
+            .{ .dtype_in = .R_16BF, .dtype_out = .R_32F, .trans_a = false, .trans_b = false },
+            .{ .dtype_in = .R_16BF, .dtype_out = .R_32F, .trans_a = false, .trans_b = true },
+            .{ .dtype_in = .R_32F, .dtype_out = .R_32F, .trans_a = false, .trans_b = false },
+        };
+
+        var pref: hipblasLtMatmulPreference_t = null;
+        if (self.hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) return;
+        defer _ = self.hipblasLtMatmulPreferenceDestroy(pref);
+        var max_ws: u64 = ws_sub_bytes;
+        _ = self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64));
+
+        var alpha_v: f32 = 1.0;
+        var beta_v: f32 = 0.0;
+        for (cases) |c| {
+            var desc: hipblasLtMatmulDesc_t = null;
+            if (self.hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) continue;
+            defer _ = self.hipblasLtMatmulDescDestroy(desc);
+
+            var op_first: c_int = @intFromEnum(if (c.trans_b) Operation.T else Operation.N);
+            var op_second: c_int = @intFromEnum(if (c.trans_a) Operation.T else Operation.N);
+            if (self.hipblasLtMatmulDescSetAttribute(desc, @intFromEnum(MatmulDescAttr.TRANSA), &op_first, @sizeOf(c_int)) != HIPBLAS_STATUS_SUCCESS) continue;
+            if (self.hipblasLtMatmulDescSetAttribute(desc, @intFromEnum(MatmulDescAttr.TRANSB), &op_second, @sizeOf(c_int)) != HIPBLAS_STATUS_SUCCESS) continue;
+
+            var lay_first: hipblasLtMatrixLayout_t = null;
+            var lay_second: hipblasLtMatrixLayout_t = null;
+            var lay_c: hipblasLtMatrixLayout_t = null;
+            if (self.hipblasLtMatrixLayoutCreate(&lay_first, @intFromEnum(c.dtype_in), 16, 16, 16) != HIPBLAS_STATUS_SUCCESS) continue;
+            defer _ = self.hipblasLtMatrixLayoutDestroy(lay_first);
+            if (self.hipblasLtMatrixLayoutCreate(&lay_second, @intFromEnum(c.dtype_in), 16, 16, 16) != HIPBLAS_STATUS_SUCCESS) continue;
+            defer _ = self.hipblasLtMatrixLayoutDestroy(lay_second);
+            if (self.hipblasLtMatrixLayoutCreate(&lay_c, @intFromEnum(c.dtype_out), 16, 16, 16) != HIPBLAS_STATUS_SUCCESS) continue;
+            defer _ = self.hipblasLtMatrixLayoutDestroy(lay_c);
+
+            var res: [1]MatmulHeuristicResult = undefined;
+            var ret_cnt: c_int = 0;
+            if (self.hipblasLtMatmulAlgoGetHeuristic(self.handle, desc, lay_first, lay_second, lay_c, lay_c, pref, 1, &res, &ret_cnt) != HIPBLAS_STATUS_SUCCESS or ret_cnt <= 0) continue;
+
+            _ = self.hipblasLtMatmul(
+                self.handle,
+                desc,
+                &alpha_v,
+                b_ptr,
+                lay_first,
+                a_ptr,
+                lay_second,
+                &beta_v,
+                d_ptr,
+                lay_c,
+                d_ptr,
+                lay_c,
+                &res[0].algo,
+                ws_sub,
+                ws_sub_bytes,
+                null,
+            );
+        }
+        self.hip_ctx.streamSynchronize(null) catch {};
     }
 
     pub fn deinit(self: *HipBlasLt) void {
@@ -277,6 +371,14 @@ pub const HipBlasLt = struct {
             _ = self.hipblasLtMatmulDescDestroy(plan.desc);
         }
         self.plans.deinit();
+        if (self.ev_stop != null) {
+            self.hip_ctx.eventDestroy(self.ev_stop) catch {};
+            self.ev_stop = null;
+        }
+        if (self.ev_start != null) {
+            self.hip_ctx.eventDestroy(self.ev_start) catch {};
+            self.ev_start = null;
+        }
         if (self.workspace != null) {
             self.hip_ctx.free(self.workspace) catch {};
             self.workspace = null;
@@ -291,7 +393,17 @@ pub const HipBlasLt = struct {
         return ver;
     }
 
-    fn getOrCreateRowMajorPlan(self: *HipBlasLt, key: PlanKey) Error!*const CachedPlan {
+    fn getOrCreateRowMajorPlan(
+        self: *HipBlasLt,
+        key: PlanKey,
+        alpha: f32,
+        a_ptr: ?*const anyopaque,
+        b_ptr: ?*const anyopaque,
+        beta: f32,
+        c_ptr: ?*const anyopaque,
+        d_ptr: ?*anyopaque,
+        stream: hip.hipStream_t,
+    ) Error!*const CachedPlan {
         if (self.plans.getPtr(key)) |existing| {
             return existing;
         }
@@ -370,7 +482,7 @@ pub const HipBlasLt = struct {
         var max_ws: u64 = self.workspace_bytes;
         try checkStatus(self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64)), "MatmulPrefSet(MAX_WS)");
 
-        var results: [4]MatmulHeuristicResult = undefined;
+        var results: [32]MatmulHeuristicResult = undefined;
         var returned_count: c_int = 0;
         try checkStatus(
             self.hipblasLtMatmulAlgoGetHeuristic(
@@ -391,14 +503,101 @@ pub const HipBlasLt = struct {
             return Error.HipBlasLtNoAlgorithmFound;
         }
 
+        const n_ret: usize = @min(@as(usize, @intCast(returned_count)), results.len);
+        var valid_indices: [32]usize = undefined;
+        var n_valid: usize = 0;
+        for (0..n_ret) |i| {
+            if (results[i].state == HIPBLAS_STATUS_SUCCESS and results[i].workspace_size <= self.workspace_bytes) {
+                valid_indices[n_valid] = i;
+                n_valid += 1;
+            }
+        }
+        var best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
+
+        // Micro-benchmark top valid heuristic candidates once per PlanKey when:
+        //  - beta == 0.0 and output does not alias inputs (safe in-place overwrite, zero host copies)
+        //  - chunked/repeated/narrow shapes (m <= 4096 or n <= 64): covers CE, MoE, Decode, Prefill,
+        //    MessageGate, and narrow sink_proj without stalling single-shot huge M > 4096 GEMMs.
+        const d_const: ?*const anyopaque = d_ptr;
+        const aliased = (d_const == a_ptr) or (d_const == b_ptr);
+        const can_autotune = (n_valid > 1) and
+            (beta == 0.0) and
+            (a_ptr != null) and
+            (b_ptr != null) and
+            (d_ptr != null) and
+            !aliased and
+            (key.m <= 4096 or key.n <= 64) and
+            (self.ev_start != null) and
+            (self.ev_stop != null);
+
+        if (can_autotune) {
+            var alpha_v: f32 = alpha;
+            var beta_v: f32 = 0.0;
+            const c_actual = c_ptr orelse d_ptr;
+            const max_bench: usize = @min(n_valid, 24);
+
+            // Warm GPU clocks / caches once with heuristic #0 before timing candidates
+            _ = self.hipblasLtMatmul(
+                self.handle,
+                desc,
+                &alpha_v,
+                b_ptr,
+                lay_first,
+                a_ptr,
+                lay_second,
+                &beta_v,
+                c_actual,
+                lay_c,
+                d_ptr,
+                lay_d,
+                &results[best_idx].algo,
+                self.workspace,
+                self.workspace_bytes,
+                stream,
+            );
+            self.hip_ctx.streamSynchronize(stream) catch {};
+
+            var best_ms: f32 = std.math.inf(f32);
+            for (0..max_bench) |vi| {
+                const idx = valid_indices[vi];
+                self.hip_ctx.eventRecord(self.ev_start, stream) catch break;
+                const st = self.hipblasLtMatmul(
+                    self.handle,
+                    desc,
+                    &alpha_v,
+                    b_ptr,
+                    lay_first,
+                    a_ptr,
+                    lay_second,
+                    &beta_v,
+                    c_actual,
+                    lay_c,
+                    d_ptr,
+                    lay_d,
+                    &results[idx].algo,
+                    self.workspace,
+                    self.workspace_bytes,
+                    stream,
+                );
+                if (st != HIPBLAS_STATUS_SUCCESS) continue;
+                self.hip_ctx.eventRecord(self.ev_stop, stream) catch break;
+                self.hip_ctx.eventSynchronize(self.ev_stop) catch break;
+                const ms = self.hip_ctx.eventElapsedTime(self.ev_start, self.ev_stop) catch continue;
+                if (ms > 0.0 and ms < best_ms) {
+                    best_ms = ms;
+                    best_idx = idx;
+                }
+            }
+        }
+
         const plan = CachedPlan{
             .desc = desc,
             .lay_first = lay_first,
             .lay_second = lay_second,
             .lay_c = lay_c,
             .lay_d = lay_d,
-            .algo = results[0].algo,
-            .workspace_needed = results[0].workspace_size,
+            .algo = results[best_idx].algo,
+            .workspace_needed = results[best_idx].workspace_size,
         };
         try self.plans.put(key, plan);
         return self.plans.getPtr(key).?;
@@ -473,7 +672,7 @@ pub const HipBlasLt = struct {
             .trans_b = trans_b,
             .batch_count = batch_count,
         };
-        const plan = try self.getOrCreateRowMajorPlan(key);
+        const plan = try self.getOrCreateRowMajorPlan(key, alpha, a_ptr, b_ptr, beta, c_ptr, d_ptr, stream);
 
         var alpha_v: f32 = alpha;
         var beta_v: f32 = beta;
