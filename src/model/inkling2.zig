@@ -234,10 +234,12 @@ const HelperKernels = struct {
     fn_flash_attn_decode_graph_b: rocm.hip.hipFunction_t,
     fn_logits_sample_stage1_b: rocm.hip.hipFunction_t,
     fn_logits_sample_stage2_b: rocm.hip.hipFunction_t,
-    // Direct GPU-driven small-batch (2 <= T <= 256) quantized MoE forward + backward kernels
+    // Direct GPU-driven small-batch (2 <= T <= 512) quantized MoE forward + backward kernels
     fn_moe_small_batch_build_map: rocm.hip.hipFunction_t,
     fn_moe_small_batch_w13_swiglu: rocm.hip.hipFunction_t,
     fn_moe_small_batch_w2_scatter: rocm.hip.hipFunction_t,
+    fn_moe_small_batch_w13_swiglu_tm6: rocm.hip.hipFunction_t,
+    fn_moe_small_batch_w2_scatter_tm8: rocm.hip.hipFunction_t,
     fn_moe_small_batch_bwd_w2_fused: rocm.hip.hipFunction_t,
     fn_moe_small_batch_bwd_w13_scatter: rocm.hip.hipFunction_t,
     // Incremental cached-KV prefill / speculative verify attention (`pos_offset > 0`, `T >= 1`)
@@ -306,6 +308,8 @@ const HelperKernels = struct {
             .fn_moe_small_batch_build_map = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_build_map"),
             .fn_moe_small_batch_w13_swiglu = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w13_swiglu"),
             .fn_moe_small_batch_w2_scatter = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w2_scatter"),
+            .fn_moe_small_batch_w13_swiglu_tm6 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w13_swiglu_tm6"),
+            .fn_moe_small_batch_w2_scatter_tm8 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w2_scatter_tm8"),
             .fn_moe_small_batch_bwd_w2_fused = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_bwd_w2_fused"),
             .fn_moe_small_batch_bwd_w13_scatter = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_bwd_w13_scatter"),
             .fn_flash_attn_prefill_kv_cache = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_prefill_kv_cache"),
@@ -1781,7 +1785,9 @@ const HelperKernels = struct {
             @ptrCast(&a_i),   @ptrCast(&a_k),   @ptrCast(&a_fmt), @ptrCast(&a_den),
         };
         const gx: u32 = @intCast((@as(usize, @intCast(D)) + 7) / 8);
-        const smem: u32 = B * @as(u32, @intCast(I)) * @sizeOf(u16);
+        const single_smem: usize = @as(usize, B) * @as(usize, @intCast(I)) * @sizeOf(u16);
+        const use_db: bool = (B <= 4) and (single_smem * 2 <= 24576);
+        const smem: u32 = @intCast(if (use_db) single_smem * 2 else single_smem);
         try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_dedup_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
 
@@ -1994,6 +2000,7 @@ const HelperKernels = struct {
 
     fn moeSmallBatchW13Swiglu(
         self: *const HelperKernels,
+        T: u32,
         x_bf16: ?*const anyopaque,
         w13_data: ?*const anyopaque,
         w13_scales: ?*const anyopaque,
@@ -2031,13 +2038,21 @@ const HelperKernels = struct {
             @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt),
             @ptrCast(&a_osd), @ptrCast(&a_gc),  @ptrCast(&a_uc),
         };
-        const gx: u32 = @intCast(@divTrunc(I + 63, 64));
         const gy: u32 = @intCast(E);
-        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        if (T < 48) {
+            const gx: u32 = @intCast(@divTrunc(I + 7, 8));
+            const tm_max: u32 = if (D <= 2560) 6 else 4;
+            const smem: u32 = tm_max * @as(u32, @intCast(D)) * @sizeOf(u16);
+            try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu_tm6, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        } else {
+            const gx: u32 = @intCast(@divTrunc(I + 63, 64));
+            try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        }
     }
 
     fn moeSmallBatchW2Scatter(
         self: *const HelperKernels,
+        T: u32,
         act_bf16: ?*const anyopaque,
         w2_data: ?*const anyopaque,
         w2_scales: ?*const anyopaque,
@@ -2070,9 +2085,16 @@ const HelperKernels = struct {
             @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_sw),  @ptrCast(&p_out),
             @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
         };
-        const gx: u32 = @intCast(@divTrunc(D + 63, 64));
         const gy: u32 = @intCast(E);
-        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        if (T < 48) {
+            const gx: u32 = @intCast(@divTrunc(D + 7, 8));
+            const tm_max: u32 = if (I <= 1536) 8 else 4;
+            const smem: u32 = tm_max * @as(u32, @intCast(I)) * @sizeOf(u16);
+            try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter_tm8, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        } else {
+            const gx: u32 = @intCast(@divTrunc(D + 63, 64));
+            try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        }
     }
 
     fn moeSmallBatchBwdW2Fused(
@@ -4556,6 +4578,7 @@ pub const Inkling2Engine = struct {
             };
 
             try self.helpers.moeSmallBatchW13Swiglu(
+                T,
                 x_bf16,
                 lw.w13_data,
                 lw.w13_scales,
@@ -4575,6 +4598,7 @@ pub const Inkling2Engine = struct {
             );
 
             try self.helpers.moeSmallBatchW2Scatter(
+                T,
                 act_bf16,
                 lw.w2_data,
                 lw.w2_scales,
@@ -5247,6 +5271,7 @@ pub const Inkling2Engine = struct {
 
             // 1. Recompute gate_up + act directly from quantized W13
             try self.helpers.moeSmallBatchW13Swiglu(
+                T,
                 x_bf16,
                 lw.w13_data,
                 lw.w13_scales,
