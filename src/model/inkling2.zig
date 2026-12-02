@@ -2031,11 +2031,9 @@ const HelperKernels = struct {
             @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt),
             @ptrCast(&a_osd), @ptrCast(&a_gc),  @ptrCast(&a_uc),
         };
-        const gx: u32 = @intCast(@divTrunc(I + 7, 8));
+        const gx: u32 = @intCast(@divTrunc(I + 63, 64));
         const gy: u32 = @intCast(E);
-        const tm_max: u32 = if (D <= 2560) 6 else 4;
-        const smem: u32 = tm_max * @as(u32, @intCast(D)) * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
     }
 
     fn moeSmallBatchW2Scatter(
@@ -2072,10 +2070,9 @@ const HelperKernels = struct {
             @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_sw),  @ptrCast(&p_out),
             @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
         };
-        const gx: u32 = @intCast(@divTrunc(D + 7, 8));
+        const gx: u32 = @intCast(@divTrunc(D + 63, 64));
         const gy: u32 = @intCast(E);
-        const smem: u32 = 8 * @as(u32, @intCast(I)) * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
     }
 
     fn moeSmallBatchBwdW2Fused(
@@ -2121,7 +2118,7 @@ const HelperKernels = struct {
             @ptrCast(&p_sw),   @ptrCast(&p_da),  @ptrCast(&p_dtw), @ptrCast(&a_d),
             @ptrCast(&a_i),    @ptrCast(&a_k),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
         };
-        const gx: u32 = @intCast(@divTrunc(I + 255, 256));
+        const gx: u32 = @intCast(@divTrunc(I + 127, 128));
         const gy: u32 = @intCast(E);
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_bwd_w2_fused, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
@@ -2158,7 +2155,7 @@ const HelperKernels = struct {
             @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_dx),  @ptrCast(&a_d),
             @ptrCast(&a_i),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
         };
-        const gx: u32 = @intCast(@divTrunc(D + 255, 256));
+        const gx: u32 = @intCast(@divTrunc(D + 127, 128));
         const gy: u32 = @intCast(E);
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_bwd_w13_scatter, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
@@ -4530,9 +4527,9 @@ pub const Inkling2Engine = struct {
 
         const out_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
 
-        // Direct GPU-driven small-batch (2 <= T <= 256) fused quantized MoE forward:
+        // Direct GPU-driven RDNA3 WMMA small-batch (2 <= T <= 512) fused quantized MoE forward:
         // Zero host syncs, zero BF16 dequant buffer in VRAM, zero tiny hipBLASLt GEMMs!
-        if (T >= 2 and T <= 256 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
+        if (T >= 2 and T <= 512 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
             const max_m: usize = @as(usize, T) * K_top;
             const offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
             const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
@@ -5216,9 +5213,9 @@ pub const Inkling2Engine = struct {
         const d_x_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
         const d_topk_w = try self.arena.allocZeroed(@as(usize, T) * K_top * @sizeOf(f32), self.compute_stream);
 
-        // Direct GPU-driven small-batch (2 <= T <= 256) quantized MoE backward:
+        // Direct GPU-driven RDNA3 WMMA small-batch (2 <= T <= 512) quantized MoE backward:
         // Zero host syncs, zero BF16 expert dequant buffers, reads W2 ONCE via exact bilinear identity!
-        if (T >= 2 and T <= 256 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
+        if (T >= 2 and T <= 512 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
             const max_m: usize = @as(usize, T) * K_top;
             const offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
             const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
