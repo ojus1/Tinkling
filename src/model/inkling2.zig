@@ -2037,7 +2037,7 @@ const HelperKernels = struct {
             @ptrCast(&a_osd), @ptrCast(&a_gc),  @ptrCast(&a_uc),
         };
         const gy: u32 = @intCast(E);
-        if (T < 48) {
+        if (T < 16) {
             const gx: u32 = @intCast(@divTrunc(I + 7, 8));
             const tm_max: u32 = if (D <= 2560) 6 else 4;
             const smem: u32 = tm_max * @as(u32, @intCast(D)) * @sizeOf(u16);
@@ -2084,7 +2084,7 @@ const HelperKernels = struct {
             @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
         };
         const gy: u32 = @intCast(E);
-        if (T < 48) {
+        if (T < 16) {
             const gx: u32 = @intCast(@divTrunc(D + 7, 8));
             const tm_max: u32 = if (I <= 1536) 8 else 4;
             const smem: u32 = tm_max * @as(u32, @intCast(I)) * @sizeOf(u16);
@@ -2967,6 +2967,56 @@ const VerifyGraphEntry = struct {
     embed_gpu: ?*anyopaque = null,
 };
 
+const MoeSavedAct = struct {
+    valid: bool = false,
+    router_logits: ?*anyopaque = null,
+    topk_idx: ?*anyopaque = null,
+    topk_w: ?*anyopaque = null,
+    offsets: ?*anyopaque = null,
+    sorted_toks: ?*anyopaque = null,
+    sorted_kpos: ?*anyopaque = null,
+    sorted_w: ?*anyopaque = null,
+    act_bf16: ?*anyopaque = null,
+    gate_up_bf16: ?*anyopaque = null,
+};
+
+const LayerSavedAct = struct {
+    valid: bool = false,
+    q_pre_mg: ?*anyopaque = null,
+    k_pre_mg: ?*anyopaque = null,
+    v_pre_mg: ?*anyopaque = null,
+    mlp_pre_mg: ?*anyopaque = null,
+    glat_bufs: [4]?*anyopaque = .{ null, null, null, null },
+    q_in_bf16: ?*anyopaque = null,
+    q_inv_rms: ?*anyopaque = null,
+    k_in_bf16: ?*anyopaque = null,
+    v_in_bf16: ?*anyopaque = null,
+    k_inv_rms: ?*anyopaque = null,
+    v_inv_rms: ?*anyopaque = null,
+    q_raw: ?*anyopaque = null,
+    q_clipped: ?*anyopaque = null,
+    k_raw: ?*anyopaque = null,
+    k_conv: ?*anyopaque = null,
+    k_clipped: ?*anyopaque = null,
+    v_raw: ?*anyopaque = null,
+    v_conv: ?*anyopaque = null,
+    v_normed: ?*anyopaque = null,
+    v_inv_rms_h: ?*anyopaque = null,
+    k_dyn: ?*anyopaque = null,
+    v_dyn: ?*anyopaque = null,
+    rel_raw: ?*anyopaque = null,
+    rel_clipped: ?*anyopaque = null,
+    sink_ht: ?*anyopaque = null,
+    attn_out: ?*anyopaque = null,
+    lse: ?*anyopaque = null,
+    gate_pre: ?*anyopaque = null,
+    residual_f32: ?*anyopaque = null,
+    mlp_in_bf16: ?*anyopaque = null,
+    mlp_norm_bf16: ?*anyopaque = null,
+    mlp_inv_rms: ?*anyopaque = null,
+    moe: MoeSavedAct = .{},
+};
+
 /// Full Inkling-2-Mini & TML-d24-varloop-research GPU + Heterogeneous CPU/iGPU Engine.
 pub const Inkling2Engine = struct {
     allocator: std.mem.Allocator,
@@ -3020,6 +3070,8 @@ pub const Inkling2Engine = struct {
     cached_kv: ?HybridKvCache = null,
     /// Reusable lightweight suffix KV + SConv state for lockstep batched GRPO decoding (`B <= 4`).
     batch_decode_state: ?kv_cache_mod.BatchDecodeState = null,
+    /// Reusable TierCache across `forwardBackwardEx` calls (eliminates per-step 75 MiB hipHostMalloc/Free).
+    cached_tier_cache: ?rocm.TierCache = null,
     /// 3-tier multi-turn inference prefix KV + ShortConv cache (VRAM <-> Pinned DDR4 <-> NVMe/SSD).
     prefix_cache: prefix_cache_mod.PrefixKvCache = undefined,
     /// Optional lossless DSpark speculator (`mtp.safetensors`, auto-loaded if present in model dir).
@@ -3249,6 +3301,7 @@ pub const Inkling2Engine = struct {
         if (self.decode_graph_io_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.prefill_logits_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.batch_decode_state) |*bds| bds.deinit();
+        if (self.cached_tier_cache) |*tc| tc.deinit();
         if (self.cached_kv) |*kvc| kvc.deinit();
         if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
         if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
@@ -3268,6 +3321,23 @@ pub const Inkling2Engine = struct {
         self.hiprtc.deinit();
         self.hip_ctx.deinit();
         self.allocator.destroy(self);
+    }
+
+    fn ensureTierCache(self: *Inkling2Engine, slot_bytes: usize, num_slots: usize) !*rocm.TierCache {
+        if (self.cached_tier_cache) |*tc| {
+            if (tc.cfg.slot_bytes == slot_bytes and tc.cfg.num_slots >= num_slots) {
+                return tc;
+            }
+            tc.deinit();
+            self.cached_tier_cache = null;
+        }
+        self.cached_tier_cache = try rocm.TierCache.init(self.allocator, &self.hip_ctx, .{
+            .slot_bytes = slot_bytes,
+            .num_slots = num_slots,
+            .tier1_slots = num_slots,
+            .use_vram_staging = true,
+        });
+        return &self.cached_tier_cache.?;
     }
 
     fn ensurePinnedEmbedBuffer(self: *Inkling2Engine, needed_bytes: usize) ![]u16 {
@@ -3580,10 +3650,8 @@ pub const Inkling2Engine = struct {
         kv_cache: ?*HybridKvCache,
         readonly_cache: bool,
         graph_pos_gpu: ?*const anyopaque,
+        save_act: ?*LayerSavedAct,
     ) !void {
-        const mark = self.arena.mark();
-        defer self.arena.resetTo(mark);
-
         const lw = &self.weights.layers[layer_idx];
         const D: u32 = self.cfg.hidden_size;
         const H_q: u32 = self.cfg.numHeads(layer_idx);
@@ -3598,15 +3666,92 @@ pub const Inkling2Engine = struct {
 
         const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
         const td_bf16: usize = @as(usize, T) * D * @sizeOf(u16);
+        const separate_kv = (!lw.is_local or messages_f32 != null);
+
+        // Pre-allocate persistent activation buffers BEFORE `mark` so all layer temporaries
+        // are still reclaimed immediately on return while saved activations persist for backward!
+        if (save_act) |sa| {
+            sa.* = .{};
+            if (messages_f32 != null) {
+                if (lw.attn_query_f32 != null) {
+                    if (lw.is_local) {
+                        sa.q_pre_mg = try self.arena.alloc(td_f32);
+                        sa.k_pre_mg = sa.q_pre_mg;
+                        sa.v_pre_mg = sa.q_pre_mg;
+                    } else {
+                        sa.q_pre_mg = try self.arena.alloc(td_f32);
+                        sa.k_pre_mg = try self.arena.alloc(td_f32);
+                        sa.v_pre_mg = try self.arena.alloc(td_f32);
+                    }
+                }
+                sa.mlp_pre_mg = try self.arena.alloc(td_f32);
+                for (0..4) |ci| {
+                    sa.glat_bufs[ci] = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                }
+            }
+            sa.q_in_bf16 = try self.arena.alloc(td_bf16);
+            sa.q_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+            if (separate_kv) {
+                sa.k_in_bf16 = try self.arena.alloc(td_bf16);
+                sa.v_in_bf16 = try self.arena.alloc(td_bf16);
+                sa.k_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+                sa.v_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+            }
+            sa.q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            sa.q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            if (!lw.is_local) {
+                sa.k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+                sa.v_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+                sa.k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+                sa.v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+            }
+            sa.k_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            sa.k_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            sa.v_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            sa.v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            sa.v_inv_rms_h = try self.arena.alloc(@as(usize, T) * H_kv * @sizeOf(f32));
+            sa.rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+            sa.rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+            sa.sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+            sa.attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            sa.lse = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+            sa.gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            sa.residual_f32 = try self.arena.alloc(td_f32);
+            sa.mlp_in_bf16 = try self.arena.alloc(td_bf16);
+            sa.mlp_norm_bf16 = try self.arena.alloc(td_bf16);
+            sa.mlp_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+
+            const I_moe: usize = self.cfg.intermediate_size;
+            const E_moe: usize = self.cfg.n_routed_experts;
+            const K_top: usize = self.cfg.num_experts_per_tok;
+            if (T >= 16 and T <= 512 and D <= 4096 and I_moe <= 2048 and E_moe <= 512 and K_top <= 16 and (D % 16 == 0) and (I_moe % 16 == 0)) {
+                const max_m: usize = @as(usize, T) * K_top;
+                sa.moe = .{
+                    .valid = true,
+                    .router_logits = try self.arena.alloc(@as(usize, T) * E_moe * @sizeOf(f32)),
+                    .topk_idx = try self.arena.alloc(max_m * @sizeOf(i32)),
+                    .topk_w = try self.arena.alloc(max_m * @sizeOf(f32)),
+                    .offsets = try self.arena.alloc((E_moe + 1) * @sizeOf(i32)),
+                    .sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32)),
+                    .sorted_kpos = try self.arena.alloc(max_m * @sizeOf(i32)),
+                    .sorted_w = try self.arena.alloc(max_m * @sizeOf(f32)),
+                    .act_bf16 = try self.arena.alloc(max_m * I_moe * @sizeOf(u16)),
+                    .gate_up_bf16 = try self.arena.alloc(max_m * 2 * I_moe * @sizeOf(u16)),
+                };
+            }
+            sa.valid = true;
+        }
+
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
 
         // 1-3. Attention Input BlockAttnRes + optional Cross-Pass MessageGate + Cast & RMSNorm -> BF16
         const q_norm_bf16 = try self.arena.alloc(td_bf16);
         const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
         var k_norm_bf16: *anyopaque = q_norm_bf16;
         var v_norm_bf16: *anyopaque = q_norm_bf16;
-        const separate_kv = (!lw.is_local or messages_f32 != null);
         var mlp_msg_f32: ?*const anyopaque = null;
-        const use_tb_bar = (T >= 1 and T <= 8 and D <= 4096 and n_blocks + 1 <= 16);
+        const use_tb_bar = (save_act == null) and (T >= 1 and T <= 8 and D <= 4096 and n_blocks + 1 <= 16);
 
         if (use_tb_bar and lw.attn_query_f32 != null and messages_f32 == null) {
             // Fused T<=8 BlockAttnRes + fp32ToBf16 + RMSNorm in 1 launch (zero FP32 intermediate!)
@@ -3636,7 +3781,10 @@ pub const Inkling2Engine = struct {
             if (lw.attn_query_f32) |aq| {
                 const nq: u32 = if (lw.is_local) 1 else 3;
                 const res_out: ?*const anyopaque = if (precomputed_attn_res) |pre| pre else blk: {
-                    const buf = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
+                    const buf = if (save_act != null and messages_f32 != null and lw.is_local)
+                        save_act.?.q_pre_mg.?
+                    else
+                        try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
                     if (use_tb_bar) {
                         try self.helpers.blockAttnResB(
                             T, block_states_f32, hidden_in_f32, aq, buf,
@@ -3658,9 +3806,9 @@ pub const Inkling2Engine = struct {
                     k_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, D) * @sizeOf(f32));
                     v_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, 2) * D * @sizeOf(f32));
                 } else {
-                    const qb = try self.arena.alloc(td_f32);
-                    const kb = try self.arena.alloc(td_f32);
-                    const vb = try self.arena.alloc(td_f32);
+                    const qb = if (save_act != null and messages_f32 != null) save_act.?.q_pre_mg.? else try self.arena.alloc(td_f32);
+                    const kb = if (save_act != null and messages_f32 != null) save_act.?.k_pre_mg.? else try self.arena.alloc(td_f32);
+                    const vb = if (save_act != null and messages_f32 != null) save_act.?.v_pre_mg.? else try self.arena.alloc(td_f32);
                     try self.helpers.extractQSlice(res_out, qb, T, 3, 0, D, self.compute_stream);
                     try self.helpers.extractQSlice(res_out, kb, T, 3, 1, D, self.compute_stream);
                     try self.helpers.extractQSlice(res_out, vb, T, 3, 2, D, self.compute_stream);
@@ -3701,7 +3849,7 @@ pub const Inkling2Engine = struct {
                 const q_mg = try self.arena.alloc(td_f32);
                 const k_mg = try self.arena.alloc(td_f32);
                 const v_mg = try self.arena.alloc(td_f32);
-                if (T <= 8 and D <= 4096 and R <= 128) {
+                if (save_act == null and T <= 8 and D <= 4096 and R <= 128) {
                     // Multi-block vectorized 3-gate fused T<=8 MessageGate (2 launches across 96 CUs instead of 6!)
                     const gl0 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                     const gl1 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
@@ -3722,6 +3870,10 @@ pub const Inkling2Engine = struct {
                         v_in_f32, mv, gl2, lw.controllers[2].forget_w, lw.controllers[2].gain_w, v_mg,
                         D, R, self.compute_stream,
                     );
+                } else if (save_act) |sa| {
+                    try self.moe.messageGateFwd(q_in_f32, mq, lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, sa.glat_bufs[0], q_mg, T, D, R, eps, self.compute_stream);
+                    try self.moe.messageGateFwd(k_in_f32, mk, lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, sa.glat_bufs[1], k_mg, T, D, R, eps, self.compute_stream);
+                    try self.moe.messageGateFwd(v_in_f32, mv, lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, sa.glat_bufs[2], v_mg, T, D, R, eps, self.compute_stream);
                 } else {
                     const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                     try self.moe.messageGateFwd(q_in_f32, mq, lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, g_lat, q_mg, T, D, R, eps, self.compute_stream);
@@ -3734,7 +3886,7 @@ pub const Inkling2Engine = struct {
             }
 
             // 3. Cast & RMSNorm Q/K/V inputs -> BF16
-            if (T <= 8) {
+            if (save_act == null and T <= 8) {
                 if (separate_kv) {
                     k_norm_bf16 = try self.arena.alloc(td_bf16);
                     v_norm_bf16 = try self.arena.alloc(td_bf16);
@@ -3745,20 +3897,23 @@ pub const Inkling2Engine = struct {
                     try self.helpers.rmsnormF32ToBf16B(T, 1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
                 }
             } else {
-                const q_in_bf16 = try self.arena.alloc(td_bf16);
+                const q_in_bf16 = if (save_act) |sa| sa.q_in_bf16.? else try self.arena.alloc(td_bf16);
+                const q_inv_rms_out: ?*anyopaque = if (save_act) |sa| sa.q_inv_rms else null;
                 try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
-                try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, null, T, D, eps, self.compute_stream);
+                try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, q_inv_rms_out, T, D, eps, self.compute_stream);
                 if (separate_kv) {
-                    const kb_raw = try self.arena.alloc(td_bf16);
-                    const vb_raw = try self.arena.alloc(td_bf16);
+                    const kb_raw = if (save_act) |sa| sa.k_in_bf16.? else try self.arena.alloc(td_bf16);
+                    const vb_raw = if (save_act) |sa| sa.v_in_bf16.? else try self.arena.alloc(td_bf16);
+                    const k_inv_rms_out: ?*anyopaque = if (save_act) |sa| sa.k_inv_rms else null;
+                    const v_inv_rms_out: ?*anyopaque = if (save_act) |sa| sa.v_inv_rms else null;
                     k_norm_bf16 = try self.arena.alloc(td_bf16);
                     v_norm_bf16 = try self.arena.alloc(td_bf16);
                     try self.moe.fp32ToBf16(k_in_f32, kb_raw, @as(usize, T) * D, self.compute_stream);
                     try self.moe.fp32ToBf16(v_in_f32, vb_raw, @as(usize, T) * D, self.compute_stream);
                     const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
                     const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
-                    try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, null, T, D, eps, self.compute_stream);
-                    try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
+                    try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, k_inv_rms_out, T, D, eps, self.compute_stream);
+                    try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, v_inv_rms_out, T, D, eps, self.compute_stream);
                 }
             }
         }
@@ -3766,22 +3921,22 @@ pub const Inkling2Engine = struct {
         // 4. Q/K/V/Rel/Sink/Gate linear projections
         //    Fast path for T == 1: single-launch Wave32 BF16 fused GEMV (bypasses slow M=1 hipBLASLt)
         //    Fast path for 2 <= T <= 8: single-launch Wave32 BF16 batched GEMV (bypasses 8x slow M<=8 hipBLASLt!)
-        const use_t1_gemv = (T == 1 and D <= 4096 and H_q * D_h <= 4096);
-        const use_tb_gemv = (T >= 2 and T <= 8 and D <= 4096 and H_q * D_h <= 3072 and (@as(usize, T) * H_q * D_h * @sizeOf(u16) <= 56 * 1024));
-        const q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const k_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const k_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
-        const rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
-        const gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
-        const k_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16)) else null;
-        const v_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16)) else null;
+        const use_t1_gemv = (save_act == null) and (T == 1 and D <= 4096 and H_q * D_h <= 4096);
+        const use_tb_gemv = (save_act == null) and (T >= 2 and T <= 8 and D <= 4096 and H_q * D_h <= 3072 and (@as(usize, T) * H_q * D_h * @sizeOf(u16) <= 56 * 1024));
+        const q_raw = if (save_act) |sa| sa.q_raw.? else try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const q_clipped = if (save_act) |sa| sa.q_clipped.? else try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const k_raw = if (save_act != null and !lw.is_local) save_act.?.k_raw.? else try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const k_conv = if (save_act) |sa| sa.k_conv.? else try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const k_clipped = if (save_act) |sa| sa.k_clipped.? else try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_raw = if (save_act != null and !lw.is_local) save_act.?.v_raw.? else try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_conv = if (save_act) |sa| sa.v_conv.? else try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const v_normed = if (save_act) |sa| sa.v_normed.? else try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+        const rel_raw = if (save_act) |sa| sa.rel_raw.? else try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const rel_clipped = if (save_act) |sa| sa.rel_clipped.? else try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+        const gate_pre = if (save_act) |sa| sa.gate_pre.? else try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const sink_ht = if (save_act) |sa| sa.sink_ht.? else try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+        const k_dyn: ?*anyopaque = if (!lw.is_local) (if (save_act) |sa| sa.k_dyn.? else try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16))) else null;
+        const v_dyn: ?*anyopaque = if (!lw.is_local) (if (save_act) |sa| sa.v_dyn.? else try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16))) else null;
 
         var sink_for_attn: ?*const anyopaque = sink_ht;
         var sink_is_th: bool = false;
@@ -4054,11 +4209,12 @@ pub const Inkling2Engine = struct {
                 .threshold = self.cfg.qk_l2_clip_threshold,
                 .use_log_scale = false,
             }, self.compute_stream);
-            try self.attn.vRmsNormFwd(v_conv, v_normed, null, T * H_kv, D_h, eps, self.compute_stream);
+            const v_inv_rms_out: ?*anyopaque = if (save_act) |sa| sa.v_inv_rms_h else null;
+            try self.attn.vRmsNormFwd(v_conv, v_normed, v_inv_rms_out, T * H_kv, D_h, eps, self.compute_stream);
         }
 
         // 5. Attention (FlashAttention-2 prefill/training OR FlashAttention single-token decode)
-        const attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+        const attn_out = if (save_act) |sa| sa.attn_out.? else try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const swa_win: u32 = if (lw.is_local) self.cfg.sliding_window_size else 0;
         const pin_len: u32 = if (lw.is_local) pinned_prefix_len else 0;
 
@@ -4206,7 +4362,7 @@ pub const Inkling2Engine = struct {
                 .rel_proj = lw.rel_proj,
                 .sink = sink_ht,
                 .o = attn_out,
-                .lse = null,
+                .lse = if (save_act) |sa| sa.lse else null,
             }, .{
                 .T = T,
                 .H_q = H_q,
@@ -4220,7 +4376,7 @@ pub const Inkling2Engine = struct {
         }
 
         // 6. Gated Output Projection + Post-Attention ShortConv + Mid-layer Block Boundary Residual
-        const residual_f32 = try self.arena.alloc(td_f32);
+        const residual_f32 = if (save_act) |sa| sa.residual_f32.? else try self.arena.alloc(td_f32);
         var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
         var mlp_n_blocks: u32 = n_blocks;
         const attn_st_io = if (conv_slot) |cs| cs.attn_state else null;
@@ -4336,8 +4492,8 @@ pub const Inkling2Engine = struct {
         }
 
         // 7-8. MLP Input BlockAttnRes + optional MessageGate + MLP RMSNorm -> BF16
-        const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
-        const use_tb_mlp_bar = (T >= 1 and T <= 8 and D <= 4096 and mlp_n_blocks + 1 <= 16);
+        const mlp_norm_bf16 = if (save_act) |sa| sa.mlp_norm_bf16.? else try self.arena.alloc(td_bf16);
+        const use_tb_mlp_bar = (save_act == null) and (T >= 1 and T <= 8 and D <= 4096 and mlp_n_blocks + 1 <= 16);
         if (use_tb_mlp_bar and mlp_msg_f32 == null) {
             try self.helpers.blockAttnResB(
                 T, mlp_blocks_f32, residual_f32, lw.mlp_query_f32, null,
@@ -4346,7 +4502,10 @@ pub const Inkling2Engine = struct {
                 mlp_n_blocks, 1, D, eps, self.compute_stream,
             );
         } else {
-            var mlp_in_f32 = try self.arena.alloc(td_f32);
+            var mlp_in_f32 = if (save_act != null and mlp_msg_f32 != null)
+                save_act.?.mlp_pre_mg.?
+            else
+                try self.arena.alloc(td_f32);
             if (use_tb_mlp_bar) {
                 try self.helpers.blockAttnResB(
                     T, mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32,
@@ -4358,9 +4517,9 @@ pub const Inkling2Engine = struct {
             }
 
             if (mlp_msg_f32) |mm| {
-                const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                const g_lat = if (save_act) |sa| sa.glat_bufs[3].? else try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                 const mlp_mg = try self.arena.alloc(td_f32);
-                if (T <= 8 and D <= 4096 and R <= 128) {
+                if (save_act == null and T <= 8 and D <= 4096 and R <= 128) {
                     try self.helpers.msgGateDownB(
                         T,
                         1,
@@ -4383,17 +4542,18 @@ pub const Inkling2Engine = struct {
                 mlp_in_f32 = mlp_mg;
             }
 
-            if (T <= 8) {
+            if (save_act == null and T <= 8) {
                 try self.helpers.rmsnormF32ToBf16B(T, 1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
             } else {
-                const mlp_in_bf16 = try self.arena.alloc(td_bf16);
+                const mlp_in_bf16 = if (save_act) |sa| sa.mlp_in_bf16.? else try self.arena.alloc(td_bf16);
+                const mlp_inv_rms_out: ?*anyopaque = if (save_act) |sa| sa.mlp_inv_rms else null;
                 try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
-                try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, null, T, D, eps, self.compute_stream);
+                try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, mlp_inv_rms_out, T, D, eps, self.compute_stream);
             }
         }
 
         const moe_out_bf16 = try self.arena.alloc(td_bf16);
-        try self.runSparseMoeForward(lw, mlp_norm_bf16, moe_out_bf16, T);
+        try self.runSparseMoeForward(lw, mlp_norm_bf16, moe_out_bf16, T, if (save_act) |sa| &sa.moe else null);
 
         const mlp_st_io = if (conv_slot) |cs| cs.mlp_state else null;
         if (T == 1 and K_conv <= 8) {
@@ -4456,6 +4616,7 @@ pub const Inkling2Engine = struct {
         x_bf16: ?*const anyopaque,
         out_bf16: ?*anyopaque,
         T: u32,
+        save_moe: ?*MoeSavedAct,
     ) !void {
         const mark = self.arena.mark();
         defer self.arena.resetTo(mark);
@@ -4464,6 +4625,7 @@ pub const Inkling2Engine = struct {
         const I: usize = self.cfg.intermediate_size;
         const E: usize = self.cfg.n_routed_experts;
         const K_top: usize = self.cfg.num_experts_per_tok;
+        const use_saved_moe = (save_moe != null and save_moe.?.valid);
 
         // Selective K_top-expert fused T=1 decode MoE (BF16/NVFP4/MXFP8) with ZERO host syncs
         const fmt_aligned = (lw.expert_format != .nvfp4) or ((D % 16 == 0) and (I % 16 == 0));
@@ -4538,11 +4700,11 @@ pub const Inkling2Engine = struct {
         }
 
         // Router logits: X[T, D] @ router_w^T[D, E] -> FP32 [T, E]
-        const router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
+        const router_logits = if (use_saved_moe) save_moe.?.router_logits.? else try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
         try self.blas.gemmBf16ToF32(T, E, D, 1.0, x_bf16, false, lw.router_w, true, 0.0, router_logits, self.compute_stream);
 
-        const topk_idx = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(i32));
-        const topk_w = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(f32));
+        const topk_idx = if (use_saved_moe) save_moe.?.topk_idx.? else try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(i32));
+        const topk_w = if (use_saved_moe) save_moe.?.topk_w.? else try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(f32));
         try self.moe.moeRouterTopkFwd(router_logits, lw.router_bias_f32, topk_idx, topk_w, T, E, K_top, self.cfg.route_scale, self.compute_stream);
 
         const out_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
@@ -4551,17 +4713,19 @@ pub const Inkling2Engine = struct {
         // Zero host syncs, zero BF16 dequant buffer in VRAM, zero tiny hipBLASLt GEMMs!
         if (T >= 2 and T <= 512 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
             const max_m: usize = @as(usize, T) * K_top;
-            const offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
-            const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
-            const sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
-            const act_bf16 = try self.arena.alloc(max_m * I * @sizeOf(u16));
+            const offsets = if (use_saved_moe) save_moe.?.offsets.? else try self.arena.alloc((E + 1) * @sizeOf(i32));
+            const sorted_toks = if (use_saved_moe) save_moe.?.sorted_toks.? else try self.arena.alloc(max_m * @sizeOf(i32));
+            const sorted_kpos: ?*anyopaque = if (use_saved_moe) save_moe.?.sorted_kpos else null;
+            const sorted_w = if (use_saved_moe) save_moe.?.sorted_w.? else try self.arena.alloc(max_m * @sizeOf(f32));
+            const act_bf16 = if (use_saved_moe) save_moe.?.act_bf16.? else try self.arena.alloc(max_m * I * @sizeOf(u16));
+            const gate_up_bf16: ?*anyopaque = if (use_saved_moe) save_moe.?.gate_up_bf16 else null;
 
             try self.helpers.moeSmallBatchBuildMap(
                 topk_idx,
                 topk_w,
                 offsets,
                 sorted_toks,
-                null,
+                sorted_kpos,
                 sorted_w,
                 @intCast(T),
                 @intCast(K_top),
@@ -4584,7 +4748,7 @@ pub const Inkling2Engine = struct {
                 offsets,
                 sorted_toks,
                 act_bf16,
-                null,
+                gate_up_bf16,
                 @intCast(D),
                 @intCast(I),
                 @intCast(E),
@@ -4746,8 +4910,9 @@ pub const Inkling2Engine = struct {
         try self.moe.fp32ToBf16(out_f32, out_bf16, @as(usize, T) * D, self.compute_stream);
     }
 
-    /// Recompute layer forward activations & execute exact reverse-mode backward for one physical layer.
-    /// Accumulates gradients into `d_hidden_in_f32`, `d_block_states_f32`, and optional `d_messages_f32`.
+    /// Recompute (or reuse saved) layer forward activations & execute exact reverse-mode backward
+    /// for one physical layer. Accumulates gradients into `d_hidden_in_f32`, `d_block_states_f32`,
+    /// and optional `d_messages_f32`.
     fn runLayerBackward(
         self: *Inkling2Engine,
         layer_idx: u32,
@@ -4761,6 +4926,7 @@ pub const Inkling2Engine = struct {
         d_hidden_in_f32: ?*anyopaque, // [T, D] FP32 (output)
         d_block_states_f32: ?*anyopaque, // [T, n_blocks, D] FP32 (accumulated)
         d_messages_f32: ?*anyopaque, // [T, 4, D] FP32 (optional output)
+        saved_act: ?*const LayerSavedAct,
     ) !void {
         const mark = self.arena.mark();
         defer self.arena.resetTo(mark);
@@ -4781,110 +4947,8 @@ pub const Inkling2Engine = struct {
 
         const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
         const td_bf16: usize = @as(usize, T) * D * @sizeOf(u16);
-
-        // --- Recompute Forward intermediates inside arena ---
-        const attn_nq: u32 = if (lw.is_local) 1 else 3;
-        var attn_res_out: ?*anyopaque = null;
-        var q_pre_mg: ?*const anyopaque = hidden_in_f32;
-        var k_pre_mg: ?*const anyopaque = hidden_in_f32;
-        var v_pre_mg: ?*const anyopaque = hidden_in_f32;
-        if (lw.attn_query_f32) |aq| {
-            attn_res_out = try self.arena.alloc(@as(usize, T) * attn_nq * D * @sizeOf(f32));
-            try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, attn_res_out, T, n_blocks, attn_nq, D, eps, self.compute_stream);
-            if (lw.is_local) {
-                q_pre_mg = attn_res_out;
-                k_pre_mg = attn_res_out;
-                v_pre_mg = attn_res_out;
-            } else {
-                const qb = try self.arena.alloc(td_f32);
-                const kb = try self.arena.alloc(td_f32);
-                const vb = try self.arena.alloc(td_f32);
-                try self.helpers.extractQSlice(attn_res_out, qb, T, 3, 0, D, self.compute_stream);
-                try self.helpers.extractQSlice(attn_res_out, kb, T, 3, 1, D, self.compute_stream);
-                try self.helpers.extractQSlice(attn_res_out, vb, T, 3, 2, D, self.compute_stream);
-                q_pre_mg = qb;
-                k_pre_mg = kb;
-                v_pre_mg = vb;
-            }
-        }
-
-        var q_in_f32 = q_pre_mg;
-        var k_in_f32 = k_pre_mg;
-        var v_in_f32 = v_pre_mg;
-        var msg_slices: [4]?*anyopaque = .{ null, null, null, null };
-        var glat_bufs: [4]?*anyopaque = .{ null, null, null, null };
-        if (messages_f32) |msgs| {
-            for (0..4) |ci| {
-                msg_slices[ci] = try self.arena.alloc(td_f32);
-                glat_bufs[ci] = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
-                try self.helpers.extractQSlice(msgs, msg_slices[ci], T, 4, @intCast(ci), D, self.compute_stream);
-            }
-            const q_mg = try self.arena.alloc(td_f32);
-            const k_mg = try self.arena.alloc(td_f32);
-            const v_mg = try self.arena.alloc(td_f32);
-            try self.moe.messageGateFwd(q_pre_mg, msg_slices[0], lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, glat_bufs[0], q_mg, T, D, R, eps, self.compute_stream);
-            try self.moe.messageGateFwd(k_pre_mg, msg_slices[1], lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, glat_bufs[1], k_mg, T, D, R, eps, self.compute_stream);
-            try self.moe.messageGateFwd(v_pre_mg, msg_slices[2], lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, glat_bufs[2], v_mg, T, D, R, eps, self.compute_stream);
-            q_in_f32 = q_mg;
-            k_in_f32 = k_mg;
-            v_in_f32 = v_mg;
-        }
-
-        const q_in_bf16 = try self.arena.alloc(td_bf16);
-        const q_norm_bf16 = try self.arena.alloc(td_bf16);
-        const q_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
-        try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
         const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
-        try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, q_inv_rms, T, D, eps, self.compute_stream);
-
         const separate_kv = (!lw.is_local or messages_f32 != null);
-        var k_in_bf16: *anyopaque = q_in_bf16;
-        var v_in_bf16: *anyopaque = q_in_bf16;
-        var k_norm_bf16: *anyopaque = q_norm_bf16;
-        var v_norm_bf16: *anyopaque = q_norm_bf16;
-        var k_inv_rms: *anyopaque = q_inv_rms;
-        var v_inv_rms: *anyopaque = q_inv_rms;
-        if (separate_kv) {
-            k_in_bf16 = try self.arena.alloc(td_bf16);
-            v_in_bf16 = try self.arena.alloc(td_bf16);
-            k_norm_bf16 = try self.arena.alloc(td_bf16);
-            v_norm_bf16 = try self.arena.alloc(td_bf16);
-            k_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
-            v_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
-            try self.moe.fp32ToBf16(k_in_f32, k_in_bf16, @as(usize, T) * D, self.compute_stream);
-            try self.moe.fp32ToBf16(v_in_f32, v_in_bf16, @as(usize, T) * D, self.compute_stream);
-            const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
-            const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
-            try self.attn.rmsNormFwd(k_in_bf16, k_nw, null, k_norm_bf16, k_inv_rms, T, D, eps, self.compute_stream);
-            try self.attn.rmsNormFwd(v_in_bf16, v_nw, null, v_norm_bf16, v_inv_rms, T, D, eps, self.compute_stream);
-        }
-
-        const q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const k_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const k_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
-        const v_inv_rms_h = try self.arena.alloc(@as(usize, T) * H_kv * @sizeOf(f32));
-        const rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
-        const rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
-        const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
-        const sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
-        const attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const lse = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
-        const gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const proj_out = try self.arena.alloc(td_bf16);
-        const attn_conv_out = try self.arena.alloc(td_bf16);
-
-        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
-        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, k_norm_bf16, false, lw.wk, true, 0.0, k_raw, self.compute_stream);
-        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, v_norm_bf16, false, lw.wv, true, 0.0, v_raw, self.compute_stream);
-        try self.blas.gemmBf16(T, H_q * d_rel, D, 1.0, q_norm_bf16, false, lw.wr, true, 0.0, rel_raw, self.compute_stream);
-        try self.blas.gemmBf16ToF32(T, H_q, D, 1.0, q_norm_bf16, false, lw.sink_proj, true, 0.0, sink_th, self.compute_stream);
-        try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
 
         const q_clip_cfg = kernels_attn.L2ClipConfig{
             .T = T,
@@ -4912,77 +4976,270 @@ pub const Inkling2Engine = struct {
             .use_log_scale = false,
         };
 
-        try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, q_clip_cfg, self.compute_stream);
-        try self.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, rel_clip_cfg, self.compute_stream);
-
+        var q_pre_mg: ?*const anyopaque = hidden_in_f32;
+        var k_pre_mg: ?*const anyopaque = hidden_in_f32;
+        var v_pre_mg: ?*const anyopaque = hidden_in_f32;
+        var msg_slices: [4]?*anyopaque = .{ null, null, null, null };
+        var glat_bufs: [4]?*anyopaque = .{ null, null, null, null };
+        var q_in_bf16: *anyopaque = undefined;
+        var q_inv_rms: *anyopaque = undefined;
+        var k_in_bf16: *anyopaque = undefined;
+        var v_in_bf16: *anyopaque = undefined;
+        var k_inv_rms: *anyopaque = undefined;
+        var v_inv_rms: *anyopaque = undefined;
+        var q_raw: *anyopaque = undefined;
+        var q_clipped: *anyopaque = undefined;
+        var k_raw: *anyopaque = undefined;
+        var k_conv: *anyopaque = undefined;
+        var k_clipped: *anyopaque = undefined;
+        var v_raw: *anyopaque = undefined;
+        var v_conv: *anyopaque = undefined;
+        var v_normed: *anyopaque = undefined;
+        var v_inv_rms_h: *anyopaque = undefined;
+        var rel_raw: *anyopaque = undefined;
+        var rel_clipped: *anyopaque = undefined;
+        var sink_ht: *anyopaque = undefined;
+        var attn_out: *anyopaque = undefined;
+        var lse: *anyopaque = undefined;
+        var gate_pre: *anyopaque = undefined;
+        var proj_out: *anyopaque = undefined;
         var k_dyn: ?*anyopaque = null;
         var v_dyn: ?*anyopaque = null;
-        if (lw.is_local) {
-            try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, null, k_conv, null, T, H_kv * D_h, K_conv, self.compute_stream);
-            try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, null, v_conv, null, T, H_kv * D_h, K_conv, self.compute_stream);
-        } else {
-            k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
-            v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
-            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
-            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
-            try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, null, k_conv, null, T, H_kv, D_h, K_conv, self.compute_stream);
-            try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, null, v_conv, null, T, H_kv, D_h, K_conv, self.compute_stream);
-        }
-        try self.attn.l2ClipFwd(k_conv, null, null, null, k_clipped, k_clip_cfg, self.compute_stream);
-        try self.attn.vRmsNormFwd(v_conv, v_normed, v_inv_rms_h, T * H_kv, D_h, eps, self.compute_stream);
-
-        try self.attn.flashAttnFwd(.{
-            .q = q_clipped,
-            .k = k_clipped,
-            .v = v_normed,
-            .rel_states = rel_clipped,
-            .rel_proj = lw.rel_proj,
-            .sink = sink_ht,
-            .o = attn_out,
-            .lse = lse,
-        }, .{
-            .T = T,
-            .H_q = H_q,
-            .H_kv = H_kv,
-            .D = D_h,
-            .rel_extent = rel_ext,
-            .d_rel = d_rel,
-            .sliding_window = swa_win,
-            .pinned_prefix_len = pin_len,
-        }, self.compute_stream);
-
-        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
-        try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
-        try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
-        try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, null, attn_conv_out, null, T, D, K_conv, self.compute_stream);
-
-        // Mid-layer residual & MLP BlockAttnRes forward
-        const residual_f32 = try self.arena.alloc(td_f32);
+        var residual_f32: *anyopaque = undefined;
         var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
         var mlp_n_blocks: u32 = n_blocks;
-        if (is_boundary) {
-            try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
-            const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
-            try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
-            mlp_blocks_f32 = packed_blocks;
-            mlp_n_blocks = n_blocks + 1;
+        var mlp_pre_mg: *anyopaque = undefined;
+        var mlp_in_bf16: *anyopaque = undefined;
+        var mlp_norm_bf16: *anyopaque = undefined;
+        var mlp_inv_rms: *anyopaque = undefined;
+        var saved_moe: ?*const MoeSavedAct = null;
+
+        if (saved_act != null and saved_act.?.valid) {
+            // Fast path: reuse exact in-arena forward activations (ZERO forward recompute!)
+            const sa = saved_act.?;
+            if (messages_f32) |msgs| {
+                for (0..4) |ci| {
+                    msg_slices[ci] = try self.arena.alloc(td_f32);
+                    try self.helpers.extractQSlice(msgs, msg_slices[ci], T, 4, @intCast(ci), D, self.compute_stream);
+                }
+                glat_bufs = sa.glat_bufs;
+                if (lw.attn_query_f32 != null) {
+                    q_pre_mg = sa.q_pre_mg;
+                    k_pre_mg = sa.k_pre_mg;
+                    v_pre_mg = sa.v_pre_mg;
+                }
+            }
+            q_in_bf16 = sa.q_in_bf16.?;
+            q_inv_rms = sa.q_inv_rms.?;
+            if (separate_kv) {
+                k_in_bf16 = sa.k_in_bf16.?;
+                v_in_bf16 = sa.v_in_bf16.?;
+                k_inv_rms = sa.k_inv_rms.?;
+                v_inv_rms = sa.v_inv_rms.?;
+            } else {
+                k_in_bf16 = q_in_bf16;
+                v_in_bf16 = q_in_bf16;
+                k_inv_rms = q_inv_rms;
+                v_inv_rms = q_inv_rms;
+            }
+            q_raw = sa.q_raw.?;
+            q_clipped = sa.q_clipped.?;
+            k_conv = sa.k_conv.?;
+            k_clipped = sa.k_clipped.?;
+            v_conv = sa.v_conv.?;
+            v_normed = sa.v_normed.?;
+            v_inv_rms_h = sa.v_inv_rms_h.?;
+            k_raw = if (sa.k_raw) |kr| kr else k_conv;
+            v_raw = if (sa.v_raw) |vr| vr else v_conv;
+            k_dyn = sa.k_dyn;
+            v_dyn = sa.v_dyn;
+            rel_raw = sa.rel_raw.?;
+            rel_clipped = sa.rel_clipped.?;
+            sink_ht = sa.sink_ht.?;
+            attn_out = sa.attn_out.?;
+            lse = sa.lse.?;
+            gate_pre = sa.gate_pre.?;
+            residual_f32 = sa.residual_f32.?;
+            mlp_in_bf16 = sa.mlp_in_bf16.?;
+            mlp_norm_bf16 = sa.mlp_norm_bf16.?;
+            mlp_inv_rms = sa.mlp_inv_rms.?;
+            proj_out = mlp_norm_bf16;
+            mlp_pre_mg = if (sa.mlp_pre_mg) |mp| mp else residual_f32;
+            if (is_boundary) {
+                const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                mlp_blocks_f32 = packed_blocks;
+                mlp_n_blocks = n_blocks + 1;
+            }
+            if (sa.moe.valid) {
+                saved_moe = &sa.moe;
+            }
         } else {
-            try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
-        }
+            // --- Recompute Forward intermediates inside arena (checkpointed long-context path) ---
+            const attn_nq: u32 = if (lw.is_local) 1 else 3;
+            var attn_res_out: ?*anyopaque = null;
+            if (lw.attn_query_f32) |aq| {
+                attn_res_out = try self.arena.alloc(@as(usize, T) * attn_nq * D * @sizeOf(f32));
+                try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, attn_res_out, T, n_blocks, attn_nq, D, eps, self.compute_stream);
+                if (lw.is_local) {
+                    q_pre_mg = attn_res_out;
+                    k_pre_mg = attn_res_out;
+                    v_pre_mg = attn_res_out;
+                } else {
+                    const qb = try self.arena.alloc(td_f32);
+                    const kb = try self.arena.alloc(td_f32);
+                    const vb = try self.arena.alloc(td_f32);
+                    try self.helpers.extractQSlice(attn_res_out, qb, T, 3, 0, D, self.compute_stream);
+                    try self.helpers.extractQSlice(attn_res_out, kb, T, 3, 1, D, self.compute_stream);
+                    try self.helpers.extractQSlice(attn_res_out, vb, T, 3, 2, D, self.compute_stream);
+                    q_pre_mg = qb;
+                    k_pre_mg = kb;
+                    v_pre_mg = vb;
+                }
+            }
 
-        const mlp_pre_mg = try self.arena.alloc(td_f32);
-        try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_pre_mg, T, mlp_n_blocks, 1, D, eps, self.compute_stream);
-        var mlp_in_f32: *anyopaque = mlp_pre_mg;
-        if (messages_f32 != null) {
-            mlp_in_f32 = try self.arena.alloc(td_f32);
-            try self.moe.messageGateFwd(mlp_pre_mg, msg_slices[3], lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, glat_bufs[3], mlp_in_f32, T, D, R, eps, self.compute_stream);
-        }
+            var q_in_f32 = q_pre_mg;
+            var k_in_f32 = k_pre_mg;
+            var v_in_f32 = v_pre_mg;
+            if (messages_f32) |msgs| {
+                for (0..4) |ci| {
+                    msg_slices[ci] = try self.arena.alloc(td_f32);
+                    glat_bufs[ci] = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                    try self.helpers.extractQSlice(msgs, msg_slices[ci], T, 4, @intCast(ci), D, self.compute_stream);
+                }
+                const q_mg = try self.arena.alloc(td_f32);
+                const k_mg = try self.arena.alloc(td_f32);
+                const v_mg = try self.arena.alloc(td_f32);
+                try self.moe.messageGateFwd(q_pre_mg, msg_slices[0], lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, glat_bufs[0], q_mg, T, D, R, eps, self.compute_stream);
+                try self.moe.messageGateFwd(k_pre_mg, msg_slices[1], lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, glat_bufs[1], k_mg, T, D, R, eps, self.compute_stream);
+                try self.moe.messageGateFwd(v_pre_mg, msg_slices[2], lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, glat_bufs[2], v_mg, T, D, R, eps, self.compute_stream);
+                q_in_f32 = q_mg;
+                k_in_f32 = k_mg;
+                v_in_f32 = v_mg;
+            }
 
-        const mlp_in_bf16 = try self.arena.alloc(td_bf16);
-        const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
-        const mlp_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
-        try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
-        try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, mlp_inv_rms, T, D, eps, self.compute_stream);
+            q_in_bf16 = try self.arena.alloc(td_bf16);
+            const q_norm_bf16 = try self.arena.alloc(td_bf16);
+            q_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+            try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
+            try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, q_inv_rms, T, D, eps, self.compute_stream);
+
+            k_in_bf16 = q_in_bf16;
+            v_in_bf16 = q_in_bf16;
+            var k_norm_bf16: *anyopaque = q_norm_bf16;
+            var v_norm_bf16: *anyopaque = q_norm_bf16;
+            k_inv_rms = q_inv_rms;
+            v_inv_rms = q_inv_rms;
+            if (separate_kv) {
+                k_in_bf16 = try self.arena.alloc(td_bf16);
+                v_in_bf16 = try self.arena.alloc(td_bf16);
+                k_norm_bf16 = try self.arena.alloc(td_bf16);
+                v_norm_bf16 = try self.arena.alloc(td_bf16);
+                k_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+                v_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+                try self.moe.fp32ToBf16(k_in_f32, k_in_bf16, @as(usize, T) * D, self.compute_stream);
+                try self.moe.fp32ToBf16(v_in_f32, v_in_bf16, @as(usize, T) * D, self.compute_stream);
+                const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+                const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+                try self.attn.rmsNormFwd(k_in_bf16, k_nw, null, k_norm_bf16, k_inv_rms, T, D, eps, self.compute_stream);
+                try self.attn.rmsNormFwd(v_in_bf16, v_nw, null, v_norm_bf16, v_inv_rms, T, D, eps, self.compute_stream);
+            }
+
+            q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            k_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            k_clipped = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            v_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            v_conv = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
+            v_inv_rms_h = try self.arena.alloc(@as(usize, T) * H_kv * @sizeOf(f32));
+            rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+            rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
+            const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
+            sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+            attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            lse = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+            gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            proj_out = try self.arena.alloc(td_bf16);
+            const attn_conv_out = try self.arena.alloc(td_bf16);
+
+            try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
+            try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, k_norm_bf16, false, lw.wk, true, 0.0, k_raw, self.compute_stream);
+            try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, v_norm_bf16, false, lw.wv, true, 0.0, v_raw, self.compute_stream);
+            try self.blas.gemmBf16(T, H_q * d_rel, D, 1.0, q_norm_bf16, false, lw.wr, true, 0.0, rel_raw, self.compute_stream);
+            try self.blas.gemmBf16ToF32(T, H_q, D, 1.0, q_norm_bf16, false, lw.sink_proj, true, 0.0, sink_th, self.compute_stream);
+            try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+
+            try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, q_clip_cfg, self.compute_stream);
+            try self.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, rel_clip_cfg, self.compute_stream);
+
+            if (lw.is_local) {
+                try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, null, k_conv, null, T, H_kv * D_h, K_conv, self.compute_stream);
+                try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, null, v_conv, null, T, H_kv * D_h, K_conv, self.compute_stream);
+            } else {
+                k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+                v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
+                try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
+                try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+                try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, null, k_conv, null, T, H_kv, D_h, K_conv, self.compute_stream);
+                try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, null, v_conv, null, T, H_kv, D_h, K_conv, self.compute_stream);
+            }
+            try self.attn.l2ClipFwd(k_conv, null, null, null, k_clipped, k_clip_cfg, self.compute_stream);
+            try self.attn.vRmsNormFwd(v_conv, v_normed, v_inv_rms_h, T * H_kv, D_h, eps, self.compute_stream);
+
+            try self.attn.flashAttnFwd(.{
+                .q = q_clipped,
+                .k = k_clipped,
+                .v = v_normed,
+                .rel_states = rel_clipped,
+                .rel_proj = lw.rel_proj,
+                .sink = sink_ht,
+                .o = attn_out,
+                .lse = lse,
+            }, .{
+                .T = T,
+                .H_q = H_q,
+                .H_kv = H_kv,
+                .D = D_h,
+                .rel_extent = rel_ext,
+                .d_rel = d_rel,
+                .sliding_window = swa_win,
+                .pinned_prefix_len = pin_len,
+            }, self.compute_stream);
+
+            try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
+            try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
+            try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
+            try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, null, attn_conv_out, null, T, D, K_conv, self.compute_stream);
+
+            // Mid-layer residual & MLP BlockAttnRes forward
+            residual_f32 = try self.arena.alloc(td_f32);
+            if (is_boundary) {
+                try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
+                const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                mlp_blocks_f32 = packed_blocks;
+                mlp_n_blocks = n_blocks + 1;
+            } else {
+                try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+            }
+
+            mlp_pre_mg = try self.arena.alloc(td_f32);
+            try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_pre_mg, T, mlp_n_blocks, 1, D, eps, self.compute_stream);
+            var mlp_in_f32: *anyopaque = mlp_pre_mg;
+            if (messages_f32 != null) {
+                mlp_in_f32 = try self.arena.alloc(td_f32);
+                try self.moe.messageGateFwd(mlp_pre_mg, msg_slices[3], lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, glat_bufs[3], mlp_in_f32, T, D, R, eps, self.compute_stream);
+            }
+
+            mlp_in_bf16 = try self.arena.alloc(td_bf16);
+            mlp_norm_bf16 = try self.arena.alloc(td_bf16);
+            mlp_inv_rms = try self.arena.alloc(@as(usize, T) * @sizeOf(f32));
+            try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
+            try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, mlp_inv_rms, T, D, eps, self.compute_stream);
+        }
 
         // --- Reverse-Mode Backward ---
         // 1. Residual + Post-MLP ShortConv backward
@@ -4996,7 +5253,7 @@ pub const Inkling2Engine = struct {
 
         // 2. Sparse MoE backward -> d_mlp_norm_bf16
         const d_mlp_norm_bf16 = try self.arena.alloc(td_bf16);
-        try self.runSparseMoeBackward(lw, mlp_norm_bf16, d_moe_out_bf16, d_mlp_norm_bf16, T);
+        try self.runSparseMoeBackward(lw, mlp_norm_bf16, d_moe_out_bf16, d_mlp_norm_bf16, T, saved_moe);
 
         // 3. MLP RMSNorm backward -> d_mlp_in_f32
         const d_mlp_in_bf16 = try self.arena.alloc(td_bf16);
@@ -5216,6 +5473,7 @@ pub const Inkling2Engine = struct {
         d_out_bf16: ?*const anyopaque,
         d_x_bf16: ?*anyopaque,
         T: u32,
+        saved_moe: ?*const MoeSavedAct,
     ) !void {
         const mark = self.arena.mark();
         defer self.arena.resetTo(mark);
@@ -5225,12 +5483,23 @@ pub const Inkling2Engine = struct {
         const E: usize = self.cfg.n_routed_experts;
         const K_top: usize = self.cfg.num_experts_per_tok;
 
-        const router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
-        try self.blas.gemmBf16ToF32(T, E, D, 1.0, x_bf16, false, lw.router_w, true, 0.0, router_logits, self.compute_stream);
+        const use_saved = (saved_moe != null and saved_moe.?.valid);
+        var router_logits: *anyopaque = undefined;
+        var topk_idx: *anyopaque = undefined;
+        var topk_w: *anyopaque = undefined;
+        if (use_saved) {
+            const sm = saved_moe.?;
+            router_logits = sm.router_logits.?;
+            topk_idx = sm.topk_idx.?;
+            topk_w = sm.topk_w.?;
+        } else {
+            router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
+            try self.blas.gemmBf16ToF32(T, E, D, 1.0, x_bf16, false, lw.router_w, true, 0.0, router_logits, self.compute_stream);
 
-        const topk_idx = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(i32));
-        const topk_w = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(f32));
-        try self.moe.moeRouterTopkFwd(router_logits, lw.router_bias_f32, topk_idx, topk_w, T, E, K_top, self.cfg.route_scale, self.compute_stream);
+            topk_idx = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(i32));
+            topk_w = try self.arena.alloc(@as(usize, T) * K_top * @sizeOf(f32));
+            try self.moe.moeRouterTopkFwd(router_logits, lw.router_bias_f32, topk_idx, topk_w, T, E, K_top, self.cfg.route_scale, self.compute_stream);
+        }
 
         const d_x_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
         const d_topk_w = try self.arena.allocZeroed(@as(usize, T) * K_top * @sizeOf(f32), self.compute_stream);
@@ -5239,27 +5508,8 @@ pub const Inkling2Engine = struct {
         // Zero host syncs, zero BF16 expert dequant buffers, reads W2 ONCE via exact bilinear identity!
         if (T >= 2 and T <= 512 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
             const max_m: usize = @as(usize, T) * K_top;
-            const offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
-            const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
-            const sorted_kpos = try self.arena.alloc(max_m * @sizeOf(i32));
-            const sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
-            const act_bf16 = try self.arena.alloc(max_m * I * @sizeOf(u16));
-            const gate_up_bf16 = try self.arena.alloc(max_m * 2 * I * @sizeOf(u16));
             const d_act_bf16 = try self.arena.alloc(max_m * I * @sizeOf(u16));
             const d_gate_up_bf16 = try self.arena.alloc(max_m * 2 * I * @sizeOf(u16));
-
-            try self.helpers.moeSmallBatchBuildMap(
-                topk_idx,
-                topk_w,
-                offsets,
-                sorted_toks,
-                sorted_kpos,
-                sorted_w,
-                @intCast(T),
-                @intCast(K_top),
-                @intCast(E),
-                self.compute_stream,
-            );
 
             const fmt_i: i32 = switch (lw.expert_format) {
                 .bf16 => 0,
@@ -5267,26 +5517,64 @@ pub const Inkling2Engine = struct {
                 .mxfp8 => 2,
             };
 
-            // 1. Recompute gate_up + act directly from quantized W13
-            try self.helpers.moeSmallBatchW13Swiglu(
-                T,
-                x_bf16,
-                lw.w13_data,
-                lw.w13_scales,
-                lw.w13_amax,
-                offsets,
-                sorted_toks,
-                act_bf16,
-                gate_up_bf16,
-                @intCast(D),
-                @intCast(I),
-                @intCast(E),
-                fmt_i,
-                2688.0,
-                self.cfg.mlp_gate_softcap,
-                self.cfg.mlp_up_softcap,
-                self.compute_stream,
-            );
+            var offsets: *anyopaque = undefined;
+            var sorted_toks: *anyopaque = undefined;
+            var sorted_kpos: *anyopaque = undefined;
+            var sorted_w: *anyopaque = undefined;
+            var act_bf16: *anyopaque = undefined;
+            var gate_up_bf16: *anyopaque = undefined;
+
+            if (use_saved) {
+                // Skip buildMap + 19.5 GB W13 recompute — reuse exact forward act_bf16 + gate_up_bf16!
+                const sm = saved_moe.?;
+                offsets = sm.offsets.?;
+                sorted_toks = sm.sorted_toks.?;
+                sorted_kpos = sm.sorted_kpos.?;
+                sorted_w = sm.sorted_w.?;
+                act_bf16 = sm.act_bf16.?;
+                gate_up_bf16 = sm.gate_up_bf16.?;
+            } else {
+                offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
+                sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
+                sorted_kpos = try self.arena.alloc(max_m * @sizeOf(i32));
+                sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
+                act_bf16 = try self.arena.alloc(max_m * I * @sizeOf(u16));
+                gate_up_bf16 = try self.arena.alloc(max_m * 2 * I * @sizeOf(u16));
+
+                try self.helpers.moeSmallBatchBuildMap(
+                    topk_idx,
+                    topk_w,
+                    offsets,
+                    sorted_toks,
+                    sorted_kpos,
+                    sorted_w,
+                    @intCast(T),
+                    @intCast(K_top),
+                    @intCast(E),
+                    self.compute_stream,
+                );
+
+                // 1. Recompute gate_up + act directly from quantized W13
+                try self.helpers.moeSmallBatchW13Swiglu(
+                    T,
+                    x_bf16,
+                    lw.w13_data,
+                    lw.w13_scales,
+                    lw.w13_amax,
+                    offsets,
+                    sorted_toks,
+                    act_bf16,
+                    gate_up_bf16,
+                    @intCast(D),
+                    @intCast(I),
+                    @intCast(E),
+                    fmt_i,
+                    2688.0,
+                    self.cfg.mlp_gate_softcap,
+                    self.cfg.mlp_up_softcap,
+                    self.compute_stream,
+                );
+            }
 
             // 2. Fused W2 transpose -> d_act_bf16 + exact d_topk_w (reads W2 ONCE!)
             try self.helpers.moeSmallBatchBwdW2Fused(
@@ -5565,13 +5853,12 @@ pub const Inkling2Engine = struct {
         // Max Block AttnRes summaries <= 12
         const max_blocks: u32 = 12;
         const ckpt_slot_bytes: usize = td_f32;
-        var tier_cache: ?rocm.TierCache = if (!skip_backward) try rocm.TierCache.init(self.allocator, &self.hip_ctx, .{
-            .slot_bytes = ckpt_slot_bytes,
-            .num_slots = n_visits + passes + 4,
-            .tier1_slots = n_visits + passes + 4,
-            .use_vram_staging = true,
-        }) else null;
-        defer if (tier_cache) |*tc| tc.deinit();
+        const tier_cache: ?*rocm.TierCache = if (!skip_backward)
+            try self.ensureTierCache(ckpt_slot_bytes, n_visits + passes + 4)
+        else
+            null;
+        const tc_off_before: usize = if (tier_cache) |tc| tc.stats.bytes_offloaded else 0;
+        const tc_pre_before: usize = if (tier_cache) |tc| tc.stats.bytes_prefetched else 0;
 
         // Track block_states on GPU for forward + checkpoint metadata per visit
         const VisitMeta = struct {
@@ -5615,6 +5902,99 @@ pub const Inkling2Engine = struct {
         const visit_blocks_saved = try self.allocator.alloc(?*anyopaque, if (skip_backward) 0 else n_visits);
         defer self.allocator.free(visit_blocks_saved);
 
+        // Decide whether full per-visit forward activations fit inside the already-preallocated VRAM arena
+        // (ZERO extra hipMalloc / ZERO extra peak VRAM; eliminates entire 48-visit forward recompute in backward!).
+        const can_save_acts: bool = blk_sa: {
+            if (skip_backward) break :blk_sa false;
+            const I_moe: usize = self.cfg.intermediate_size;
+            const E_moe: usize = self.cfg.n_routed_experts;
+            const K_top: usize = self.cfg.num_experts_per_tok;
+            if (T_total < 16 or T_total > 512 or D > 4096 or I_moe > 2048 or E_moe > 512 or K_top > 16 or (D % 16 != 0) or (I_moe % 16 != 0)) {
+                break :blk_sa false;
+            }
+            const t_sz: usize = T_total;
+            const td_b: usize = t_sz * D * @sizeOf(u16);
+            const r_sz: usize = self.cfg.loop_config.gate_rank;
+            const d_rel_sz: usize = self.cfg.d_rel;
+            const k_conv_sz: usize = self.cfg.sconv_kernel_size;
+            const max_m: usize = t_sz * K_top;
+            const moe_per_visit: usize = t_sz * E_moe * @sizeOf(f32) +
+                max_m * (3 * @sizeOf(i32) + 2 * @sizeOf(f32) + 3 * I_moe * @sizeOf(u16)) +
+                (E_moe + 1) * @sizeOf(i32);
+            var est: usize = 0;
+            var sim_nb: u32 = 0;
+            // Prelude
+            var sl: u32 = 0;
+            while (sl < core_start) : (sl += 1) {
+                const lw_s = &self.weights.layers[sl];
+                const hq_s: usize = self.cfg.numHeads(sl);
+                const hkv_s: usize = self.cfg.numKvHeads(sl);
+                const dh_s: usize = self.cfg.headDim(sl);
+                est += @as(usize, sim_nb) * td_f32 + moe_per_visit + 16384;
+                est += 3 * td_b + td_f32 + 2 * t_sz * @sizeOf(f32);
+                est += 4 * t_sz * hq_s * dh_s * @sizeOf(u16) + 4 * t_sz * hkv_s * dh_s * @sizeOf(u16);
+                est += 2 * t_sz * hq_s * d_rel_sz * @sizeOf(u16) + 2 * hq_s * t_sz * @sizeOf(f32) + t_sz * hkv_s * @sizeOf(f32);
+                if (!lw_s.is_local) {
+                    est += 2 * td_b + 2 * t_sz * @sizeOf(f32) + 2 * t_sz * hkv_s * dh_s * @sizeOf(u16) + 2 * t_sz * hkv_s * k_conv_sz * @sizeOf(u16);
+                }
+                if (self.cfg.isBlockBoundary(sl)) sim_nb += 1;
+            }
+            const pre_nb = sim_nb;
+            // Loop core
+            var sp: u32 = 0;
+            while (sp < passes) : (sp += 1) {
+                sim_nb = pre_nb;
+                const has_m = (sp > 0);
+                var scl: u32 = 0;
+                while (scl < core_len) : (scl += 1) {
+                    const pl = core_start + scl;
+                    const lw_s = &self.weights.layers[pl];
+                    const hq_s: usize = self.cfg.numHeads(pl);
+                    const hkv_s: usize = self.cfg.numKvHeads(pl);
+                    const dh_s: usize = self.cfg.headDim(pl);
+                    est += @as(usize, sim_nb) * td_f32 + moe_per_visit + 16384;
+                    est += 3 * td_b + td_f32 + 2 * t_sz * @sizeOf(f32);
+                    est += 4 * t_sz * hq_s * dh_s * @sizeOf(u16) + 4 * t_sz * hkv_s * dh_s * @sizeOf(u16);
+                    est += 2 * t_sz * hq_s * d_rel_sz * @sizeOf(u16) + 2 * hq_s * t_sz * @sizeOf(f32) + t_sz * hkv_s * @sizeOf(f32);
+                    if (!lw_s.is_local or has_m) {
+                        est += 2 * td_b + 2 * t_sz * @sizeOf(f32);
+                    }
+                    if (!lw_s.is_local) {
+                        est += 2 * t_sz * hkv_s * dh_s * @sizeOf(u16) + 2 * t_sz * hkv_s * k_conv_sz * @sizeOf(u16);
+                    }
+                    if (has_m) {
+                        est += (if (lw_s.is_local) @as(usize, 2) else @as(usize, 4)) * td_f32 + 4 * t_sz * r_sz * @sizeOf(f32);
+                    }
+                    if (self.cfg.isBlockBoundary(pl)) sim_nb += 1;
+                }
+            }
+            // Coda
+            sl = core_end;
+            while (sl < self.cfg.num_hidden_layers) : (sl += 1) {
+                const lw_s = &self.weights.layers[sl];
+                const hq_s: usize = self.cfg.numHeads(sl);
+                const hkv_s: usize = self.cfg.numKvHeads(sl);
+                const dh_s: usize = self.cfg.headDim(sl);
+                est += @as(usize, sim_nb) * td_f32 + moe_per_visit + 16384;
+                est += 3 * td_b + td_f32 + 2 * t_sz * @sizeOf(f32);
+                est += 4 * t_sz * hq_s * dh_s * @sizeOf(u16) + 4 * t_sz * hkv_s * dh_s * @sizeOf(u16);
+                est += 2 * t_sz * hq_s * d_rel_sz * @sizeOf(u16) + 2 * hq_s * t_sz * @sizeOf(f32) + t_sz * hkv_s * @sizeOf(f32);
+                if (!lw_s.is_local) {
+                    est += 2 * td_b + 2 * t_sz * @sizeOf(f32) + 2 * t_sz * hkv_s * dh_s * @sizeOf(u16) + 2 * t_sz * hkv_s * k_conv_sz * @sizeOf(u16);
+                }
+                if (self.cfg.isBlockBoundary(sl)) sim_nb += 1;
+            }
+            const chunk_t_est: usize = @min(T_tok, 1024);
+            const lm_head_peak: usize = chunk_t_est * V * (@sizeOf(f32) + @sizeOf(u16));
+            const bwd_peak: usize = 5 * @as(usize, max_blocks) * td_f32 + 12 * td_f32 + 3 * max_m * I_moe * @sizeOf(u16) + 16 * 1024 * 1024;
+            est += @max(lm_head_peak, bwd_peak) + 8 * td_f32;
+            break :blk_sa (est <= self.arena.freeBytes());
+        };
+
+        const visit_saved_acts = try self.allocator.alloc(LayerSavedAct, if (can_save_acts) n_visits else 0);
+        defer self.allocator.free(visit_saved_acts);
+        for (visit_saved_acts) |*sa| sa.* = .{};
+
         var visit_cursor: usize = 0;
 
         // --- FORWARD: Prelude [0 .. core_start) ---
@@ -5638,17 +6018,14 @@ pub const Inkling2Engine = struct {
                 };
             }
 
-            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false, null);
+            const sa_ptr: ?*LayerSavedAct = if (can_save_acts) &visit_saved_acts[visit_cursor] else null;
+            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false, null, sa_ptr);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
                 cur_n_blocks += 1;
             }
-            if (skip_backward) {
-                std.mem.swap(*anyopaque, &cur_h, &next_h);
-            } else {
-                try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
-            }
+            std.mem.swap(*anyopaque, &cur_h, &next_h);
             visit_cursor += 1;
         }
 
@@ -5711,17 +6088,14 @@ pub const Inkling2Engine = struct {
                     maybe_msgs = msg_buf;
                 }
 
-                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, null, next_h, null, false, null);
+                const sa_ptr: ?*LayerSavedAct = if (can_save_acts) &visit_saved_acts[visit_cursor] else null;
+                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, null, next_h, null, false, null, sa_ptr);
                 if (self.cfg.isBlockBoundary(phys_l)) {
                     try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                     std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
                     cur_n_blocks += 1;
                 }
-                if (skip_backward) {
-                    std.mem.swap(*anyopaque, &cur_h, &next_h);
-                } else {
-                    try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
-                }
+                std.mem.swap(*anyopaque, &cur_h, &next_h);
                 visit_cursor += 1;
             }
 
@@ -5756,17 +6130,14 @@ pub const Inkling2Engine = struct {
                 };
             }
 
-            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false, null);
+            const sa_ptr: ?*LayerSavedAct = if (can_save_acts) &visit_saved_acts[visit_cursor] else null;
+            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false, null, sa_ptr);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
                 cur_n_blocks += 1;
             }
-            if (skip_backward) {
-                std.mem.swap(*anyopaque, &cur_h, &next_h);
-            } else {
-                try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
-            }
+            std.mem.swap(*anyopaque, &cur_h, &next_h);
             visit_cursor += 1;
         }
 
@@ -5933,7 +6304,7 @@ pub const Inkling2Engine = struct {
         const d_final_res_f32 = try self.arena.alloc(td_f32);
         try self.moe.bf16ToFp32(d_final_in_bf16, d_final_res_f32, @as(usize, T_total) * D, self.compute_stream);
 
-        const d_cur_h = try self.arena.alloc(td_f32);
+        var d_cur_h = try self.arena.alloc(td_f32);
         const d_cur_blocks = try self.arena.allocZeroed(@as(usize, T_total) * max_blocks * D * @sizeOf(f32), self.compute_stream);
         try self.moe.blockAttnResBwd(cur_blocks, pre_final_h, self.weights.final_query_f32, d_final_res_f32, d_cur_blocks, d_cur_h, null, T_total, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, false, self.compute_stream);
 
@@ -5943,8 +6314,16 @@ pub const Inkling2Engine = struct {
         const d_prev_pass_h = try self.arena.allocZeroed(td_f32, self.compute_stream);
         const d_prev_pass_blocks = try self.arena.allocZeroed(@as(usize, T_total) * max_blocks * D * @sizeOf(f32), self.compute_stream);
         const d_msg_buf = try self.arena.alloc(@as(usize, T_total) * 4 * D * @sizeOf(f32));
-        const prefetched_h = try self.arena.alloc(td_f32);
-        const d_next_h = try self.arena.alloc(td_f32);
+        const prefetched_h: [2]*anyopaque = .{
+            try self.arena.alloc(td_f32),
+            try self.arena.alloc(td_f32),
+        };
+        var d_next_h = try self.arena.alloc(td_f32);
+
+        // Double-buffered TierCache prefetch: issue first slot before loop so H2D overlaps with backward!
+        if (n_visits > 0) {
+            try tier_cache.?.prefetchAsync(visit_metas[n_visits - 1].ckpt_h_slot, prefetched_h[(n_visits - 1) & 1], self.compute_stream);
+        }
 
         // Walk all visits in reverse order (`n_visits - 1` down to `0`)
         var vi: usize = n_visits;
@@ -5956,9 +6335,12 @@ pub const Inkling2Engine = struct {
             const phys_l = vm.phys_layer;
             const is_boundary = self.cfg.isBlockBoundary(phys_l);
 
-            // Prefetch layer input checkpoint from TierCache
-            try tier_cache.?.prefetchAsync(vm.ckpt_h_slot, prefetched_h, self.compute_stream);
+            // Wait for current visit's checkpoint H2D, then immediately overlap prefetch of visit `vi - 1`!
+            const cur_prefetched_h = prefetched_h[vi & 1];
             try tier_cache.?.waitReady(vm.ckpt_h_slot, self.compute_stream);
+            if (vi > 0) {
+                try tier_cache.?.prefetchAsync(visit_metas[vi - 1].ckpt_h_slot, prefetched_h[(vi - 1) & 1], self.compute_stream);
+            }
 
             // If this layer appended `hidden_in` to block_states after forward, extract that boundary grad
             var d_boundary_h: ?*anyopaque = null;
@@ -5989,11 +6371,12 @@ pub const Inkling2Engine = struct {
                 maybe_msgs = msg_buf;
             }
 
+            const saved_ptr: ?*const LayerSavedAct = if (can_save_acts) &visit_saved_acts[vi] else null;
             try self.runLayerBackward(
                 phys_l,
                 T_total,
                 pinned_prefix_len,
-                prefetched_h,
+                cur_prefetched_h,
                 visit_blocks_saved[vi],
                 vm.n_blocks_in,
                 maybe_msgs,
@@ -6001,6 +6384,7 @@ pub const Inkling2Engine = struct {
                 d_next_h,
                 d_cur_blocks,
                 if (vm.has_messages) d_msg_buf else null,
+                saved_ptr,
             );
 
             if (d_boundary_h) |dbh| {
@@ -6063,7 +6447,7 @@ pub const Inkling2Engine = struct {
                     }
                 }
             } else {
-                try self.hip_ctx.memcpyAsync(d_cur_h, d_next_h, td_f32, .DeviceToDevice, self.compute_stream);
+                std.mem.swap(*anyopaque, &d_cur_h, &d_next_h);
             }
         }
 
@@ -6084,8 +6468,8 @@ pub const Inkling2Engine = struct {
             .grad_norm = grad_norm,
             .num_tokens = T_tok,
             .active_passes = passes,
-            .tier_cache_bytes_offloaded = tier_cache.?.stats.bytes_offloaded,
-            .tier_cache_bytes_prefetched = tier_cache.?.stats.bytes_prefetched,
+            .tier_cache_bytes_offloaded = tier_cache.?.stats.bytes_offloaded - tc_off_before,
+            .tier_cache_bytes_prefetched = tier_cache.?.stats.bytes_prefetched - tc_pre_before,
         };
     }
 
@@ -7114,7 +7498,7 @@ pub const Inkling2Engine = struct {
         // 1. Prelude
         var l: u32 = 0;
         while (l < core_start) : (l += 1) {
-            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, false, graph_pos_gpu);
+            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, false, graph_pos_gpu, null);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -7215,7 +7599,7 @@ pub const Inkling2Engine = struct {
                     }
                     maybe_msgs = msg_buf;
                 }
-                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, pre_attn_res, step_next_h, kv_cache, false, graph_pos_gpu);
+                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, pre_attn_res, step_next_h, kv_cache, false, graph_pos_gpu, null);
                 if (self.cfg.isBlockBoundary(phys_l)) {
                     try self.helpers.packBlockStates(cur_blocks, cur_h, step_alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                     if (blocks_is_preloop) {
@@ -7360,7 +7744,7 @@ pub const Inkling2Engine = struct {
 
         var l: u32 = core_end;
         while (l < self.cfg.num_hidden_layers) : (l += 1) {
-            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, readonly_cache, graph_pos_gpu);
+            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, readonly_cache, graph_pos_gpu, null);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);

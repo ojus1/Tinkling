@@ -6184,8 +6184,6 @@ __device__ __forceinline__ void sb_tm6_emit(
             const long long gu_base = (long long)row_out * (2LL * I);
             gate_up_bf16[gu_base + i]     = g_h;
             gate_up_bf16[gu_base + I + i] = u_h;
-            gv = bf16_to_f32(g_h);
-            uv = bf16_to_f32(u_h);
         }
         const float g_sc = (gate_cap > 0.0f) ? (gate_cap * fast_tanh_f32_b(gv / gate_cap)) : gv;
         const float u_sc = (up_cap > 0.0f)   ? (up_cap * fast_tanh_f32_b(uv / up_cap))     : uv;
@@ -7189,8 +7187,6 @@ extern "C" __global__ __launch_bounds__(128) void moe_small_batch_w13_swiglu(
                         const long long gu_base = (long long)(t0 + b) * (2LL * I);
                         gate_up_bf16[gu_base + i_row]     = g_h;
                         gate_up_bf16[gu_base + I + i_row] = u_h;
-                        gv = bf16_to_f32(g_h);
-                        uv = bf16_to_f32(u_h);
                     }
                     const float g_sc = (gate_cap > 0.0f) ? (gate_cap * fast_tanh_f32_b(gv / gate_cap)) : gv;
                     const float u_sc = (up_cap > 0.0f)   ? (up_cap * fast_tanh_f32_b(uv / up_cap))     : uv;
@@ -7211,8 +7207,6 @@ extern "C" __global__ __launch_bounds__(128) void moe_small_batch_w13_swiglu(
                             const long long gu_base = (long long)(t0 + b) * (2LL * I);
                             gate_up_bf16[gu_base + i_row]     = g_h;
                             gate_up_bf16[gu_base + I + i_row] = u_h;
-                            gv = bf16_to_f32(g_h);
-                            uv = bf16_to_f32(u_h);
                         }
                         const float g_sc = (gate_cap > 0.0f) ? (gate_cap * fast_tanh_f32_b(gv / gate_cap)) : gv;
                         const float u_sc = (up_cap > 0.0f)   ? (up_cap * fast_tanh_f32_b(uv / up_cap))     : uv;
