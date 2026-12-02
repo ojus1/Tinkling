@@ -512,14 +512,93 @@ pub const HipBlasLt = struct {
                 n_valid += 1;
             }
         }
-        const best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
-        _ = alpha;
-        _ = a_ptr;
-        _ = b_ptr;
-        _ = beta;
-        _ = c_ptr;
-        _ = d_ptr;
-        _ = stream;
+        var best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
+
+        // Targeted top-24 heuristic autotuning strictly for large warmed training GEMMs
+        // (Chunked CE-30 m=1024, V=201024 and MoE-128 Chunk-16 m=768..4096).
+        // Never runs on small prefill/decode shapes (m < 256) or full-sequence attention
+        // projections (m > 4096) to avoid first-call autotune stalls on un-warmed shapes.
+        const work: u128 = @as(u128, key.m) * @as(u128, key.n) * @as(u128, key.k) * @as(u128, key.batch_count);
+        const is_target_shape: bool = key.m >= 256 and key.m <= 4096 and
+            (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000);
+        const ptrs_safe: bool = a_ptr != null and b_ptr != null and d_ptr != null and
+            @intFromPtr(a_ptr.?) != @intFromPtr(d_ptr.?) and
+            @intFromPtr(b_ptr.?) != @intFromPtr(d_ptr.?);
+        const can_autotune: bool = is_target_shape and
+            beta == 0.0 and
+            ptrs_safe and
+            n_valid > 1 and
+            self.ev_start != null and
+            self.ev_stop != null;
+
+        if (can_autotune) {
+            const max_candidates: usize = @min(n_valid, 24);
+            const n_bench_iters: usize = if (work >= 10_000_000_000) 1 else 2;
+            var best_ms: f32 = std.math.inf(f32);
+            var alpha_v: f32 = alpha;
+            var beta_v: f32 = 0.0;
+            const c_actual = c_ptr orelse d_ptr;
+
+            for (0..max_candidates) |ci| {
+                const idx = valid_indices[ci];
+                const algo_ptr = &results[idx].algo;
+
+                // 1 warmup launch to load code object and stabilize clocks
+                if (self.hipblasLtMatmul(
+                    self.handle,
+                    desc,
+                    &alpha_v,
+                    b_ptr,
+                    lay_first,
+                    a_ptr,
+                    lay_second,
+                    &beta_v,
+                    c_actual,
+                    lay_c,
+                    d_ptr,
+                    lay_d,
+                    algo_ptr,
+                    self.workspace,
+                    self.workspace_bytes,
+                    stream,
+                ) != HIPBLAS_STATUS_SUCCESS) continue;
+
+                self.hip_ctx.eventRecord(self.ev_start, stream) catch continue;
+                var ok = true;
+                for (0..n_bench_iters) |_| {
+                    if (self.hipblasLtMatmul(
+                        self.handle,
+                        desc,
+                        &alpha_v,
+                        b_ptr,
+                        lay_first,
+                        a_ptr,
+                        lay_second,
+                        &beta_v,
+                        c_actual,
+                        lay_c,
+                        d_ptr,
+                        lay_d,
+                        algo_ptr,
+                        self.workspace,
+                        self.workspace_bytes,
+                        stream,
+                    ) != HIPBLAS_STATUS_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+
+                self.hip_ctx.eventRecord(self.ev_stop, stream) catch continue;
+                self.hip_ctx.eventSynchronize(self.ev_stop) catch continue;
+                const elapsed_ms = self.hip_ctx.eventElapsedTime(self.ev_start, self.ev_stop) catch continue;
+                if (elapsed_ms > 0.0 and elapsed_ms < best_ms) {
+                    best_ms = elapsed_ms;
+                    best_idx = idx;
+                }
+            }
+        }
 
         const plan = CachedPlan{
             .desc = desc,
