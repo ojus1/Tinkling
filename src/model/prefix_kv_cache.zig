@@ -132,10 +132,12 @@ pub const PrefixKvCache = struct {
     slab_bytes: usize = 0,
     slab_free: std.ArrayList(FreeSpan) = .empty,
 
-    // Dedicated SDMA async copy stream & synchronization events (overlaps KV D2H with decode!)
+    // Dedicated SDMA async copy stream & synchronization events (overlaps ShortConv + KV D2H with decode!)
     copy_stream: hip.hipStream_t = null,
     handoff_events: [8]hip.hipEvent_t = @splat(null),
     handoff_cursor: u32 = 0,
+    last_sconv_event: hip.hipEvent_t = null,
+    sconv_copy_pending: bool = false,
     last_copy_event: hip.hipEvent_t = null,
     last_copy_min_swa_cap: u32 = 0,
 
@@ -152,6 +154,7 @@ pub const PrefixKvCache = struct {
         errdefer cache.deinit();
 
         cache.copy_stream = hip_ctx.streamCreate(hip.hipStreamNonBlocking) catch null;
+        cache.last_sconv_event = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
         cache.last_copy_event = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
         for (&cache.handoff_events) |*ev| {
             ev.* = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
@@ -195,6 +198,10 @@ pub const PrefixKvCache = struct {
                 ev.* = null;
             }
         }
+        if (self.last_sconv_event != null) {
+            self.hip_ctx.eventDestroy(self.last_sconv_event) catch {};
+            self.last_sconv_event = null;
+        }
         if (self.last_copy_event != null) {
             self.hip_ctx.eventDestroy(self.last_copy_event) catch {};
             self.last_copy_event = null;
@@ -215,6 +222,7 @@ pub const PrefixKvCache = struct {
         if (self.last_copy_event != null) {
             self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
         }
+        self.sconv_copy_pending = false;
         self.tier0_valid = false;
         self.tier0_tokens.clearRetainingCapacity();
     }
@@ -296,15 +304,23 @@ pub const PrefixKvCache = struct {
     ) !u32 {
         switch (lookup.tier) {
             .miss => {
+                self.sconv_copy_pending = false;
                 self.stats.misses += 1;
                 return 0;
             },
             .tier0_vram => {
+                // Pure GPU-side wait for prior turn's async ShortConv D2H on SDMA copy_stream
+                // (typically already finished during HTTP/JSON/BPE roundtrip -> 0.00ms stall!).
+                if (self.sconv_copy_pending and self.last_sconv_event != null) {
+                    try self.hip_ctx.streamWaitEvent(stream, self.last_sconv_event, 0);
+                    self.sconv_copy_pending = false;
+                }
                 kv_cache.seq_len = lookup.hit_tokens;
                 self.stats.tier0_hits += 1;
                 return lookup.hit_tokens;
             },
             .tier1_ddr4, .tier2_ssd => {
+                self.sconv_copy_pending = false;
                 const idx = lookup.entry_idx orelse return 0;
                 if (idx >= self.entries.items.len) return 0;
 
@@ -442,10 +458,11 @@ pub const PrefixKvCache = struct {
 
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
 
-        // Use dedicated SDMA copy_stream for bulk KV rows (90%+ of bytes) whenever SWA ring
-        // has ample headroom before wrapping, while copying small ShortConv states (~4 MiB)
-        // in-order on `stream` so decode/verify can immediately start without waiting on KV D2H!
-        var use_async_kv_stream = (self.copy_stream != null and self.last_copy_event != null and sync_ev != null);
+        // Use dedicated SDMA copy_stream for BOTH ShortConv states (~3.8 MiB) AND bulk KV rows
+        // whenever SWA ring has ample headroom before wrapping! ShortConv D2H runs first on copy_stream
+        // and records `last_sconv_event` so the next Tier-0 turn only waits GPU-side on ShortConv (typically
+        // already complete during HTTP/JSON/BPE turnaround -> 0 compute-stream D2H blockage on cached TTFT!).
+        var use_async_kv_stream = (self.copy_stream != null and self.last_copy_event != null and self.last_sconv_event != null and sync_ev != null);
         var min_swa_cap: u32 = std.math.maxInt(u32);
         if (use_async_kv_stream) {
             for (kv_cache.kv_slots) |slot| {
@@ -461,44 +478,50 @@ pub const PrefixKvCache = struct {
         const hev = self.handoff_events[self.handoff_cursor & 7];
         if (hev == null) use_async_kv_stream = false;
 
-        // 1. Copy ShortConv states in-order on `stream` (placed after `kv_total_bytes` to match `restorePrefix`)
-        var conv_off: usize = kv_total_bytes;
-        for (kv_cache.conv_slots) |c| {
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.k_state, c.kv_state_bytes, .DeviceToHost, stream);
-            conv_off += c.kv_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.v_state, c.kv_state_bytes, .DeviceToHost, stream);
-            conv_off += c.kv_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.attn_state, c.hidden_state_bytes, .DeviceToHost, stream);
-            conv_off += c.hidden_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.mlp_state, c.hidden_state_bytes, .DeviceToHost, stream);
-            conv_off += c.hidden_state_bytes;
-        }
-
-        // 2. Copy KV spans (either overlapped on `copy_stream` or async on `stream` — ZERO `streamSynchronize`!)
-        const kv_stream = if (use_async_kv_stream) blk: {
+        const dma_stream = if (use_async_kv_stream) blk: {
             self.handoff_cursor +%= 1;
             try self.hip_ctx.eventRecord(hev, stream);
             try self.hip_ctx.streamWaitEvent(self.copy_stream, hev, 0);
             break :blk self.copy_stream;
         } else stream;
 
+        // 1. Copy ShortConv states FIRST on `dma_stream` (placed after `kv_total_bytes` to match `restorePrefix`)
+        var conv_off: usize = kv_total_bytes;
+        for (kv_cache.conv_slots) |c| {
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.k_state, c.kv_state_bytes, .DeviceToHost, dma_stream);
+            conv_off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.v_state, c.kv_state_bytes, .DeviceToHost, dma_stream);
+            conv_off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.attn_state, c.hidden_state_bytes, .DeviceToHost, dma_stream);
+            conv_off += c.hidden_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.mlp_state, c.hidden_state_bytes, .DeviceToHost, dma_stream);
+            conv_off += c.hidden_state_bytes;
+        }
+        if (use_async_kv_stream and self.last_sconv_event != null) {
+            try self.hip_ctx.eventRecord(self.last_sconv_event, dma_stream);
+            self.sconv_copy_pending = true;
+        } else {
+            self.sconv_copy_pending = false;
+        }
+
+        // 2. Copy KV spans on `dma_stream` (overlapped with next turn's compute — ZERO `streamSynchronize`!)
         var kv_off: usize = 0;
         for (kv_spans) |span| {
             const slot = &kv_cache.kv_slots[span.slot_idx];
             if (span.copy_bytes > 0) {
-                try self.hip_ctx.memcpyAsync(@ptrCast(base + kv_off), slot.k_gpu, span.copy_bytes, .DeviceToHost, kv_stream);
+                try self.hip_ctx.memcpyAsync(@ptrCast(base + kv_off), slot.k_gpu, span.copy_bytes, .DeviceToHost, dma_stream);
                 kv_off += span.copy_bytes;
-                try self.hip_ctx.memcpyAsync(@ptrCast(base + kv_off), slot.v_gpu, span.copy_bytes, .DeviceToHost, kv_stream);
+                try self.hip_ctx.memcpyAsync(@ptrCast(base + kv_off), slot.v_gpu, span.copy_bytes, .DeviceToHost, dma_stream);
                 kv_off += span.copy_bytes;
             }
         }
 
         var io_pending = false;
         if (sync_ev != null) {
-            try self.hip_ctx.eventRecord(sync_ev, kv_stream);
+            try self.hip_ctx.eventRecord(sync_ev, dma_stream);
             io_pending = true;
             if (use_async_kv_stream and self.last_copy_event != null) {
-                try self.hip_ctx.eventRecord(self.last_copy_event, kv_stream);
+                try self.hip_ctx.eventRecord(self.last_copy_event, dma_stream);
                 self.last_copy_min_swa_cap = min_swa_cap;
             }
         } else {

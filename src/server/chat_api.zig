@@ -395,6 +395,139 @@ const GenOutput = struct {
 
 const ApiProtocol = enum { openai, anthropic };
 
+const SseAsyncWorker = struct {
+    const RING_CAP: u32 = 512;
+    const RING_MASK: u32 = RING_CAP - 1;
+
+    in_use: std.atomic.Value(bool) = .init(false),
+    started: std.atomic.Value(bool) = .init(false),
+    mu: std.Io.Mutex = .init,
+    wake_cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
+
+    active_sink: ?*LiveSseSink = null,
+    ring: [RING_CAP]u32 = @splat(0),
+    head: std.atomic.Value(u32) = .init(0),
+    tail: std.atomic.Value(u32) = .init(0),
+    sleeping: std.atomic.Value(bool) = .init(false),
+    stop_sink: std.atomic.Value(bool) = .init(false),
+    drained: std.atomic.Value(bool) = .init(false),
+
+    fn attach(self: *SseAsyncWorker, sink: *LiveSseSink) bool {
+        if (self.in_use.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) {
+            return false;
+        }
+        if (!self.started.swap(true, .acq_rel)) {
+            const t = std.Thread.spawn(.{}, run, .{self}) catch {
+                self.started.store(false, .release);
+                self.in_use.store(false, .release);
+                return false;
+            };
+            t.detach();
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.head.store(0, .monotonic);
+        self.tail.store(0, .monotonic);
+        self.stop_sink.store(false, .monotonic);
+        self.drained.store(false, .monotonic);
+        self.active_sink = sink;
+        self.wake_cond.signal(io);
+        self.mu.unlock(io);
+        return true;
+    }
+
+    fn enqueueToken(self: *SseAsyncWorker, tid: u32) void {
+        const h = self.head.load(.monotonic);
+        while (h -% self.tail.load(.acquire) >= RING_CAP) {
+            std.Thread.yield() catch {};
+        }
+        self.ring[h & RING_MASK] = tid;
+        self.head.store(h +% 1, .seq_cst);
+        if (self.sleeping.load(.seq_cst)) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            self.wake_cond.signal(io);
+            self.mu.unlock(io);
+        }
+    }
+
+    fn detach(self: *SseAsyncWorker) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.stop_sink.store(true, .seq_cst);
+        self.wake_cond.signal(io);
+        while (!self.drained.load(.acquire)) {
+            self.done_cond.waitUncancelable(io, &self.mu);
+        }
+        self.active_sink = null;
+        self.mu.unlock(io);
+        self.in_use.store(false, .release);
+    }
+
+    fn run(self: *SseAsyncWorker) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        while (true) {
+            self.mu.lockUncancelable(io);
+            while (self.active_sink == null or self.drained.load(.monotonic)) {
+                self.wake_cond.waitUncancelable(io, &self.mu);
+            }
+            const sink = self.active_sink.?;
+            self.mu.unlock(io);
+
+            while (true) {
+                var t = self.tail.load(.monotonic);
+                var h = self.head.load(.acquire);
+                if (t != h) {
+                    // Brief micro-spin (~200ns) coalesces all 3-4 tokens of a DSpark speculative step
+                    // into ONE contiguous TCP writeFlush() syscall while GPU immediately starts next step!
+                    var spin: u32 = 0;
+                    while (spin < 64) : (spin += 1) {
+                        std.atomic.spinLoopHint();
+                        const h2 = self.head.load(.acquire);
+                        if (h2 != h) {
+                            h = h2;
+                            spin = 0;
+                        }
+                    }
+                    while (t != h) : (t +%= 1) {
+                        sink.processTokenBuffered(self.ring[t & RING_MASK]);
+                    }
+                    self.tail.store(t, .release);
+                    sink.flushSseBuf();
+                    continue;
+                }
+
+                if (self.stop_sink.load(.acquire)) {
+                    h = self.head.load(.acquire);
+                    if (t != h) {
+                        while (t != h) : (t +%= 1) {
+                            sink.processTokenBuffered(self.ring[t & RING_MASK]);
+                        }
+                        self.tail.store(t, .release);
+                        sink.flushSseBuf();
+                    }
+                    self.mu.lockUncancelable(io);
+                    self.drained.store(true, .release);
+                    self.done_cond.broadcast(io);
+                    self.mu.unlock(io);
+                    break;
+                }
+
+                self.mu.lockUncancelable(io);
+                self.sleeping.store(true, .seq_cst);
+                if (self.head.load(.seq_cst) == self.tail.load(.monotonic) and !self.stop_sink.load(.seq_cst)) {
+                    self.wake_cond.waitUncancelable(io, &self.mu);
+                }
+                self.sleeping.store(false, .release);
+                self.mu.unlock(io);
+            }
+        }
+    }
+};
+
+var g_sse_worker: SseAsyncWorker = .{};
+
 const LiveSseSink = struct {
     allocator: Allocator,
     tok: *const Tokenizer,
@@ -421,6 +554,7 @@ const LiveSseSink = struct {
     emitted_tokens: usize = 0,
     saw_eos: bool = false,
     failed: bool = false,
+    use_async: bool = false,
 
     fn init(
         allocator: Allocator,
@@ -437,6 +571,8 @@ const LiveSseSink = struct {
             .protocol = protocol,
             .model_name = model_name,
         };
+        s.sse_buf.ensureTotalCapacity(allocator, 1024) catch {};
+        s.tool_json_buf.ensureTotalCapacity(allocator, 256) catch {};
         if (std.mem.endsWith(u8, prefill_suffix, "<|content_text|>")) {
             s.block_kind = .text;
         } else if (std.mem.endsWith(u8, prefill_suffix, "<|content_invoke_tool_json|>")) {
@@ -447,7 +583,18 @@ const LiveSseSink = struct {
         return s;
     }
 
+    fn attachAsync(self: *LiveSseSink) void {
+        self.use_async = g_sse_worker.attach(self);
+    }
+
+    fn detachAsync(self: *LiveSseSink) void {
+        if (!self.use_async) return;
+        g_sse_worker.detach();
+        self.use_async = false;
+    }
+
     fn deinit(self: *LiveSseSink) void {
+        self.detachAsync();
         self.tool_json_buf.deinit(self.allocator);
         self.sse_buf.deinit(self.allocator);
     }
@@ -467,11 +614,17 @@ const LiveSseSink = struct {
         };
     }
 
+    fn flushSseBuf(self: *LiveSseSink) void {
+        if (self.sse_buf.items.len == 0) return;
+        self.writeFlush(self.sse_buf.items);
+        self.sse_buf.clearRetainingCapacity();
+    }
+
     fn closeAnthBlock(self: *LiveSseSink) void {
         if (self.protocol != .anthropic or !self.anth_block_open) return;
         var buf: [128]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.anth_block_idx}) catch return;
-        self.writeFlush(s);
+        self.sse_buf.appendSlice(self.allocator, s) catch return;
         self.anth_block_open = false;
         self.anth_block_idx += 1;
     }
@@ -488,16 +641,12 @@ const LiveSseSink = struct {
 
     fn ensureAnthMessageStart(self: *LiveSseSink, prompt_tokens: usize, cached_tokens: u32) void {
         if (self.protocol != .anthropic or self.anth_started) return;
-        var out = &self.sse_buf;
-        out.clearRetainingCapacity();
-        self.appendAnthMessageStart(out, prompt_tokens, cached_tokens);
-        self.writeFlush(out.items);
+        self.appendAnthMessageStart(&self.sse_buf, prompt_tokens, cached_tokens);
     }
 
     fn emitTextOrThinkDelta(self: *LiveSseSink, is_thinking: bool, chunk: []const u8) void {
         if (chunk.len == 0 or self.failed) return;
         var out = &self.sse_buf;
-        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
             appendJsonString(self.allocator, out, self.model_name) catch return;
@@ -509,7 +658,6 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, if (is_thinking) "\"reasoning_content\":" else "\"content\":") catch return;
             appendJsonString(self.allocator, out, chunk) catch return;
             out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n") catch return;
-            self.writeFlush(out.items);
         } else {
             if (!self.anth_started) {
                 self.appendAnthMessageStart(out, self.prompt_tokens_count, self.live_cache_hit);
@@ -531,14 +679,12 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, ds) catch return;
             appendJsonString(self.allocator, out, chunk) catch return;
             out.appendSlice(self.allocator, "}}\n\n") catch return;
-            self.writeFlush(out.items);
         }
     }
 
     fn emitToolArgsDelta(self: *LiveSseSink, args_chunk: []const u8) void {
         if (args_chunk.len == 0 or self.failed) return;
         var out = &self.sse_buf;
-        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
             appendJsonString(self.allocator, out, self.model_name) catch return;
@@ -547,14 +693,12 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, is) catch return;
             appendJsonString(self.allocator, out, args_chunk) catch return;
             out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n") catch return;
-            self.writeFlush(out.items);
         } else {
             var bbuf: [256]u8 = undefined;
             const ds = std.fmt.bufPrint(&bbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{self.anth_block_idx}) catch return;
             out.appendSlice(self.allocator, ds) catch return;
             appendJsonString(self.allocator, out, args_chunk) catch return;
             out.appendSlice(self.allocator, "}}\n\n") catch return;
-            self.writeFlush(out.items);
         }
     }
 
@@ -621,7 +765,7 @@ const LiveSseSink = struct {
         while (q < buf.len and (buf[q] == ' ' or buf[q] == '\t' or buf[q] == '\r' or buf[q] == '\n' or buf[q] == ':')) : (q += 1) {}
         if (q >= buf.len or buf[q] != '{') return;
 
-        // Emit header immediately!
+        // Emit header immediately (coalesced with first args delta into sse_buf!)
         const idx = self.tool_seq;
         self.tool_seq += 1;
         self.tool_stream_active = true;
@@ -638,7 +782,6 @@ const LiveSseSink = struct {
             self.closeAnthBlock();
         }
         var out = &self.sse_buf;
-        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
             appendJsonString(self.allocator, out, self.model_name) catch return;
@@ -652,7 +795,6 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, is) catch return;
             appendJsonString(self.allocator, out, fn_name) catch return;
             out.appendSlice(self.allocator, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n") catch return;
-            self.writeFlush(out.items);
         } else {
             var bbuf: [256]u8 = undefined;
             const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, uid }) catch return;
@@ -660,7 +802,6 @@ const LiveSseSink = struct {
             appendJsonString(self.allocator, out, fn_name) catch return;
             out.appendSlice(self.allocator, ",\"input\":{}}}\n\n") catch return;
             self.anth_block_open = true;
-            self.writeFlush(out.items);
         }
         self.processToolStreamArgs();
     }
@@ -691,7 +832,6 @@ const LiveSseSink = struct {
             self.closeAnthBlock();
         }
         var out = &self.sse_buf;
-        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
             appendJsonString(self.allocator, out, self.model_name) catch return;
@@ -709,7 +849,6 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, ",\"arguments\":") catch return;
             appendJsonString(self.allocator, out, tc.args_json) catch return;
             out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n") catch return;
-            self.writeFlush(out.items);
         } else {
             var bbuf: [160]u8 = undefined;
             const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, uid }) catch return;
@@ -723,12 +862,10 @@ const LiveSseSink = struct {
             const es = std.fmt.bufPrint(&bbuf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.anth_block_idx}) catch return;
             out.appendSlice(self.allocator, es) catch return;
             self.anth_block_idx += 1;
-            self.writeFlush(out.items);
         }
     }
 
-    fn onTokenCallback(ctx: *anyopaque, tid: u32) void {
-        const self: *LiveSseSink = @ptrCast(@alignCast(ctx));
+    fn processTokenBuffered(self: *LiveSseSink, tid: u32) void {
         self.emitted_tokens += 1;
         if (self.failed) return;
 
@@ -791,6 +928,16 @@ const LiveSseSink = struct {
         }
     }
 
+    fn onTokenCallback(ctx: *anyopaque, tid: u32) void {
+        const self: *LiveSseSink = @ptrCast(@alignCast(ctx));
+        if (self.use_async) {
+            g_sse_worker.enqueueToken(tid);
+            return;
+        }
+        self.processTokenBuffered(tid);
+        self.flushSseBuf();
+    }
+
     fn flushPending(self: *LiveSseSink) void {
         if (self.block_kind == .tool and self.tool_json_buf.items.len > 0) {
             self.flushBufferedToolCall();
@@ -806,7 +953,6 @@ const LiveSseSink = struct {
         }
         const comp_toks = if (gen.completion_tokens_count > 0) gen.completion_tokens_count else gen.tokens.len;
         var out = &self.sse_buf;
-        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
             appendJsonString(self.allocator, out, self.model_name) catch return;
@@ -820,7 +966,7 @@ const LiveSseSink = struct {
                 gen.prompt_cache_hit_tokens,
             }) catch return;
             out.appendSlice(self.allocator, us) catch return;
-            self.writeFlush(out.items);
+            self.flushSseBuf();
         } else {
             out.appendSlice(self.allocator, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":") catch return;
             appendJsonString(self.allocator, out, finish_reason) catch return;
@@ -831,7 +977,7 @@ const LiveSseSink = struct {
                 comp_toks,
             }) catch return;
             out.appendSlice(self.allocator, us) catch return;
-            self.writeFlush(out.items);
+            self.flushSseBuf();
         }
     }
 };
@@ -928,10 +1074,17 @@ fn runChatGeneration(
         .enable_prefix_cache = true,
     };
 
+    if (live_sink) |ls| {
+        ls.attachAsync();
+    }
+    defer if (live_sink) |ls| ls.detachAsync();
+
     const req_id = try scheduler.submitJob(.{ .sample = req }, null);
     defer scheduler.allocator.free(req_id);
 
     const outcome = try scheduler.retrieveFutureWait(allocator, req_id, 600_000);
+    // Ensure async SSE emitter drains every token before reading `ls.emitted_tokens` / `ls.saw_eos`!
+    if (live_sink) |ls| ls.detachAsync();
     const result_json = switch (outcome) {
         .completed => |j| j,
         .pending => |j| {
@@ -1164,6 +1317,7 @@ fn handleOpenAiChatCompletionsEx(
     // Render Inkling-2 chat prompt
     var prompt_buf: std.ArrayList(u8) = .empty;
     defer prompt_buf.deinit(allocator);
+    try prompt_buf.ensureTotalCapacity(allocator, body.len + 512);
 
     if (tools_list.items.len > 0 and tool_choice != .none) {
         try appendToolsDeclaration(allocator, &prompt_buf, tools_list.items);
@@ -1601,6 +1755,7 @@ fn handleAnthropicMessagesEx(
     // Render Inkling-2 chat prompt
     var prompt_buf: std.ArrayList(u8) = .empty;
     defer prompt_buf.deinit(allocator);
+    try prompt_buf.ensureTotalCapacity(allocator, body.len + 512);
 
     if (tools_list.items.len > 0 and tool_choice != .none) {
         try appendToolsDeclaration(allocator, &prompt_buf, tools_list.items);
