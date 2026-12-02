@@ -9,8 +9,8 @@ We jointly optimize:
 3. **VRAM / Arena / Bandwidth Efficiency** (strict `< 22.5 GiB` peak VRAM budget)
 
 ## Metrics
-- **Primary**: `combined_score` (index, **higher is better**; Round-2 baseline = `100.0`)
-  - Geometric-mean speedup over Round-2 baseline: `(r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)`.
+- **Primary**: `combined_score` (index, **higher is better**; current round baseline = `100.0`)
+  - Geometric-mean speedup over round baseline: `(r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)`.
 - **Secondary**: `decode_tok_s`, `decode_ms_tok`, `prefill_tok_s`, `dk_64k_48pass_ms`, `train_p3_tok_s`, `train_p3_step_s`, `attn_ops_ms`, `moe_nvfp4_ms`, `message_gate_ms`, `swa_fa2_ms`, `global_fa2_ms`, `ce_ms`, `real_fwdbwd_ms`, `ckpt_load_ms`, `peak_vram_gib`, `arena_hwm_mib`, `pcie_overlap_pct`, `roofline_decode_bw_pct`, `roofline_moe_pct`.
 
 ## How to Run (Atomic 1-Call Loop — Official Antigravity `/goal` & `/teamwork`)
@@ -68,11 +68,10 @@ We jointly optimize:
 - Real checkpoint (`~/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c`) must remain deterministic and finite.
 
 ## What's Been Tried
-- **Round 1 Merged Baseline (`300196e` + MXFP8 `[1,32]` fix + Guard 7 — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
-  - `combined_score = 100.0` (Round-2 geometric-mean baseline)
-  - `dk_64k_48pass_ms = 3.12 ms` (Global 64K = `320 us`, **87% of 960 GB/s** via Split-K FlashDecoding — already near roofline!)
-  - `message_gate_ms = 2.90 ms` @ 12K (`96x = 0.28 s`, `13.3x` faster via single-kernel RDNA3 WMMA!)
-  - `decode_tok_s = 21.92 tok/s` (`45.6 ms/tok`, **only 3.8% of 960 GB/s!**) — MoE is now selective 8-expert zero-sync, so **dense `T=1` GEMVs (`wq/wk/wv/wr/gate/sink/wo/lm_head`) and ~1,200 small kernel launches/token** are the new #1 decode bottleneck!
-  - `train_p3_step_s = 16.48 s` (`746 tok/s` @ 12K; `90.80 s` @ 64K): top costs are **`48x Attn Linear+Ops` (36.3%)**, **`48x MoE-128 Chunk-16` (27.3%)**, **`40x SWA-1024 FA2` (17.4%)**, **`8x Global FA2` (7.9% @ 12K / 43% @ 64K)**, **`Chunked CE-30` (7.4%)**.
-  - `peak_vram_gib = 19.79 GiB` (< 22.5 GiB), `ckpt_load_ms = 1508 ms`.
-  - All 7 `guards-oracle` checks (including `moe_decode_t1_all_fmts` on BF16/NVFP4/MXFP8 `[1,32]`) pass!
+- **Round 2 Merged Baseline (`dfff3eb` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
+  - `combined_score = 100.0` (Round-3 geometric-mean baseline)
+  - `decode_tok_s = 68.19 tok/s` (`14.66 ms/tok`, `113.2 GB/s = 11.8%` of 960 GB/s!) — `29.9x` faster than original `2.28 tok/s`, with huge headroom left via **HIP Graphs**, fused `lm_head + greedy`, and wider-BW `T=1` GEMVs/MoE!
+  - `dk_64k_48pass_ms = 3.65 ms` (drifted slightly from `3.12 ms` -> recover to `<= 3.10 ms`).
+  - `train_p3_step_s = 14.87 s` (`826.6 tok/s` @ 12K; `90.01 s` @ 64K): top costs are **`48x Attn Linear+Ops` (`6.34s` = 42.7%!)**, **`48x MoE-128 Chunk-16` (`3.65s` = 24.5%)**, **`40x SWA-1024 FA2` (`1.85s` = 12.4%)**, **`8x Global FA2` (`1.26s` = 8.5% @ 12K / `43.3s` @ 64K)**, **`Chunked CE-30` (`1.22s` = 8.2%)**, **`96x Rank-64 MessageGate` (`0.29s` = 2.0%)**.
+  - `peak_vram_gib = 19.81 GiB` (< 22.5 GiB), `prefill = 309.4 tok/s`, `ELM fwdbwd = 1037 ms`.
+  - All 7 `guards-oracle` checks (including `moe_decode_t1_all_fmts`) + 5 live GPU Zig suites + 7/7 Tinker HTTP E2E pass!
