@@ -1785,9 +1785,7 @@ const HelperKernels = struct {
             @ptrCast(&a_i),   @ptrCast(&a_k),   @ptrCast(&a_fmt), @ptrCast(&a_den),
         };
         const gx: u32 = @intCast((@as(usize, @intCast(D)) + 7) / 8);
-        const single_smem: usize = @as(usize, B) * @as(usize, @intCast(I)) * @sizeOf(u16);
-        const use_db: bool = (B <= 4) and (single_smem * 2 <= 24576);
-        const smem: u32 = @intCast(if (use_db) single_smem * 2 else single_smem);
+        const smem: u32 = B * @as(u32, @intCast(I)) * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_dedup_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
 
