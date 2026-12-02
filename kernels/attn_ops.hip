@@ -982,7 +982,7 @@ __device__ __forceinline__ void dot_bf16_4rows_warp32(
 }
 
 // Single-launch fused Q + Gate + Rel + Sink(FP32) + K + V (+ optional K_dyn + V_dyn) GEMV for T=1
-// Block: (128, 1, 1) = 4 Wave32 warps x 2 rows/warp = 8 rows/block. D <= 4096.
+// Block: (256, 1, 1) = 8 Wave32 warps x 4 rows/warp = 32 rows/block. D <= 4096.
 extern "C" __global__ void gemv_attn_in_t1(
     const u16* __restrict__ x_q,
     const u16* __restrict__ x_k,
@@ -1013,14 +1013,14 @@ extern "C" __global__ void gemv_attn_in_t1(
     u32 M_kdyn,
     u32 M_vdyn
 ) {
-    const u32 bq  = (M_q    + 7u) >> 3;
-    const u32 bg  = (M_gate + 7u) >> 3;
-    const u32 br  = (M_r    + 7u) >> 3;
-    const u32 bs  = (M_sink + 7u) >> 3;
-    const u32 bk  = (M_k    + 7u) >> 3;
-    const u32 bv  = (M_v    + 7u) >> 3;
-    const u32 bkd = (M_kdyn + 7u) >> 3;
-    const u32 bvd = (M_vdyn + 7u) >> 3;
+    const u32 bq  = (M_q    + 31u) >> 5;
+    const u32 bg  = (M_gate + 31u) >> 5;
+    const u32 br  = (M_r    + 31u) >> 5;
+    const u32 bs  = (M_sink + 31u) >> 5;
+    const u32 bk  = (M_k    + 31u) >> 5;
+    const u32 bv  = (M_v    + 31u) >> 5;
+    const u32 bkd = (M_kdyn + 31u) >> 5;
+    const u32 bvd = (M_vdyn + 31u) >> 5;
 
     u32 bid = blockIdx.x;
     const u16* x_ptr = nullptr;
@@ -1055,68 +1055,159 @@ extern "C" __global__ void gemv_attn_in_t1(
 
     const u32 wid = threadIdx.x >> 5;
     const u32 lane = threadIdx.x & 31u;
-    const u32 r0 = bid * 8u + wid * 2u;
+    const u32 r0 = bid * 32u + wid * 4u;
     if (r0 >= M_cur) return;
 
-    if (r0 + 1u < M_cur) {
-        float v0, v1;
-        dot_bf16_2rows_warp32(s_x, w_ptr + (u64)r0 * D, w_ptr + (u64)(r0 + 1u) * D, D, lane, v0, v1);
+    if (r0 + 3u < M_cur) {
+        float v0, v1, v2, v3;
+        dot_bf16_4rows_warp32(
+            s_x,
+            w_ptr + (u64)r0 * D,
+            w_ptr + (u64)(r0 + 1u) * D,
+            w_ptr + (u64)(r0 + 2u) * D,
+            w_ptr + (u64)(r0 + 3u) * D,
+            D, lane, v0, v1, v2, v3
+        );
         if (lane == 0u) {
             if (out_f32 != nullptr) {
-                out_f32[r0] = v0;
+                out_f32[r0]      = v0;
                 out_f32[r0 + 1u] = v1;
+                out_f32[r0 + 2u] = v2;
+                out_f32[r0 + 3u] = v3;
             } else {
-                out_bf16[r0] = f32_to_bf16(v0);
+                out_bf16[r0]      = f32_to_bf16(v0);
                 out_bf16[r0 + 1u] = f32_to_bf16(v1);
+                out_bf16[r0 + 2u] = f32_to_bf16(v2);
+                out_bf16[r0 + 3u] = f32_to_bf16(v3);
             }
         }
     } else {
-        float v0 = dot_bf16_1row_warp32(s_x, w_ptr + (u64)r0 * D, D, lane);
-        if (lane == 0u) {
-            if (out_f32 != nullptr) {
-                out_f32[r0] = v0;
-            } else {
-                out_bf16[r0] = f32_to_bf16(v0);
+        for (u32 j = 0u; j < 4u && (r0 + j) < M_cur; ++j) {
+            float v = dot_bf16_1row_warp32(s_x, w_ptr + (u64)(r0 + j) * D, D, lane);
+            if (lane == 0u) {
+                if (out_f32 != nullptr) {
+                    out_f32[r0 + j] = v;
+                } else {
+                    out_bf16[r0 + j] = f32_to_bf16(v);
+                }
             }
         }
     }
 }
 
-// Fused GatedOutput (attn_out * sigmoid(gate_pre), rounded to BF16) + Wo GEMV for T=1
-// Block: (128, 1, 1) = 4 Wave32 warps x 2 rows/warp = 8 rows/block. K <= 4096.
+__device__ __forceinline__ void apply_sconv_res_elem_t1(
+    u32 c,
+    float v_wo,
+    const u16* __restrict__ sconv_w,
+    float* __restrict__ state_io,
+    const float* __restrict__ res_in,
+    float* __restrict__ res_out,
+    u32 D,
+    u32 K_conv,
+    u32 update_state
+) {
+    const float x_cur = bf16_to_f32(f32_to_bf16(v_wo));
+    const u32 hist = (K_conv > 1u) ? (K_conv - 1u) : 0u;
+    const float inv_s = rsqrtf((float)(K_conv + 1u));
+
+    float s_hist[7];
+    for (u32 s = 0u; s < hist; ++s) {
+        s_hist[s] = (state_io != nullptr) ? state_io[(u64)s * D + c] : 0.0f;
+    }
+
+    const u32 w_base = c * K_conv;
+    float acc = fmaf(bf16_to_f32(sconv_w[w_base + (K_conv - 1u)]), x_cur, x_cur);
+    for (u32 lag = 1u; lag < K_conv; ++lag) {
+        acc = fmaf(bf16_to_f32(sconv_w[w_base + (K_conv - 1u - lag)]), s_hist[hist - lag], acc);
+    }
+
+    if (state_io != nullptr && update_state != 0u && hist > 0u) {
+        for (u32 s = 0u; s + 1u < hist; ++s) {
+            state_io[(u64)s * D + c] = s_hist[s + 1u];
+        }
+        state_io[(u64)(hist - 1u) * D + c] = x_cur;
+    }
+
+    float conv_f32 = bf16_to_f32(f32_to_bf16(acc * inv_s));
+    res_out[c] = (res_in != nullptr) ? (res_in[c] + conv_f32) : conv_f32;
+}
+
+// Fused GatedOutput (attn_out * sigmoid(gate_pre), rounded to BF16) + Wo GEMV
+// + optional Post-Wo Static ShortConv (in-place state) + FP32 residual add for T=1
+// Block: (256, 1, 1) = 8 Wave32 warps x 2 rows/warp = 16 rows/block. K <= 4096.
 extern "C" __global__ void gemv_gated_wo_t1(
     const u16* __restrict__ attn_out, // [K]
     const u16* __restrict__ gate_pre, // [K]
     const u16* __restrict__ wo,       // [D, K]
-    u16* __restrict__ out_bf16,       // [D]
+    u16* __restrict__ out_bf16,       // [D] (used when sconv_w == nullptr)
+    const u16* __restrict__ sconv_w,  // optional [D, K_conv] BF16
+    float* __restrict__ state_io,     // optional [K_conv-1, D] FP32
+    const float* __restrict__ res_in, // optional [D] FP32
+    float* __restrict__ res_out,      // optional [D] FP32 (used when sconv_w != nullptr)
     u32 D,
-    u32 K
+    u32 K,
+    u32 K_conv,
+    u32 update_state
 ) {
     __shared__ __align__(16) u16 s_x[4096];
-    for (u32 k = threadIdx.x; k < K; k += blockDim.x) {
-        float a = bf16_to_f32(attn_out[k]);
-        float g = bf16_to_f32(gate_pre[k]);
-        float s = 1.0f / (1.0f + expf(-g));
-        s_x[k] = f32_to_bf16(a * s);
+    if (((K & 7u) == 0u) && ((((u64)attn_out) & 15ULL) == 0ULL) && ((((u64)gate_pre) & 15ULL) == 0ULL)) {
+        const u32x4* a4 = reinterpret_cast<const u32x4*>(attn_out);
+        const u32x4* g4 = reinterpret_cast<const u32x4*>(gate_pre);
+        u32x4* sx4 = reinterpret_cast<u32x4*>(s_x);
+        const u32 n8 = K >> 3;
+        for (u32 v = threadIdx.x; v < n8; v += 256u) {
+            u32x4 av = a4[v];
+            u32x4 gv = g4[v];
+            u32x4 outv;
+            #pragma unroll
+            for (u32 j = 0u; j < 4u; ++j) {
+                float a0 = bf16_lo_to_f32(av[j]);
+                float g0 = bf16_lo_to_f32(gv[j]);
+                float s0 = 1.0f / (1.0f + expf(-g0));
+                u32 b0 = (u32)f32_to_bf16(a0 * s0);
+                float a1 = bf16_hi_to_f32(av[j]);
+                float g1 = bf16_hi_to_f32(gv[j]);
+                float s1 = 1.0f / (1.0f + expf(-g1));
+                u32 b1 = (u32)f32_to_bf16(a1 * s1);
+                outv[j] = b0 | (b1 << 16);
+            }
+            sx4[v] = outv;
+        }
+    } else {
+        for (u32 k = threadIdx.x; k < K; k += 256u) {
+            float a = bf16_to_f32(attn_out[k]);
+            float g = bf16_to_f32(gate_pre[k]);
+            float s = 1.0f / (1.0f + expf(-g));
+            s_x[k] = f32_to_bf16(a * s);
+        }
     }
     __syncthreads();
 
     const u32 wid = threadIdx.x >> 5;
     const u32 lane = threadIdx.x & 31u;
-    const u32 r0 = blockIdx.x * 8u + wid * 2u;
+    const u32 r0 = blockIdx.x * 16u + wid * 2u;
     if (r0 >= D) return;
 
     if (r0 + 1u < D) {
         float v0, v1;
         dot_bf16_2rows_warp32(s_x, wo + (u64)r0 * K, wo + (u64)(r0 + 1u) * K, K, lane, v0, v1);
         if (lane == 0u) {
-            out_bf16[r0] = f32_to_bf16(v0);
-            out_bf16[r0 + 1u] = f32_to_bf16(v1);
+            if (sconv_w != nullptr) {
+                apply_sconv_res_elem_t1(r0,      v0, sconv_w, state_io, res_in, res_out, D, K_conv, update_state);
+                apply_sconv_res_elem_t1(r0 + 1u, v1, sconv_w, state_io, res_in, res_out, D, K_conv, update_state);
+            } else {
+                out_bf16[r0]      = f32_to_bf16(v0);
+                out_bf16[r0 + 1u] = f32_to_bf16(v1);
+            }
         }
     } else {
         float v0 = dot_bf16_1row_warp32(s_x, wo + (u64)r0 * K, K, lane);
         if (lane == 0u) {
-            out_bf16[r0] = f32_to_bf16(v0);
+            if (sconv_w != nullptr) {
+                apply_sconv_res_elem_t1(r0, v0, sconv_w, state_io, res_in, res_out, D, K_conv, update_state);
+            } else {
+                out_bf16[r0] = f32_to_bf16(v0);
+            }
         }
     }
 }
@@ -2126,6 +2217,316 @@ extern "C" __global__ void block_attn_res_t1(
         if (Q > 2u && y_bf16_2 != nullptr) {
             float wf2 = (w_bf16_2 != nullptr) ? bf16_to_f32(w_bf16_2[d]) : 1.0f;
             y_bf16_2[d] = f32_to_bf16(regs2[idx] * ir2 * wf2);
+        }
+    }
+}
+
+// ============================================================================
+// 10. Dual-Block Parallel BlockAttnRes (Cross-Pass + Attn-Input in 1 Launch)
+//     & Multi-Block Vectorized T=1 MoE Router GEMV + 1-Warp Top-K
+// ============================================================================
+
+// Block: (256, 1, 1), Grid: (2, 1, 1).
+// blockIdx.x == 0: Cross-pass BlockAttnRes (Q0 <= 4) -> out0
+// blockIdx.x == 1: Attn-input BlockAttnRes (Q1 <= 4) -> out1
+extern "C" __global__ void block_attn_res_dual_t1(
+    const float* __restrict__ blocks0,
+    const float* __restrict__ partial0,
+    const float* __restrict__ queries0,
+    float* __restrict__ out0,
+    u32 N_blocks0,
+    u32 Q0,
+    const float* __restrict__ blocks1,
+    const float* __restrict__ partial1,
+    const float* __restrict__ queries1,
+    float* __restrict__ out1,
+    u32 N_blocks1,
+    u32 Q1,
+    u32 D,
+    float eps
+) {
+    const bool is_b0 = (blockIdx.x == 0u);
+    const float* block_states  = is_b0 ? blocks0  : blocks1;
+    const float* partial_state = is_b0 ? partial0 : partial1;
+    const float* queries       = is_b0 ? queries0 : queries1;
+    float* out_f32             = is_b0 ? out0     : out1;
+    const u32 N_blocks         = is_b0 ? N_blocks0 : N_blocks1;
+    const u32 Q                = is_b0 ? Q0       : Q1;
+
+    const u32 S = N_blocks + 1u;
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const float inv_D = 1.0f / (float)D;
+    const float scale = rsqrtf((float)D);
+
+    __shared__ float sh_inv_rms[16];
+    __shared__ float sh_scores[4][16];
+    __shared__ float sh_w_eff[4][16];
+
+    for (u32 s = wid; s < S; s += 8u) {
+        const float* x_ptr = (s < N_blocks) ? (block_states + (u64)s * D) : partial_state;
+        float sum_sq = 0.0f;
+        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+
+        if (((D & 3u) == 0u) && ((((u64)x_ptr) & 15ULL) == 0ULL) && ((((u64)queries) & 15ULL) == 0ULL)) {
+            const f32x4* x4 = reinterpret_cast<const f32x4*>(x_ptr);
+            const f32x4* q4_0 = reinterpret_cast<const f32x4*>(queries);
+            const f32x4* q4_1 = reinterpret_cast<const f32x4*>(queries + D);
+            const f32x4* q4_2 = reinterpret_cast<const f32x4*>(queries + 2u * D);
+            const f32x4* q4_3 = reinterpret_cast<const f32x4*>(queries + 3u * D);
+            const u32 n4 = D >> 2;
+            for (u32 i = lane; i < n4; i += 32u) {
+                f32x4 xv = x4[i];
+                sum_sq = fmaf(xv[0], xv[0], sum_sq);
+                sum_sq = fmaf(xv[1], xv[1], sum_sq);
+                sum_sq = fmaf(xv[2], xv[2], sum_sq);
+                sum_sq = fmaf(xv[3], xv[3], sum_sq);
+                f32x4 qv0 = q4_0[i];
+                dot0 = fmaf(qv0[0], xv[0], dot0);
+                dot0 = fmaf(qv0[1], xv[1], dot0);
+                dot0 = fmaf(qv0[2], xv[2], dot0);
+                dot0 = fmaf(qv0[3], xv[3], dot0);
+                if (Q > 1u) {
+                    f32x4 qv1 = q4_1[i];
+                    dot1 = fmaf(qv1[0], xv[0], dot1);
+                    dot1 = fmaf(qv1[1], xv[1], dot1);
+                    dot1 = fmaf(qv1[2], xv[2], dot1);
+                    dot1 = fmaf(qv1[3], xv[3], dot1);
+                }
+                if (Q > 2u) {
+                    f32x4 qv2 = q4_2[i];
+                    dot2 = fmaf(qv2[0], xv[0], dot2);
+                    dot2 = fmaf(qv2[1], xv[1], dot2);
+                    dot2 = fmaf(qv2[2], xv[2], dot2);
+                    dot2 = fmaf(qv2[3], xv[3], dot2);
+                }
+                if (Q > 3u) {
+                    f32x4 qv3 = q4_3[i];
+                    dot3 = fmaf(qv3[0], xv[0], dot3);
+                    dot3 = fmaf(qv3[1], xv[1], dot3);
+                    dot3 = fmaf(qv3[2], xv[2], dot3);
+                    dot3 = fmaf(qv3[3], xv[3], dot3);
+                }
+            }
+        } else {
+            for (u32 d = lane; d < D; d += 32u) {
+                float xv = x_ptr[d];
+                sum_sq = fmaf(xv, xv, sum_sq);
+                dot0 = fmaf(queries[d], xv, dot0);
+                if (Q > 1u) dot1 = fmaf(queries[D + d], xv, dot1);
+                if (Q > 2u) dot2 = fmaf(queries[2u * D + d], xv, dot2);
+                if (Q > 3u) dot3 = fmaf(queries[3u * D + d], xv, dot3);
+            }
+        }
+
+        sum_sq = warp_reduce_sum(sum_sq);
+        float inv_rms = rsqrtf(sum_sq * inv_D + eps);
+        float inv_rms_scale = inv_rms * scale;
+        dot0 = warp_reduce_sum(dot0);
+        if (Q > 1u) dot1 = warp_reduce_sum(dot1);
+        if (Q > 2u) dot2 = warp_reduce_sum(dot2);
+        if (Q > 3u) dot3 = warp_reduce_sum(dot3);
+
+        if (lane == 0u) {
+            sh_inv_rms[s] = inv_rms;
+            sh_scores[0][s] = dot0 * inv_rms_scale;
+            if (Q > 1u) sh_scores[1][s] = dot1 * inv_rms_scale;
+            if (Q > 2u) sh_scores[2][s] = dot2 * inv_rms_scale;
+            if (Q > 3u) sh_scores[3][s] = dot3 * inv_rms_scale;
+        }
+    }
+    __syncthreads();
+
+    if (tid < Q) {
+        const u32 q = tid;
+        float m = -3.402823466e+38f;
+        for (u32 s = 0u; s < S; ++s) {
+            if (sh_scores[q][s] > m) m = sh_scores[q][s];
+        }
+        float probs[16];
+        float sum_e = 0.0f;
+        for (u32 s = 0u; s < S; ++s) {
+            float e = expf(sh_scores[q][s] - m);
+            probs[s] = e;
+            sum_e += e;
+        }
+        float inv_e = 1.0f / sum_e;
+        for (u32 s = 0u; s < S; ++s) {
+            sh_w_eff[q][s] = (probs[s] * inv_e) * sh_inv_rms[s];
+        }
+    }
+    __syncthreads();
+
+    if (((D & 3u) == 0u) && ((((u64)partial_state) & 15ULL) == 0ULL) &&
+        ((((u64)out_f32) & 15ULL) == 0ULL) &&
+        (N_blocks == 0u || ((((u64)block_states) & 15ULL) == 0ULL))) {
+        const u32 n4 = D >> 2;
+        f32x4* out4 = reinterpret_cast<f32x4*>(out_f32);
+        for (u32 i = tid; i < n4; i += 256u) {
+            f32x4 acc0 = {0.0f, 0.0f, 0.0f, 0.0f};
+            f32x4 acc1 = {0.0f, 0.0f, 0.0f, 0.0f};
+            f32x4 acc2 = {0.0f, 0.0f, 0.0f, 0.0f};
+            f32x4 acc3 = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (u32 s = 0u; s < S; ++s) {
+                const f32x4* x4 = reinterpret_cast<const f32x4*>(
+                    (s < N_blocks) ? (block_states + (u64)s * D) : partial_state
+                );
+                f32x4 xv = x4[i];
+                float w0 = sh_w_eff[0][s];
+                acc0[0] = fmaf(w0, xv[0], acc0[0]);
+                acc0[1] = fmaf(w0, xv[1], acc0[1]);
+                acc0[2] = fmaf(w0, xv[2], acc0[2]);
+                acc0[3] = fmaf(w0, xv[3], acc0[3]);
+                if (Q > 1u) {
+                    float w1 = sh_w_eff[1][s];
+                    acc1[0] = fmaf(w1, xv[0], acc1[0]);
+                    acc1[1] = fmaf(w1, xv[1], acc1[1]);
+                    acc1[2] = fmaf(w1, xv[2], acc1[2]);
+                    acc1[3] = fmaf(w1, xv[3], acc1[3]);
+                }
+                if (Q > 2u) {
+                    float w2 = sh_w_eff[2][s];
+                    acc2[0] = fmaf(w2, xv[0], acc2[0]);
+                    acc2[1] = fmaf(w2, xv[1], acc2[1]);
+                    acc2[2] = fmaf(w2, xv[2], acc2[2]);
+                    acc2[3] = fmaf(w2, xv[3], acc2[3]);
+                }
+                if (Q > 3u) {
+                    float w3 = sh_w_eff[3][s];
+                    acc3[0] = fmaf(w3, xv[0], acc3[0]);
+                    acc3[1] = fmaf(w3, xv[1], acc3[1]);
+                    acc3[2] = fmaf(w3, xv[2], acc3[2]);
+                    acc3[3] = fmaf(w3, xv[3], acc3[3]);
+                }
+            }
+            out4[i] = acc0;
+            if (Q > 1u) out4[n4 + i] = acc1;
+            if (Q > 2u) out4[2u * n4 + i] = acc2;
+            if (Q > 3u) out4[3u * n4 + i] = acc3;
+        }
+    } else {
+        for (u32 d = tid; d < D; d += 256u) {
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (u32 s = 0u; s < S; ++s) {
+                const float* x_ptr = (s < N_blocks) ? (block_states + (u64)s * D) : partial_state;
+                float xv = x_ptr[d];
+                acc0 = fmaf(sh_w_eff[0][s], xv, acc0);
+                if (Q > 1u) acc1 = fmaf(sh_w_eff[1][s], xv, acc1);
+                if (Q > 2u) acc2 = fmaf(sh_w_eff[2][s], xv, acc2);
+                if (Q > 3u) acc3 = fmaf(sh_w_eff[3][s], xv, acc3);
+            }
+            out_f32[d] = acc0;
+            if (Q > 1u) out_f32[D + d] = acc1;
+            if (Q > 2u) out_f32[2u * D + d] = acc2;
+            if (Q > 3u) out_f32[3u * D + d] = acc3;
+        }
+    }
+}
+
+// Multi-block vectorized T=1 MoE Router GEMV + Sigmoid + Bias (replaces 1-CU serialized router)
+// Block: (64, 1, 1) = 2 Wave32 warps (1 expert/warp -> 64 blocks for E=128 across 64 CUs!).
+// Grid:  ((E + 1) / 2, 1, 1). Supports D <= 4096.
+extern "C" __global__ void moe_router_gemv_t1(
+    const u16* __restrict__ x_bf16,   // [D]
+    const u16* __restrict__ router_w, // [E, D]
+    const float* __restrict__ gate_bias, // [E] nullable
+    float* __restrict__ sig_out,      // [E]
+    float* __restrict__ sel_out,      // [E]
+    u32 D,
+    u32 E
+) {
+    __shared__ __align__(16) u16 s_x[4096];
+    load_x_to_lds(x_bf16, s_x, D);
+    __syncthreads();
+
+    const u32 wid = threadIdx.x >> 5;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 e = blockIdx.x * 2u + wid;
+    if (e >= E) return;
+
+    const float logit = dot_bf16_1row_warp32(s_x, router_w + (u64)e * D, D, lane);
+    if (lane == 0u) {
+        const float s = 1.0f / (1.0f + expf(-logit));
+        const float b = (gate_bias != nullptr) ? gate_bias[e] : 0.0f;
+        sig_out[e] = s;
+        sel_out[e] = s + b;
+    }
+}
+
+__device__ __forceinline__ void warp_reduce_max_idx_32(float& val, int& idx) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float o_val = __shfl_xor(val, offset, 32);
+        int o_idx = __shfl_xor(idx, offset, 32);
+        if (o_val > val || (o_val == val && o_idx < idx)) {
+            val = o_val;
+            idx = o_idx;
+        }
+    }
+}
+
+// 1-warp (32-thread) exact Top-K + RouteScale from L2-resident sig_in/sel_in (E <= 512, K <= 16)
+extern "C" __global__ void moe_router_topk_t1(
+    const float* __restrict__ sig_in,
+    const float* __restrict__ sel_in,
+    int* __restrict__ topk_indices,
+    float* __restrict__ topk_weights,
+    int E,
+    int K,
+    float route_scale
+) {
+    const int lane = (int)(threadIdx.x & 31u);
+    float reg_sig[16];
+    float reg_sel[16];
+    const int n_iters = (E + 31) >> 5;
+    for (int it = 0; it < n_iters; ++it) {
+        int e = it * 32 + lane;
+        if (e < E) {
+            reg_sig[it] = sig_in[e];
+            reg_sel[it] = sel_in[e];
+        } else {
+            reg_sig[it] = 0.0f;
+            reg_sel[it] = -3.402823466e+38f;
+        }
+    }
+
+    int chosen_idx[16];
+    float chosen_sig[16];
+    float sum_w = 0.0f;
+
+    for (int k = 0; k < K; ++k) {
+        float best_val = -3.402823466e+38f;
+        int best_e = E;
+        for (int it = 0; it < n_iters; ++it) {
+            int e = it * 32 + lane;
+            float v = reg_sel[it];
+            if (e < E && (v > best_val || (v == best_val && e < best_e))) {
+                best_val = v;
+                best_e = e;
+            }
+        }
+        warp_reduce_max_idx_32(best_val, best_e);
+
+        float win_sig = 0.0f;
+        for (int it = 0; it < n_iters; ++it) {
+            int e = it * 32 + lane;
+            if (e == best_e) {
+                win_sig = reg_sig[it];
+                reg_sel[it] = -3.402823466e+38f;
+            }
+        }
+        win_sig = warp_reduce_sum(win_sig);
+
+        chosen_idx[k] = best_e;
+        chosen_sig[k] = win_sig;
+        sum_w += win_sig;
+    }
+
+    if (lane == 0) {
+        const float inv_denom = route_scale / (sum_w + 1e-20f);
+        for (int k = 0; k < K; ++k) {
+            topk_indices[k] = chosen_idx[k];
+            topk_weights[k] = chosen_sig[k] * inv_denom;
         }
     }
 }

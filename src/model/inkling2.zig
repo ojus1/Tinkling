@@ -213,6 +213,9 @@ const HelperKernels = struct {
     fn_msg_gate_down_t1: rocm.hip.hipFunction_t,
     fn_msg_gate_mix_t1: rocm.hip.hipFunction_t,
     fn_block_attn_res_t1: rocm.hip.hipFunction_t,
+    fn_block_attn_res_dual_t1: rocm.hip.hipFunction_t,
+    fn_moe_router_gemv_t1: rocm.hip.hipFunction_t,
+    fn_moe_router_topk_t1: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -253,6 +256,9 @@ const HelperKernels = struct {
             .fn_msg_gate_down_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_down_t1"),
             .fn_msg_gate_mix_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_mix_t1"),
             .fn_block_attn_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "block_attn_res_t1"),
+            .fn_block_attn_res_dual_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "block_attn_res_dual_t1"),
+            .fn_moe_router_gemv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_gemv_t1"),
+            .fn_moe_router_topk_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_topk_t1"),
         };
     }
 
@@ -548,8 +554,8 @@ const HelperKernels = struct {
         M_vdyn: u32,
         stream: rocm.hip.hipStream_t,
     ) !void {
-        const gx: u32 = ((M_q + 7) / 8) + ((M_gate + 7) / 8) + ((M_r + 7) / 8) + ((M_sink + 7) / 8) +
-            ((M_k + 7) / 8) + ((M_v + 7) / 8) + ((M_kdyn + 7) / 8) + ((M_vdyn + 7) / 8);
+        const gx: u32 = ((M_q + 31) / 32) + ((M_gate + 31) / 32) + ((M_r + 31) / 32) + ((M_sink + 31) / 32) +
+            ((M_k + 31) / 32) + ((M_v + 31) / 32) + ((M_kdyn + 31) / 32) + ((M_vdyn + 31) / 32);
         if (gx == 0) return;
         var p_xq = x_q;
         var p_xk = x_k;
@@ -587,7 +593,7 @@ const HelperKernels = struct {
             @ptrCast(&a_mq),  @ptrCast(&a_mg),  @ptrCast(&a_mr),  @ptrCast(&a_ms),  @ptrCast(&a_mk),
             @ptrCast(&a_mv),  @ptrCast(&a_mkd), @ptrCast(&a_mvd),
         };
-        try self.hip_ctx.launchKernel(self.fn_gemv_attn_in_t1, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_gemv_attn_in_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn gemvGatedWoT1(
@@ -596,8 +602,14 @@ const HelperKernels = struct {
         gate_pre: ?*const anyopaque,
         wo: ?*const anyopaque,
         out_bf16: ?*anyopaque,
+        sconv_w: ?*const anyopaque,
+        state_io: ?*anyopaque,
+        res_in: ?*const anyopaque,
+        res_out: ?*anyopaque,
         D: u32,
         K: u32,
+        K_conv: u32,
+        update_state: bool,
         stream: rocm.hip.hipStream_t,
     ) !void {
         if (D == 0) return;
@@ -605,13 +617,21 @@ const HelperKernels = struct {
         var p_g = gate_pre;
         var p_w = wo;
         var p_o = out_bf16;
+        var p_sw = sconv_w;
+        var p_st = state_io;
+        var p_ri = res_in;
+        var p_ro = res_out;
         var a_d = D;
         var a_k = K;
+        var a_kc = K_conv;
+        var a_upd: u32 = if (update_state) 1 else 0;
         var params = [_]?*anyopaque{
-            @ptrCast(&p_a), @ptrCast(&p_g), @ptrCast(&p_w), @ptrCast(&p_o), @ptrCast(&a_d), @ptrCast(&a_k),
+            @ptrCast(&p_a),  @ptrCast(&p_g),  @ptrCast(&p_w),  @ptrCast(&p_o),
+            @ptrCast(&p_sw), @ptrCast(&p_st), @ptrCast(&p_ri), @ptrCast(&p_ro),
+            @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kc), @ptrCast(&a_upd),
         };
-        const gx: u32 = (D + 7) / 8;
-        try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_t1, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        const gx: u32 = (D + 15) / 16;
+        try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn gemvLmHeadT1(
@@ -955,6 +975,91 @@ const HelperKernels = struct {
             @ptrCast(&a_nb),  @ptrCast(&a_q),    @ptrCast(&a_d),  @ptrCast(&a_eps),
         };
         try self.hip_ctx.launchKernel(self.fn_block_attn_res_t1, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn blockAttnResDualT1(
+        self: *const HelperKernels,
+        blocks0: ?*const anyopaque,
+        partial0: ?*const anyopaque,
+        queries0: ?*const anyopaque,
+        out0: ?*anyopaque,
+        N_blocks0: u32,
+        Q0: u32,
+        blocks1: ?*const anyopaque,
+        partial1: ?*const anyopaque,
+        queries1: ?*const anyopaque,
+        out1: ?*anyopaque,
+        N_blocks1: u32,
+        Q1: u32,
+        D: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (D == 0) return;
+        var p_b0 = blocks0;
+        var p_p0 = partial0;
+        var p_q0 = queries0;
+        var p_o0 = out0;
+        var a_nb0 = N_blocks0;
+        var a_q0 = Q0;
+        var p_b1 = blocks1;
+        var p_p1 = partial1;
+        var p_q1 = queries1;
+        var p_o1 = out1;
+        var a_nb1 = N_blocks1;
+        var a_q1 = Q1;
+        var a_d = D;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_b0), @ptrCast(&p_p0), @ptrCast(&p_q0), @ptrCast(&p_o0), @ptrCast(&a_nb0), @ptrCast(&a_q0),
+            @ptrCast(&p_b1), @ptrCast(&p_p1), @ptrCast(&p_q1), @ptrCast(&p_o1), @ptrCast(&a_nb1), @ptrCast(&a_q1),
+            @ptrCast(&a_d),  @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_block_attn_res_dual_t1, .{ 2, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn moeRouterGemvTopkT1(
+        self: *const HelperKernels,
+        x_bf16: ?*const anyopaque,
+        router_w: ?*const anyopaque,
+        gate_bias: ?*const anyopaque,
+        sig_buf: ?*anyopaque,
+        sel_buf: ?*anyopaque,
+        topk_indices: ?*anyopaque,
+        topk_weights: ?*anyopaque,
+        D: u32,
+        E: u32,
+        K: u32,
+        route_scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (E == 0 or K == 0) return;
+        var p_x = x_bf16;
+        var p_rw = router_w;
+        var p_gb = gate_bias;
+        var p_sig = sig_buf;
+        var p_sel = sel_buf;
+        var a_d = D;
+        var a_e = E;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_rw), @ptrCast(&p_gb), @ptrCast(&p_sig), @ptrCast(&p_sel),
+            @ptrCast(&a_d), @ptrCast(&a_e),
+        };
+        const gx: u32 = (E + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_moe_router_gemv_t1, .{ gx, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params1);
+
+        var p_sig2: ?*const anyopaque = sig_buf;
+        var p_sel2: ?*const anyopaque = sel_buf;
+        var p_idx = topk_indices;
+        var p_w = topk_weights;
+        var a_ei: i32 = @intCast(E);
+        var a_ki: i32 = @intCast(K);
+        var a_rs = route_scale;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_sig2), @ptrCast(&p_sel2), @ptrCast(&p_idx), @ptrCast(&p_w),
+            @ptrCast(&a_ei),   @ptrCast(&a_ki),   @ptrCast(&a_rs),
+        };
+        try self.hip_ctx.launchKernel(self.fn_moe_router_topk_t1, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params2);
     }
 };
 
@@ -1709,6 +1814,7 @@ pub const Inkling2Engine = struct {
         block_states_f32: ?*const anyopaque, // [T, n_blocks, D] FP32
         n_blocks: u32,
         messages_f32: ?*const anyopaque, // [T, 4, D] FP32 (loop passes >= 1 only)
+        precomputed_attn_res: ?*const anyopaque, // optional [1, nq, D] FP32 from dual BlockAttnRes
         hidden_out_f32: ?*anyopaque, // [T, D] FP32
         kv_cache: ?*HybridKvCache,
         readonly_cache: bool,
@@ -1767,16 +1873,19 @@ pub const Inkling2Engine = struct {
             var v_in_f32: ?*const anyopaque = hidden_in_f32;
             if (lw.attn_query_f32) |aq| {
                 const nq: u32 = if (lw.is_local) 1 else 3;
-                const res_out = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
-                if (use_t1_bar) {
-                    try self.helpers.blockAttnResT1(
-                        block_states_f32, hidden_in_f32, aq, res_out,
-                        null, null, null, null, null, null,
-                        n_blocks, nq, D, eps, self.compute_stream,
-                    );
-                } else {
-                    try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, res_out, T, n_blocks, nq, D, eps, self.compute_stream);
-                }
+                const res_out: ?*const anyopaque = if (precomputed_attn_res) |pre| pre else blk: {
+                    const buf = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
+                    if (use_t1_bar) {
+                        try self.helpers.blockAttnResT1(
+                            block_states_f32, hidden_in_f32, aq, buf,
+                            null, null, null, null, null, null,
+                            n_blocks, nq, D, eps, self.compute_stream,
+                        );
+                    } else {
+                        try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, buf, T, n_blocks, nq, D, eps, self.compute_stream);
+                    }
+                    break :blk buf;
+                };
                 if (lw.is_local) {
                     q_in_f32 = res_out;
                     k_in_f32 = res_out;
@@ -2162,29 +2271,23 @@ pub const Inkling2Engine = struct {
         }
 
         // 6. Gated Output Projection + Post-Attention ShortConv + Mid-layer Block Boundary Residual
-        const proj_out = try self.arena.alloc(td_bf16);
-        if (use_t1_gemv) {
-            try self.helpers.gemvGatedWoT1(attn_out, gate_pre, lw.wo, proj_out, D, H_q * D_h, self.compute_stream);
-        } else {
-            const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-            try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
-            try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
-            try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
-        }
-
         const residual_f32 = try self.arena.alloc(td_f32);
         var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
         var mlp_n_blocks: u32 = n_blocks;
         const attn_st_io = if (conv_slot) |cs| cs.attn_state else null;
-        if (T == 1 and K_conv <= 8) {
-            // Fused T=1 Post-Attn ShortConv + in-place attn_state update + FP32 residual add
-            try self.helpers.sconvStaticResT1(
-                proj_out,
+        if (use_t1_gemv and K_conv <= 8) {
+            // Single-launch fused GatedOutput + Wo GEMV + Post-Attn ShortConv (in-place state) + FP32 residual add
+            try self.helpers.gemvGatedWoT1(
+                attn_out,
+                gate_pre,
+                lw.wo,
+                null,
                 lw.attn_sconv_w,
                 attn_st_io,
                 if (is_boundary) null else hidden_in_f32,
                 residual_f32,
                 D,
+                H_q * D_h,
                 K_conv,
                 conv_slot != null and !readonly_cache,
                 self.compute_stream,
@@ -2196,21 +2299,51 @@ pub const Inkling2Engine = struct {
                 mlp_n_blocks = n_blocks + 1;
             }
         } else {
-            const attn_conv_out = try self.arena.alloc(td_bf16);
-            const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
-            try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, attn_st_io, attn_conv_out, attn_st_out, T, D, K_conv, self.compute_stream);
-            if (conv_slot != null and !readonly_cache) {
-                try self.hip_ctx.memcpyAsync(conv_slot.?.attn_state, attn_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
+            const proj_out = try self.arena.alloc(td_bf16);
+            if (use_t1_gemv) {
+                try self.helpers.gemvGatedWoT1(attn_out, gate_pre, lw.wo, proj_out, null, null, null, null, D, H_q * D_h, 0, false, self.compute_stream);
+            } else {
+                const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+                try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
+                try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
+                try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
             }
 
-            if (is_boundary) {
-                try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
-                const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
-                try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
-                mlp_blocks_f32 = packed_blocks;
-                mlp_n_blocks = n_blocks + 1;
+            if (T == 1 and K_conv <= 8) {
+                try self.helpers.sconvStaticResT1(
+                    proj_out,
+                    lw.attn_sconv_w,
+                    attn_st_io,
+                    if (is_boundary) null else hidden_in_f32,
+                    residual_f32,
+                    D,
+                    K_conv,
+                    conv_slot != null and !readonly_cache,
+                    self.compute_stream,
+                );
+                if (is_boundary) {
+                    const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                    try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                    mlp_blocks_f32 = packed_blocks;
+                    mlp_n_blocks = n_blocks + 1;
+                }
             } else {
-                try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+                const attn_conv_out = try self.arena.alloc(td_bf16);
+                const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+                try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, attn_st_io, attn_conv_out, attn_st_out, T, D, K_conv, self.compute_stream);
+                if (conv_slot != null and !readonly_cache) {
+                    try self.hip_ctx.memcpyAsync(conv_slot.?.attn_state, attn_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
+                }
+
+                if (is_boundary) {
+                    try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
+                    const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                    try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                    mlp_blocks_f32 = packed_blocks;
+                    mlp_n_blocks = n_blocks + 1;
+                } else {
+                    try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+                }
             }
         }
 
@@ -2320,11 +2453,15 @@ pub const Inkling2Engine = struct {
             const topk_idx = try self.arena.alloc(K_top * @sizeOf(i32));
             const topk_w = try self.arena.alloc(K_top * @sizeOf(f32));
             const act_bf16 = try self.arena.alloc(K_top * I * @sizeOf(u16));
+            const sig_buf = try self.arena.alloc(E * @sizeOf(f32));
+            const sel_buf = try self.arena.alloc(E * @sizeOf(f32));
 
-            try self.helpers.moeDecodeRouterTopkT1(
+            try self.helpers.moeRouterGemvTopkT1(
                 x_bf16,
                 lw.router_w,
                 lw.router_bias_f32,
+                sig_buf,
+                sel_buf,
                 topk_idx,
                 topk_w,
                 @intCast(D),
@@ -3274,7 +3411,7 @@ pub const Inkling2Engine = struct {
                 .ckpt_h_slot = visit_cursor,
             };
 
-            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, null, false);
+            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -3341,7 +3478,7 @@ pub const Inkling2Engine = struct {
                     maybe_msgs = msg_buf;
                 }
 
-                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, next_h, null, false);
+                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, null, next_h, null, false);
                 if (self.cfg.isBlockBoundary(phys_l)) {
                     try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                     std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -3378,7 +3515,7 @@ pub const Inkling2Engine = struct {
                 .ckpt_h_slot = visit_cursor,
             };
 
-            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, null, false);
+            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -3910,7 +4047,7 @@ pub const Inkling2Engine = struct {
         // 1. Prelude
         var l: u32 = 0;
         while (l < core_start) : (l += 1) {
-            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, kv_cache, false);
+            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, false);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -3919,14 +4056,10 @@ pub const Inkling2Engine = struct {
             std.mem.swap(*anyopaque, &cur_h, &next_h);
         }
 
-        // Save pre-loop states
-        const pre_loop_h = try self.arena.alloc(td_f32);
-        const pre_loop_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        // Save immutable pre-loop pointers (zero-copy: never mutated during loop passes)
+        const pre_loop_h: *anyopaque = cur_h;
+        const pre_loop_blocks: *anyopaque = cur_blocks;
         const pre_loop_n_blocks = cur_n_blocks;
-        try self.hip_ctx.memcpyAsync(pre_loop_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
-        if (pre_loop_n_blocks > 0) {
-            try self.hip_ctx.memcpyAsync(pre_loop_blocks, cur_blocks, @as(usize, T) * pre_loop_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
-        }
 
         // LoopCD amateur capture buffers
         const use_loopcd = loopcd.enabled and passes >= 2 and loopcd.contrast_pass >= 1 and loopcd.contrast_pass < passes;
@@ -3934,11 +4067,20 @@ pub const Inkling2Engine = struct {
         const amateur_blocks = if (use_loopcd) try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32)) else null;
         var amateur_n_blocks: u32 = 0;
 
-        // 2. Loop Core (passes 0 .. P-1)
-        const prev_h = try self.arena.alloc(td_f32);
-        const prev_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        // 2. Loop Core (passes 0 .. P-1) with zero-copy 3-buffer pointer rotation (zero D2D memcpys when !use_loopcd)
+        var work_h_0: *anyopaque = next_h;
+        var work_h_1: *anyopaque = try self.arena.alloc(td_f32);
+        var prev_h_buf: *anyopaque = try self.arena.alloc(td_f32);
+        var prev_h: *anyopaque = pre_loop_h;
+
+        var work_blocks_0: *anyopaque = alt_blocks;
+        var work_blocks_1: *anyopaque = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var prev_blocks_buf: *anyopaque = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var prev_blocks: *anyopaque = pre_loop_blocks;
         var prev_n_blocks: u32 = 0;
+
         const msg_buf = try self.arena.alloc(@as(usize, T) * 4 * D * @sizeOf(f32));
+        const attn_res_dual_buf = if (T == 1 and D <= 4096) try self.arena.alloc(@as(usize, 3) * D * @sizeOf(f32)) else null;
 
         var pass_idx: u32 = 0;
         while (pass_idx < passes) : (pass_idx += 1) {
@@ -3955,20 +4097,36 @@ pub const Inkling2Engine = struct {
                         try self.helpers.sliceBlockStates(prev_blocks, prev_loop_slice, T, prev_n_blocks, start_b, prev_loop_slice_n, D, self.compute_stream);
                     }
                 }
-                try self.hip_ctx.memcpyAsync(cur_h, pre_loop_h, td_f32, .DeviceToDevice, self.compute_stream);
-                cur_n_blocks = pre_loop_n_blocks;
-                if (cur_n_blocks > 0) {
-                    try self.hip_ctx.memcpyAsync(cur_blocks, pre_loop_blocks, @as(usize, T) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
-                }
             }
+
+            cur_h = pre_loop_h;
+            var h_is_preloop = true;
+            var step_next_h: *anyopaque = work_h_0;
+            const step_spare_h: *anyopaque = work_h_1;
+
+            cur_blocks = pre_loop_blocks;
+            cur_n_blocks = pre_loop_n_blocks;
+            var blocks_is_preloop = true;
+            var step_alt_blocks: *anyopaque = work_blocks_0;
+            const step_spare_blocks: *anyopaque = work_blocks_1;
 
             var cl: u32 = 0;
             while (cl < core_len) : (cl += 1) {
                 const phys_l = core_start + cl;
                 var maybe_msgs: ?*const anyopaque = null;
+                var pre_attn_res: ?*const anyopaque = null;
                 if (pass_idx > 0) {
                     const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
-                    if (T == 1 and D <= 4096 and prev_loop_slice_n + 1 <= 16) {
+                    const lw = &self.weights.layers[phys_l];
+                    if (T == 1 and D <= 4096 and prev_loop_slice_n + 1 <= 16 and cur_n_blocks + 1 <= 16 and lw.attn_query_f32 != null and attn_res_dual_buf != null) {
+                        const nq_attn: u32 = if (lw.is_local) 1 else 3;
+                        try self.helpers.blockAttnResDualT1(
+                            prev_loop_slice, prev_h, q_ptr, msg_buf, prev_loop_slice_n, 4,
+                            cur_blocks, cur_h, lw.attn_query_f32.?, attn_res_dual_buf, cur_n_blocks, nq_attn,
+                            D, self.cfg.rms_norm_eps, self.compute_stream,
+                        );
+                        pre_attn_res = attn_res_dual_buf;
+                    } else if (T == 1 and D <= 4096 and prev_loop_slice_n + 1 <= 16) {
                         try self.helpers.blockAttnResT1(
                             prev_loop_slice, prev_h, q_ptr, msg_buf,
                             null, null, null, null, null, null,
@@ -3979,13 +4137,25 @@ pub const Inkling2Engine = struct {
                     }
                     maybe_msgs = msg_buf;
                 }
-                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, next_h, kv_cache, false);
+                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, pre_attn_res, step_next_h, kv_cache, false);
                 if (self.cfg.isBlockBoundary(phys_l)) {
-                    try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
-                    std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                    try self.helpers.packBlockStates(cur_blocks, cur_h, step_alt_blocks, T, cur_n_blocks, D, self.compute_stream);
+                    if (blocks_is_preloop) {
+                        cur_blocks = step_alt_blocks;
+                        step_alt_blocks = step_spare_blocks;
+                        blocks_is_preloop = false;
+                    } else {
+                        std.mem.swap(*anyopaque, &cur_blocks, &step_alt_blocks);
+                    }
                     cur_n_blocks += 1;
                 }
-                std.mem.swap(*anyopaque, &cur_h, &next_h);
+                if (h_is_preloop) {
+                    cur_h = step_next_h;
+                    step_next_h = step_spare_h;
+                    h_is_preloop = false;
+                } else {
+                    std.mem.swap(*anyopaque, &cur_h, &step_next_h);
+                }
             }
 
             // Capture amateur state at `pass_idx + 1 == contrast_pass`
@@ -3997,11 +4167,27 @@ pub const Inkling2Engine = struct {
                 }
             }
 
-            // Save as previous pass state for next iteration
-            try self.hip_ctx.memcpyAsync(prev_h, cur_h, td_f32, .DeviceToDevice, self.compute_stream);
-            prev_n_blocks = cur_n_blocks;
-            if (prev_n_blocks > 0) {
-                try self.hip_ctx.memcpyAsync(prev_blocks, cur_blocks, @as(usize, T) * prev_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+            // Rotate current pass output into prev_h / prev_blocks for next pass (zero D2D memcpy!)
+            if (pass_idx + 1 < passes) {
+                prev_n_blocks = cur_n_blocks;
+                if (h_is_preloop) {
+                    prev_h = pre_loop_h;
+                } else {
+                    const old_prev_h = prev_h_buf;
+                    prev_h_buf = cur_h;
+                    prev_h = cur_h;
+                    work_h_0 = step_next_h;
+                    work_h_1 = old_prev_h;
+                }
+                if (blocks_is_preloop) {
+                    prev_blocks = pre_loop_blocks;
+                } else {
+                    const old_prev_b = prev_blocks_buf;
+                    prev_blocks_buf = cur_blocks;
+                    prev_blocks = cur_blocks;
+                    work_blocks_0 = step_alt_blocks;
+                    work_blocks_1 = old_prev_b;
+                }
             }
         }
 
@@ -4048,20 +4234,15 @@ pub const Inkling2Engine = struct {
         const max_blocks: u32 = 12;
         const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
 
-        var cur_h = try self.arena.alloc(td_f32);
+        var cur_h: *anyopaque = in_h_f32.?;
         var next_h = try self.arena.alloc(td_f32);
-        var cur_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
+        var cur_blocks: *anyopaque = in_blocks_f32.?;
         var alt_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
         var cur_n_blocks = in_n_blocks;
 
-        try self.hip_ctx.memcpyAsync(cur_h, in_h_f32, td_f32, .DeviceToDevice, self.compute_stream);
-        if (cur_n_blocks > 0) {
-            try self.hip_ctx.memcpyAsync(cur_blocks, in_blocks_f32, @as(usize, T) * cur_n_blocks * D * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
-        }
-
         var l: u32 = core_end;
         while (l < self.cfg.num_hidden_layers) : (l += 1) {
-            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, next_h, kv_cache, readonly_cache);
+            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, readonly_cache);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
