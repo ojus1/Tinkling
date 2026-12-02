@@ -482,8 +482,25 @@ pub const HipBlasLt = struct {
         var max_ws: u64 = self.workspace_bytes;
         try checkStatus(self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64)), "MatmulPrefSet(MAX_WS)");
 
+        // Targeted heuristic autotuning strictly for large warmed training GEMMs
+        // (Chunked CE-30 m=1024, V=201024 and MoE-128 Chunk-16 m=768..4096).
+        // Never runs on prefill/decode shapes (m < 512) or full-sequence attention
+        // projections (m > 4096) to avoid first-call autotune stalls on un-warmed shapes.
+        const work: u128 = @as(u128, key.m) * @as(u128, key.n) * @as(u128, key.k) * @as(u128, key.batch_count);
+        const is_target_shape: bool = key.m >= 512 and key.m <= 4096 and
+            (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000);
+        const ptrs_safe: bool = a_ptr != null and b_ptr != null and d_ptr != null and
+            @intFromPtr(a_ptr.?) != @intFromPtr(d_ptr.?) and
+            @intFromPtr(b_ptr.?) != @intFromPtr(d_ptr.?);
+        const want_autotune: bool = is_target_shape and
+            beta == 0.0 and
+            ptrs_safe and
+            self.ev_start != null and
+            self.ev_stop != null;
+
         var results: [96]MatmulHeuristicResult = undefined;
         var returned_count: c_int = 0;
+        const req_count: c_int = if (want_autotune) @intCast(results.len) else 8;
         try checkStatus(
             self.hipblasLtMatmulAlgoGetHeuristic(
                 self.handle,
@@ -493,7 +510,7 @@ pub const HipBlasLt = struct {
                 lay_c,
                 lay_d,
                 pref,
-                results.len,
+                req_count,
                 &results,
                 &returned_count,
             ),
@@ -503,7 +520,7 @@ pub const HipBlasLt = struct {
             return Error.HipBlasLtNoAlgorithmFound;
         }
 
-        const n_ret: usize = @min(@as(usize, @intCast(returned_count)), results.len);
+        const n_ret: usize = @min(@as(usize, @intCast(returned_count)), @as(usize, @intCast(req_count)));
         var valid_indices: [96]usize = undefined;
         var n_valid: usize = 0;
         for (0..n_ret) |i| {
@@ -513,23 +530,7 @@ pub const HipBlasLt = struct {
             }
         }
         var best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
-
-        // Targeted heuristic autotuning strictly for large warmed training GEMMs
-        // (Chunked CE-30 m=1024, V=201024 and MoE-128 Chunk-16 m=768..4096).
-        // Never runs on small prefill/decode shapes (m < 256) or full-sequence attention
-        // projections (m > 4096) to avoid first-call autotune stalls on un-warmed shapes.
-        const work: u128 = @as(u128, key.m) * @as(u128, key.n) * @as(u128, key.k) * @as(u128, key.batch_count);
-        const is_target_shape: bool = key.m >= 256 and key.m <= 4096 and
-            (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000);
-        const ptrs_safe: bool = a_ptr != null and b_ptr != null and d_ptr != null and
-            @intFromPtr(a_ptr.?) != @intFromPtr(d_ptr.?) and
-            @intFromPtr(b_ptr.?) != @intFromPtr(d_ptr.?);
-        const can_autotune: bool = is_target_shape and
-            beta == 0.0 and
-            ptrs_safe and
-            n_valid > 1 and
-            self.ev_start != null and
-            self.ev_stop != null;
+        const can_autotune: bool = want_autotune and n_valid > 1;
 
         if (can_autotune) {
             const candidate_cap: usize = if (work >= 50_000_000_000) 48 else 96;
