@@ -795,9 +795,9 @@ pub const DsparkEngine = struct {
         // Final residual add + draft RMSNorm -> `draft_hidden [8, D]`
         try self.launchResAddRmsNorm(self.block_h_gpu, self.block_proj_gpu, self.norm_w_gpu, self.draft_hidden_gpu, B, stream);
 
-        // 3. Batched base logits for rows 1..gamma (`[gamma, V]` FP32 via Wave32 u32x4 + v_dot2_f32_bf16)
+        // 3. Batched base logits (+ pre-fused fold_b) for rows 1..gamma (`[gamma, V]` FP32 via dynamic-LDS 2-rows/warp Wave32)
         const dh_row1 = hip.constPtrAdd(self.draft_hidden_gpu, @as(usize, D) * @sizeOf(u16)).?;
-        try self.launchSmallMGemmToF32(dh_row1, lm_head_w, self.base_logits_f32_gpu, gamma, V, D, stream);
+        try self.launchSmallMGemmToF32(dh_row1, lm_head_w, self.fold_b_gpu, self.base_logits_f32_gpu, gamma, V, D, stream);
 
         // 4. Sequential `gamma`-step folded Markov RNN (zero host sync inside loop!)
         var cur_st = self.rnn_state_a_gpu;
@@ -811,7 +811,7 @@ pub const DsparkEngine = struct {
 
             try self.launchRnnProjGemv(cur_st, prev_tok_ptr, hid_k, stream);
             try self.launchRnnGates(cur_st, nxt_st, stream);
-            try self.launchFoldedArgmax(base_k, out_tok_ptr, stream);
+            try self.launchFoldedArgmax(base_k, null, out_tok_ptr, stream);
 
             std.mem.swap(*anyopaque, &cur_st, &nxt_st);
         }
@@ -1053,15 +1053,17 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_b8_gate_up_swiglu_bf16, .{ (I + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn launchSmallMGemmToF32(self: *const DsparkEngine, x: *const anyopaque, w: *const anyopaque, y: *anyopaque, M: u32, N: u32, K: u32, stream: hip.hipStream_t) !void {
+    fn launchSmallMGemmToF32(self: *const DsparkEngine, x: *const anyopaque, w: *const anyopaque, bias: ?*const anyopaque, y: *anyopaque, M: u32, N: u32, K: u32, stream: hip.hipStream_t) !void {
         var a0 = x;
         var a1 = w;
-        var a2 = y;
-        var a3 = M;
-        var a4 = N;
-        var a5 = K;
-        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5) };
-        try self.hip_ctx.launchKernel(self.fn_smallm_gemm_bf16_to_f32, .{ (N + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        var a2: ?*const anyopaque = bias;
+        var a3 = y;
+        var a4 = M;
+        var a5 = N;
+        var a6 = K;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6) };
+        const smem_bytes: u32 = M * K * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_smallm_gemm_bf16_to_f32, .{ (N + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
     }
 
     fn launchSmallMKvCtx(self: *const DsparkEngine, x: *const anyopaque, wk: *const anyopaque, wv: *const anyopaque, k_out: *anyopaque, v_out: *anyopaque, M: u32, N_kv: u32, K: u32, stream: hip.hipStream_t) !void {
@@ -1074,7 +1076,8 @@ pub const DsparkEngine = struct {
         var a6 = N_kv;
         var a7 = K;
         var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7) };
-        try self.hip_ctx.launchKernel(self.fn_smallm_kv_ctx_bf16, .{ (2 * N_kv + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        const smem_bytes: u32 = M * K * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_smallm_kv_ctx_bf16, .{ (2 * N_kv + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
     }
 
     fn launchRnnProjGemv(self: *const DsparkEngine, state: *const anyopaque, prev_tok_ptr: *const anyopaque, hid_k: *const anyopaque, stream: hip.hipStream_t) !void {
@@ -1104,10 +1107,10 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_rnn_gates, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn launchFoldedArgmax(self: *const DsparkEngine, base_logits: *const anyopaque, out_tok_gpu: *anyopaque, stream: hip.hipStream_t) !void {
+    fn launchFoldedArgmax(self: *const DsparkEngine, base_logits: *const anyopaque, fold_b: ?*const anyopaque, out_tok_gpu: *anyopaque, stream: hip.hipStream_t) !void {
         var a0 = base_logits;
         var a1: *const anyopaque = self.fold_w_gpu;
-        var a2: *const anyopaque = self.fold_b_gpu;
+        var a2: ?*const anyopaque = fold_b;
         var a3: *const anyopaque = self.rnn_latent_gpu;
         var a4 = self.argmax_blk_val_gpu;
         var a5 = self.argmax_blk_idx_gpu;

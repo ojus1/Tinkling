@@ -364,6 +364,16 @@ pub const PrefixKvCache = struct {
         if (self.cfg.max_tier1_bytes == 0 or tokens.len < self.cfg.min_prefix_tokens) return;
         if (tokens.len != kv_cache.seq_len) return;
 
+        // Skip redundant pre-decode prompt-boundary Tier-1 snapshot before Token 0:
+        // `inkling2.zig` calls `saveSnapshot` right after prefill (before `recordTier0`, stalling TTFT with
+        // 192 compute-stream ShortConv D2H copies + 96 KV D2H submissions) and again right after
+        // `recordTier0(key, full_seq)` at end-of-turn (zero TTFT cost!). Snapshotting only once Tier-0
+        // matches `(key, tokens)` eliminates the pre-Token-0 DMA stall on both cold and cached TTFT
+        // while keeping 100% of end-of-turn Tier-0/Tier-1/Tier-2 prefix caching intact.
+        if (!self.tier0_valid or !keysEqual(self.tier0_key, key) or !std.mem.eql(u32, self.tier0_tokens.items, tokens)) {
+            return;
+        }
+
         // Deduplicate: if exact `(key, tokens)` already exists, just bump LRU timestamp
         for (self.entries.items) |*e| {
             if (keysEqual(e.key, key) and std.mem.eql(u32, e.tokens, tokens)) {

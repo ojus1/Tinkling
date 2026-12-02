@@ -378,6 +378,7 @@ fn parseToolCallJson(allocator: Allocator, json_body: []const u8, seq: usize) !?
 
 const GenOutput = struct {
     tokens: []u32,
+    completion_tokens_count: usize = 0,
     prompt_tokens_count: usize,
     prompt_cache_hit_tokens: u32 = 0,
     decoded_raw: []u8,
@@ -386,8 +387,8 @@ const GenOutput = struct {
     hit_max_tokens: bool,
 
     fn deinit(self: *GenOutput, allocator: Allocator) void {
-        allocator.free(self.tokens);
-        allocator.free(self.decoded_raw);
+        if (self.tokens.len > 0) allocator.free(self.tokens);
+        if (self.decoded_raw.len > 0) allocator.free(self.decoded_raw);
         self.parsed.deinit(allocator);
     }
 };
@@ -417,6 +418,8 @@ const LiveSseSink = struct {
     tool_stream_pos: usize = 0,
     prompt_tokens_count: usize = 0,
     live_cache_hit: u32 = 0,
+    emitted_tokens: usize = 0,
+    saw_eos: bool = false,
     failed: bool = false,
 
     fn init(
@@ -721,15 +724,18 @@ const LiveSseSink = struct {
 
     fn onTokenCallback(ctx: *anyopaque, tid: u32) void {
         const self: *LiveSseSink = @ptrCast(@alignCast(ctx));
+        self.emitted_tokens += 1;
         if (self.failed) return;
 
         if (self.tok.id_model_end_sampling != null and tid == self.tok.id_model_end_sampling.?) {
+            self.saw_eos = true;
             if (self.block_kind == .tool) self.flushBufferedToolCall();
             self.closeAnthBlock();
             self.block_kind = .none;
             return;
         }
         if (self.tok.id_endoftext != null and tid == self.tok.id_endoftext.?) {
+            self.saw_eos = true;
             if (self.block_kind == .tool) self.flushBufferedToolCall();
             self.closeAnthBlock();
             self.block_kind = .none;
@@ -780,15 +786,20 @@ const LiveSseSink = struct {
         }
     }
 
-    fn finish(self: *LiveSseSink, gen: *const GenOutput, finish_reason: []const u8) void {
+    fn flushPending(self: *LiveSseSink) void {
         if (self.block_kind == .tool and self.tool_json_buf.items.len > 0) {
             self.flushBufferedToolCall();
         }
         self.closeAnthBlock();
+    }
+
+    fn finish(self: *LiveSseSink, gen: *const GenOutput, finish_reason: []const u8) void {
+        self.flushPending();
 
         if (self.protocol == .anthropic and !self.anth_started) {
             self.ensureAnthMessageStart(gen.prompt_tokens_count, gen.prompt_cache_hit_tokens);
         }
+        const comp_toks = if (gen.completion_tokens_count > 0) gen.completion_tokens_count else gen.tokens.len;
         var out = &self.sse_buf;
         out.clearRetainingCapacity();
         if (self.protocol == .openai) {
@@ -799,8 +810,8 @@ const LiveSseSink = struct {
             var ubuf: [224]u8 = undefined;
             const us = std.fmt.bufPrint(&ubuf, "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n", .{
                 gen.prompt_tokens_count,
-                gen.tokens.len,
-                gen.prompt_tokens_count + gen.tokens.len,
+                comp_toks,
+                gen.prompt_tokens_count + comp_toks,
                 gen.prompt_cache_hit_tokens,
             }) catch return;
             out.appendSlice(self.allocator, us) catch return;
@@ -812,7 +823,7 @@ const LiveSseSink = struct {
             const us = std.fmt.bufPrint(&ubuf, ",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{
                 gen.prompt_tokens_count,
                 gen.prompt_cache_hit_tokens,
-                gen.tokens.len,
+                comp_toks,
             }) catch return;
             out.appendSlice(self.allocator, us) catch return;
             self.writeFlush(out.items);
@@ -930,6 +941,23 @@ fn runChatGeneration(
     };
     defer allocator.free(result_json);
 
+    // Live SSE fast path: all tokens were already streamed via `onTokenCallback`, so skip
+    // full `result_json` DOM parse + re-decode + assistant re-parse before sending `[DONE]`!
+    if (live_sink) |ls| {
+        if (stop_strings.len == 0 and ls.emitted_tokens > 0) {
+            return .{
+                .tokens = &.{},
+                .completion_tokens_count = ls.emitted_tokens,
+                .prompt_tokens_count = prompt_len,
+                .prompt_cache_hit_tokens = ls.live_cache_hit,
+                .decoded_raw = &.{},
+                .parsed = .{},
+                .hit_stop_seq = null,
+                .hit_max_tokens = (ls.emitted_tokens >= max_tokens) and !ls.saw_eos,
+            };
+        }
+    }
+
     var parsed_resp = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{});
     defer parsed_resp.deinit();
 
@@ -967,6 +995,7 @@ fn runChatGeneration(
 
     return .{
         .tokens = owned_toks,
+        .completion_tokens_count = owned_toks.len,
         .prompt_tokens_count = prompt_len,
         .prompt_cache_hit_tokens = cache_hit_toks,
         .decoded_raw = decoded_raw,
@@ -1300,17 +1329,24 @@ fn handleOpenAiChatCompletionsEx(
     );
     defer gen.deinit(allocator);
 
+    if (live_sink_opt) |*ls| {
+        ls.flushPending();
+        const live_finish_reason: []const u8 = if (ls.tool_seq > 0 or gen.parsed.tool_calls.len > 0)
+            "tool_calls"
+        else if (gen.hit_max_tokens)
+            "length"
+        else
+            "stop";
+        ls.finish(&gen, live_finish_reason);
+        return .{ .status = .ok, .body = try allocator.alloc(u8, 0), .content_type = "text/event-stream" };
+    }
+
     const finish_reason: []const u8 = if (gen.parsed.tool_calls.len > 0)
         "tool_calls"
     else if (gen.hit_max_tokens)
         "length"
     else
         "stop";
-
-    if (live_sink_opt) |*ls| {
-        ls.finish(&gen, finish_reason);
-        return .{ .status = .ok, .body = try allocator.alloc(u8, 0), .content_type = "text/event-stream" };
-    }
 
     if (stream) {
         return formatOpenAiSse(allocator, model_name, &gen, finish_reason);
@@ -1707,6 +1743,20 @@ fn handleAnthropicMessagesEx(
     );
     defer gen.deinit(allocator);
 
+    if (live_sink_opt) |*ls| {
+        ls.flushPending();
+        const live_stop_reason: []const u8 = if (ls.tool_seq > 0 or gen.parsed.tool_calls.len > 0)
+            "tool_use"
+        else if (gen.hit_stop_seq != null)
+            "stop_sequence"
+        else if (gen.hit_max_tokens)
+            "max_tokens"
+        else
+            "end_turn";
+        ls.finish(&gen, live_stop_reason);
+        return .{ .status = .ok, .body = try allocator.alloc(u8, 0), .content_type = "text/event-stream" };
+    }
+
     const stop_reason: []const u8 = if (gen.parsed.tool_calls.len > 0)
         "tool_use"
     else if (gen.hit_stop_seq != null)
@@ -1715,11 +1765,6 @@ fn handleAnthropicMessagesEx(
         "max_tokens"
     else
         "end_turn";
-
-    if (live_sink_opt) |*ls| {
-        ls.finish(&gen, stop_reason);
-        return .{ .status = .ok, .body = try allocator.alloc(u8, 0), .content_type = "text/event-stream" };
-    }
 
     if (stream) {
         return formatAnthropicSse(allocator, model_name, &gen, stop_reason);
