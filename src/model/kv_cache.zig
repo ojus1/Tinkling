@@ -198,6 +198,39 @@ pub const HybridKvCache = struct {
         return &self.conv_slots[id];
     }
 
+    pub const TokenKvPtrs = struct {
+        k: ?*anyopaque,
+        v: ?*anyopaque,
+    };
+
+    /// Returns direct GPU destination pointers for a single token at logical position `pos`,
+    /// allowing fused T=1 decode kernels to write K/V directly into the cache without D2D memcpy.
+    pub fn tokenSlotPtrs(
+        self: *const HybridKvCache,
+        physical_layer: u32,
+        pass_idx: u32,
+        pos: u32,
+    ) !TokenKvPtrs {
+        const slot = self.kvSlot(physical_layer, pass_idx);
+        const token_bytes: usize = @as(usize, slot.num_kv_heads) * @as(usize, slot.head_dim) * @sizeOf(u16);
+        const dst_idx: usize = if (!slot.is_local) blk: {
+            if (pos + 1 > slot.capacity) return error.KvCacheOverflow;
+            break :blk pos;
+        } else blk: {
+            const pin = @min(self.pinned_prefix_len, slot.capacity);
+            const ring_cap = slot.capacity - pin;
+            break :blk if (pos < pin or ring_cap == 0)
+                pos % slot.capacity
+            else
+                pin + ((pos - pin) % ring_cap);
+        };
+        const dst_off = dst_idx * token_bytes;
+        return .{
+            .k = rocm.hip.ptrAdd(slot.k_gpu, dst_off),
+            .v = rocm.hip.ptrAdd(slot.v_gpu, dst_off),
+        };
+    }
+
     /// Clear cache length and zero SConv history states for a new sequence.
     pub fn reset(self: *HybridKvCache, stream: rocm.hip.hipStream_t) !void {
         self.seq_len = 0;

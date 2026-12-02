@@ -207,6 +207,9 @@ const HelperKernels = struct {
     fn_gemv_lm_head_t1: rocm.hip.hipFunction_t,
     fn_logits_greedy_stage1: rocm.hip.hipFunction_t,
     fn_logits_greedy_stage2: rocm.hip.hipFunction_t,
+    fn_rmsnorm_f32_to_bf16_t1: rocm.hip.hipFunction_t,
+    fn_attn_prep_kv_t1: rocm.hip.hipFunction_t,
+    fn_sconv_static_res_t1: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -241,6 +244,9 @@ const HelperKernels = struct {
             .fn_gemv_lm_head_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_lm_head_t1"),
             .fn_logits_greedy_stage1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_greedy_stage1"),
             .fn_logits_greedy_stage2 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_greedy_stage2"),
+            .fn_rmsnorm_f32_to_bf16_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "rmsnorm_f32_to_bf16_t1"),
+            .fn_attn_prep_kv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_t1"),
+            .fn_sconv_static_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "sconv_static_res_t1"),
         };
     }
 
@@ -657,6 +663,148 @@ const HelperKernels = struct {
             @ptrCast(&p_pm2), @ptrCast(&p_pi2), @ptrCast(&p_ps2), @ptrCast(&p_op), @ptrCast(&a_np),
         };
         try self.hip_ctx.launchKernel(self.fn_logits_greedy_stage2, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
+    }
+
+    fn rmsnormF32ToBf16T1(
+        self: *const HelperKernels,
+        n_vecs: u32,
+        x0: ?*const anyopaque,
+        w0: ?*const anyopaque,
+        y0: ?*anyopaque,
+        x1: ?*const anyopaque,
+        w1: ?*const anyopaque,
+        y1: ?*anyopaque,
+        x2: ?*const anyopaque,
+        w2: ?*const anyopaque,
+        y2: ?*anyopaque,
+        D: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (n_vecs == 0 or D == 0) return;
+        var p_x0 = x0;
+        var p_w0 = w0;
+        var p_y0 = y0;
+        var p_x1 = x1;
+        var p_w1 = w1;
+        var p_y1 = y1;
+        var p_x2 = x2;
+        var p_w2 = w2;
+        var p_y2 = y2;
+        var a_d = D;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x0), @ptrCast(&p_w0), @ptrCast(&p_y0),
+            @ptrCast(&p_x1), @ptrCast(&p_w1), @ptrCast(&p_y1),
+            @ptrCast(&p_x2), @ptrCast(&p_w2), @ptrCast(&p_y2),
+            @ptrCast(&a_d),  @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_rmsnorm_f32_to_bf16_t1, .{ n_vecs, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn attnPrepKvT1(
+        self: *const HelperKernels,
+        q_raw: ?*const anyopaque,
+        q_l2_scale: ?*const anyopaque,
+        q_clipped: ?*anyopaque,
+        rel_raw: ?*const anyopaque,
+        rel_l2_scale: ?*const anyopaque,
+        rel_clipped: ?*anyopaque,
+        k_raw: ?*const anyopaque,
+        k_sconv_w: ?*const anyopaque,
+        k_dyn: ?*const anyopaque,
+        k_state: ?*anyopaque,
+        k_out: ?*anyopaque,
+        v_raw: ?*const anyopaque,
+        v_sconv_w: ?*const anyopaque,
+        v_dyn: ?*const anyopaque,
+        v_state: ?*anyopaque,
+        v_out: ?*anyopaque,
+        H_q: u32,
+        H_kv: u32,
+        D_h: u32,
+        d_rel: u32,
+        K_conv: u32,
+        is_local: bool,
+        update_state: bool,
+        pos_offset: u32,
+        qk_thresh: f32,
+        rel_thresh: f32,
+        log_alpha: f32,
+        log_n_floor: f32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        const total_warps: u32 = 2 * H_q + 2 * H_kv;
+        if (total_warps == 0) return;
+        const gx: u32 = (total_warps + 3) / 4;
+        var p_qr = q_raw;
+        var p_qs = q_l2_scale;
+        var p_qc = q_clipped;
+        var p_rr = rel_raw;
+        var p_rs = rel_l2_scale;
+        var p_rc = rel_clipped;
+        var p_kr = k_raw;
+        var p_kw = k_sconv_w;
+        var p_kd = k_dyn;
+        var p_ks = k_state;
+        var p_ko = k_out;
+        var p_vr = v_raw;
+        var p_vw = v_sconv_w;
+        var p_vd = v_dyn;
+        var p_vs = v_state;
+        var p_vo = v_out;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_dh = D_h;
+        var a_dr = d_rel;
+        var a_kc = K_conv;
+        var a_loc: u32 = if (is_local) 1 else 0;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var a_pos = pos_offset;
+        var a_qkt = qk_thresh;
+        var a_rlt = rel_thresh;
+        var a_la = log_alpha;
+        var a_lf = log_n_floor;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_qr),  @ptrCast(&p_qs),  @ptrCast(&p_qc),
+            @ptrCast(&p_rr),  @ptrCast(&p_rs),  @ptrCast(&p_rc),
+            @ptrCast(&p_kr),  @ptrCast(&p_kw),  @ptrCast(&p_kd),  @ptrCast(&p_ks), @ptrCast(&p_ko),
+            @ptrCast(&p_vr),  @ptrCast(&p_vw),  @ptrCast(&p_vd),  @ptrCast(&p_vs), @ptrCast(&p_vo),
+            @ptrCast(&a_hq),  @ptrCast(&a_hkv), @ptrCast(&a_dh),  @ptrCast(&a_dr), @ptrCast(&a_kc),
+            @ptrCast(&a_loc), @ptrCast(&a_upd), @ptrCast(&a_pos),
+            @ptrCast(&a_qkt), @ptrCast(&a_rlt), @ptrCast(&a_la),  @ptrCast(&a_lf), @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_attn_prep_kv_t1, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn sconvStaticResT1(
+        self: *const HelperKernels,
+        x: ?*const anyopaque,
+        w_bf16: ?*const anyopaque,
+        state_io: ?*anyopaque,
+        res_in: ?*const anyopaque,
+        res_out: ?*anyopaque,
+        C: u32,
+        K: u32,
+        update_state: bool,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (C == 0) return;
+        var p_x = x;
+        var p_w = w_bf16;
+        var p_s = state_io;
+        var p_ri = res_in;
+        var p_ro = res_out;
+        var a_c = C;
+        var a_k = K;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_w), @ptrCast(&p_s), @ptrCast(&p_ri), @ptrCast(&p_ro),
+            @ptrCast(&a_c), @ptrCast(&a_k), @ptrCast(&a_upd),
+        };
+        try self.hip_ctx.launchKernel(self.fn_sconv_static_res_t1, .{ grid1d(C), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 };
 
@@ -1445,6 +1593,11 @@ pub const Inkling2Engine = struct {
                 q_in_f32 = res_out;
                 k_in_f32 = res_out;
                 v_in_f32 = res_out;
+            } else if (T == 1) {
+                // Zero-copy slice views of contiguous [1, 3, D] FP32 buffer
+                q_in_f32 = res_out;
+                k_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, D) * @sizeOf(f32));
+                v_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, 2) * D * @sizeOf(f32));
             } else {
                 const qb = try self.arena.alloc(td_f32);
                 const kb = try self.arena.alloc(td_f32);
@@ -1462,14 +1615,30 @@ pub const Inkling2Engine = struct {
         var mlp_msg_f32: ?*const anyopaque = null;
         if (messages_f32) |msgs| {
             const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
-            const mq = try self.arena.alloc(td_f32);
-            const mk = try self.arena.alloc(td_f32);
-            const mv = try self.arena.alloc(td_f32);
-            const mm = try self.arena.alloc(td_f32);
-            try self.helpers.extractQSlice(msgs, mq, T, 4, 0, D, self.compute_stream);
-            try self.helpers.extractQSlice(msgs, mk, T, 4, 1, D, self.compute_stream);
-            try self.helpers.extractQSlice(msgs, mv, T, 4, 2, D, self.compute_stream);
-            try self.helpers.extractQSlice(msgs, mm, T, 4, 3, D, self.compute_stream);
+            var mq: ?*const anyopaque = null;
+            var mk: ?*const anyopaque = null;
+            var mv: ?*const anyopaque = null;
+            var mm: ?*const anyopaque = null;
+            if (T == 1) {
+                // Zero-copy slice views of contiguous [1, 4, D] FP32 buffer
+                mq = msgs;
+                mk = rocm.hip.constPtrAdd(msgs, @as(usize, D) * @sizeOf(f32));
+                mv = rocm.hip.constPtrAdd(msgs, @as(usize, 2) * D * @sizeOf(f32));
+                mm = rocm.hip.constPtrAdd(msgs, @as(usize, 3) * D * @sizeOf(f32));
+            } else {
+                const mq_b = try self.arena.alloc(td_f32);
+                const mk_b = try self.arena.alloc(td_f32);
+                const mv_b = try self.arena.alloc(td_f32);
+                const mm_b = try self.arena.alloc(td_f32);
+                try self.helpers.extractQSlice(msgs, mq_b, T, 4, 0, D, self.compute_stream);
+                try self.helpers.extractQSlice(msgs, mk_b, T, 4, 1, D, self.compute_stream);
+                try self.helpers.extractQSlice(msgs, mv_b, T, 4, 2, D, self.compute_stream);
+                try self.helpers.extractQSlice(msgs, mm_b, T, 4, 3, D, self.compute_stream);
+                mq = mq_b;
+                mk = mk_b;
+                mv = mv_b;
+                mm = mm_b;
+            }
             mlp_msg_f32 = mm;
 
             const q_mg = try self.arena.alloc(td_f32);
@@ -1484,25 +1653,37 @@ pub const Inkling2Engine = struct {
         }
 
         // 3. Cast & RMSNorm Q/K/V inputs -> BF16
-        const q_in_bf16 = try self.arena.alloc(td_bf16);
         const q_norm_bf16 = try self.arena.alloc(td_bf16);
-        try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
         const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
-        try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, null, T, D, eps, self.compute_stream);
-
         var k_norm_bf16: *anyopaque = q_norm_bf16;
         var v_norm_bf16: *anyopaque = q_norm_bf16;
-        if (!lw.is_local or messages_f32 != null) {
-            const kb_raw = try self.arena.alloc(td_bf16);
-            const vb_raw = try self.arena.alloc(td_bf16);
-            k_norm_bf16 = try self.arena.alloc(td_bf16);
-            v_norm_bf16 = try self.arena.alloc(td_bf16);
-            try self.moe.fp32ToBf16(k_in_f32, kb_raw, @as(usize, T) * D, self.compute_stream);
-            try self.moe.fp32ToBf16(v_in_f32, vb_raw, @as(usize, T) * D, self.compute_stream);
-            const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
-            const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
-            try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, null, T, D, eps, self.compute_stream);
-            try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
+        const separate_kv = (!lw.is_local or messages_f32 != null);
+        if (T == 1) {
+            if (separate_kv) {
+                k_norm_bf16 = try self.arena.alloc(td_bf16);
+                v_norm_bf16 = try self.arena.alloc(td_bf16);
+                const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+                const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+                try self.helpers.rmsnormF32ToBf16T1(3, q_in_f32, q_nw, q_norm_bf16, k_in_f32, k_nw, k_norm_bf16, v_in_f32, v_nw, v_norm_bf16, D, eps, self.compute_stream);
+            } else {
+                try self.helpers.rmsnormF32ToBf16T1(1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+            }
+        } else {
+            const q_in_bf16 = try self.arena.alloc(td_bf16);
+            try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
+            try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, null, T, D, eps, self.compute_stream);
+            if (separate_kv) {
+                const kb_raw = try self.arena.alloc(td_bf16);
+                const vb_raw = try self.arena.alloc(td_bf16);
+                k_norm_bf16 = try self.arena.alloc(td_bf16);
+                v_norm_bf16 = try self.arena.alloc(td_bf16);
+                try self.moe.fp32ToBf16(k_in_f32, kb_raw, @as(usize, T) * D, self.compute_stream);
+                try self.moe.fp32ToBf16(v_in_f32, vb_raw, @as(usize, T) * D, self.compute_stream);
+                const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+                const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+                try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, null, T, D, eps, self.compute_stream);
+                try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
+            }
         }
 
         // 4. Q/K/V/Rel/Sink/Gate linear projections
@@ -1566,59 +1747,105 @@ pub const Inkling2Engine = struct {
             try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
         }
 
-        // L2Clip + LogScale (global layers) on Q and Rel
-        try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, .{
-            .T = T,
-            .H = H_q,
-            .D = D_h,
-            .threshold = self.cfg.qk_l2_clip_threshold,
-            .use_log_scale = !lw.is_local,
-            .log_alpha = self.cfg.log_scaling_alpha,
-            .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
-            .pos_offset = pos_offset,
-        }, self.compute_stream);
-        try self.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, .{
-            .T = T,
-            .H = H_q,
-            .D = d_rel,
-            .threshold = self.cfg.rel_l2_clip_threshold,
-            .use_log_scale = !lw.is_local,
-            .log_alpha = self.cfg.log_scaling_alpha,
-            .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
-            .pos_offset = pos_offset,
-        }, self.compute_stream);
-
-        // K/V ShortConv (static on local layers, dynamic on global layers) + K L2Clip + V RMSNorm
+        // L2Clip + LogScale (Q, Rel) + K/V ShortConv (in-place state) + K L2Clip + V RMSNorm (+ direct KV write at T=1)
         const conv_slot = if (kv_cache) |kvc| kvc.convSlot(layer_idx, pass_idx) else null;
-        const k_state_in = if (conv_slot) |cs| cs.k_state else null;
-        const v_state_in = if (conv_slot) |cs| cs.v_state else null;
-        const k_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
-        const v_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
+        const use_t1_prep = use_t1_gemv and K_conv <= 8 and D_h <= 128 and d_rel <= 128;
+        const direct_kv_write = use_t1_prep and (kv_cache != null) and (pos_offset > 0) and !readonly_cache;
 
-        if (lw.is_local) {
-            try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, k_state_in, k_conv, k_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
-            try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, v_state_in, v_conv, v_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
-        } else {
-            if (!use_t1_gemv) {
-                try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
-                try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+        if (use_t1_prep) {
+            var k_dst: ?*anyopaque = k_clipped;
+            var v_dst: ?*anyopaque = v_normed;
+            if (direct_kv_write) {
+                const ptrs = try kv_cache.?.tokenSlotPtrs(layer_idx, pass_idx, pos_offset);
+                k_dst = ptrs.k;
+                v_dst = ptrs.v;
             }
-            try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, k_state_in, k_conv, k_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
-            try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, v_state_in, v_conv, v_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
-        }
-        if (conv_slot != null and !readonly_cache) {
-            try self.hip_ctx.memcpyAsync(conv_slot.?.k_state, k_state_out, conv_slot.?.kv_state_bytes, .DeviceToDevice, self.compute_stream);
-            try self.hip_ctx.memcpyAsync(conv_slot.?.v_state, v_state_out, conv_slot.?.kv_state_bytes, .DeviceToDevice, self.compute_stream);
-        }
+            const k_st_io = if (conv_slot) |cs| cs.k_state else null;
+            const v_st_io = if (conv_slot) |cs| cs.v_state else null;
+            try self.helpers.attnPrepKvT1(
+                q_raw,
+                lw.q_l2_scale,
+                q_clipped,
+                rel_raw,
+                lw.rel_l2_scale,
+                rel_clipped,
+                k_raw,
+                lw.k_sconv_w,
+                k_dyn,
+                k_st_io,
+                k_dst,
+                v_raw,
+                lw.v_sconv_w,
+                v_dyn,
+                v_st_io,
+                v_dst,
+                H_q,
+                H_kv,
+                D_h,
+                d_rel,
+                K_conv,
+                lw.is_local,
+                conv_slot != null and !readonly_cache,
+                pos_offset,
+                self.cfg.qk_l2_clip_threshold,
+                self.cfg.rel_l2_clip_threshold,
+                self.cfg.log_scaling_alpha,
+                @floatFromInt(self.cfg.log_scaling_n_floor),
+                eps,
+                self.compute_stream,
+            );
+        } else {
+            try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, .{
+                .T = T,
+                .H = H_q,
+                .D = D_h,
+                .threshold = self.cfg.qk_l2_clip_threshold,
+                .use_log_scale = !lw.is_local,
+                .log_alpha = self.cfg.log_scaling_alpha,
+                .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
+                .pos_offset = pos_offset,
+            }, self.compute_stream);
+            try self.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, .{
+                .T = T,
+                .H = H_q,
+                .D = d_rel,
+                .threshold = self.cfg.rel_l2_clip_threshold,
+                .use_log_scale = !lw.is_local,
+                .log_alpha = self.cfg.log_scaling_alpha,
+                .log_n_floor = @floatFromInt(self.cfg.log_scaling_n_floor),
+                .pos_offset = pos_offset,
+            }, self.compute_stream);
 
-        try self.attn.l2ClipFwd(k_conv, null, null, null, k_clipped, .{
-            .T = T,
-            .H = H_kv,
-            .D = D_h,
-            .threshold = self.cfg.qk_l2_clip_threshold,
-            .use_log_scale = false,
-        }, self.compute_stream);
-        try self.attn.vRmsNormFwd(v_conv, v_normed, null, T * H_kv, D_h, eps, self.compute_stream);
+            const k_state_in = if (conv_slot) |cs| cs.k_state else null;
+            const v_state_in = if (conv_slot) |cs| cs.v_state else null;
+            const k_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
+            const v_state_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.kv_state_bytes) else null;
+
+            if (lw.is_local) {
+                try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, k_state_in, k_conv, k_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
+                try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, v_state_in, v_conv, v_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
+            } else {
+                if (!use_t1_gemv) {
+                    try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
+                    try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+                }
+                try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, k_state_in, k_conv, k_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
+                try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, v_state_in, v_conv, v_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
+            }
+            if (conv_slot != null and !readonly_cache) {
+                try self.hip_ctx.memcpyAsync(conv_slot.?.k_state, k_state_out, conv_slot.?.kv_state_bytes, .DeviceToDevice, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(conv_slot.?.v_state, v_state_out, conv_slot.?.kv_state_bytes, .DeviceToDevice, self.compute_stream);
+            }
+
+            try self.attn.l2ClipFwd(k_conv, null, null, null, k_clipped, .{
+                .T = T,
+                .H = H_kv,
+                .D = D_h,
+                .threshold = self.cfg.qk_l2_clip_threshold,
+                .use_log_scale = false,
+            }, self.compute_stream);
+            try self.attn.vRmsNormFwd(v_conv, v_normed, null, T * H_kv, D_h, eps, self.compute_stream);
+        }
 
         // 5. Attention (FlashAttention-2 prefill/training OR FlashAttention single-token decode)
         const attn_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
@@ -1629,7 +1856,9 @@ pub const Inkling2Engine = struct {
             if (T == 1 and pos_offset > 0) {
                 const slot = kvc.kvSlot(layer_idx, pass_idx);
                 if (!readonly_cache) {
-                    try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, 1, k_clipped, v_normed, false, self.compute_stream);
+                    if (!direct_kv_write) {
+                        try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, 1, k_clipped, v_normed, false, self.compute_stream);
+                    }
                     const total_kv = @min(pos_offset + 1, slot.capacity);
                     try self.attn.flashAttnDecode(.{
                         .q = q_clipped,
@@ -1728,9 +1957,8 @@ pub const Inkling2Engine = struct {
             }, self.compute_stream);
         }
 
-        // 6. Gated Output Projection + Post-Attention ShortConv
+        // 6. Gated Output Projection + Post-Attention ShortConv + Mid-layer Block Boundary Residual
         const proj_out = try self.arena.alloc(td_bf16);
-        const attn_conv_out = try self.arena.alloc(td_bf16);
         if (use_t1_gemv) {
             try self.helpers.gemvGatedWoT1(attn_out, gate_pre, lw.wo, proj_out, D, H_q * D_h, self.compute_stream);
         } else {
@@ -1740,25 +1968,46 @@ pub const Inkling2Engine = struct {
             try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
         }
 
-        const attn_st_in = if (conv_slot) |cs| cs.attn_state else null;
-        const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
-        try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, attn_st_in, attn_conv_out, attn_st_out, T, D, K_conv, self.compute_stream);
-        if (conv_slot != null and !readonly_cache) {
-            try self.hip_ctx.memcpyAsync(conv_slot.?.attn_state, attn_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
-        }
-
-        // 7. Mid-layer Block Boundary Residual update + MLP BlockAttnRes
         const residual_f32 = try self.arena.alloc(td_f32);
         var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
         var mlp_n_blocks: u32 = n_blocks;
-        if (is_boundary) {
-            try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
-            const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
-            try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
-            mlp_blocks_f32 = packed_blocks;
-            mlp_n_blocks = n_blocks + 1;
+        const attn_st_io = if (conv_slot) |cs| cs.attn_state else null;
+        if (T == 1 and K_conv <= 8) {
+            // Fused T=1 Post-Attn ShortConv + in-place attn_state update + FP32 residual add
+            try self.helpers.sconvStaticResT1(
+                proj_out,
+                lw.attn_sconv_w,
+                attn_st_io,
+                if (is_boundary) null else hidden_in_f32,
+                residual_f32,
+                D,
+                K_conv,
+                conv_slot != null and !readonly_cache,
+                self.compute_stream,
+            );
+            if (is_boundary) {
+                const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                mlp_blocks_f32 = packed_blocks;
+                mlp_n_blocks = n_blocks + 1;
+            }
         } else {
-            try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+            const attn_conv_out = try self.arena.alloc(td_bf16);
+            const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+            try self.attn.sconvStaticFwd(proj_out, lw.attn_sconv_w, null, attn_st_io, attn_conv_out, attn_st_out, T, D, K_conv, self.compute_stream);
+            if (conv_slot != null and !readonly_cache) {
+                try self.hip_ctx.memcpyAsync(conv_slot.?.attn_state, attn_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
+            }
+
+            if (is_boundary) {
+                try self.moe.bf16ToFp32(attn_conv_out, residual_f32, @as(usize, T) * D, self.compute_stream);
+                const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                mlp_blocks_f32 = packed_blocks;
+                mlp_n_blocks = n_blocks + 1;
+            } else {
+                try self.helpers.addF32AndBf16ToF32(residual_f32, hidden_in_f32, attn_conv_out, @as(u64, T) * D, self.compute_stream);
+            }
         }
 
         var mlp_in_f32 = try self.arena.alloc(td_f32);
@@ -1771,25 +2020,44 @@ pub const Inkling2Engine = struct {
             mlp_in_f32 = mlp_mg;
         }
 
-        // 8. MLP RMSNorm + Sparse MoE (chunked experts) + Post-MLP ShortConv
-        const mlp_in_bf16 = try self.arena.alloc(td_bf16);
+        // 8. MLP RMSNorm + Sparse MoE (chunked experts) + Post-MLP ShortConv + Output residual
         const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
-        try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
-        try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, null, T, D, eps, self.compute_stream);
+        if (T == 1) {
+            try self.helpers.rmsnormF32ToBf16T1(1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+        } else {
+            const mlp_in_bf16 = try self.arena.alloc(td_bf16);
+            try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
+            try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, null, T, D, eps, self.compute_stream);
+        }
 
         const moe_out_bf16 = try self.arena.alloc(td_bf16);
         try self.runSparseMoeForward(lw, mlp_norm_bf16, moe_out_bf16, T);
 
-        const mlp_conv_out = try self.arena.alloc(td_bf16);
-        const mlp_st_in = if (conv_slot) |cs| cs.mlp_state else null;
-        const mlp_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
-        try self.attn.sconvStaticFwd(moe_out_bf16, lw.mlp_sconv_w, null, mlp_st_in, mlp_conv_out, mlp_st_out, T, D, K_conv, self.compute_stream);
-        if (conv_slot != null and !readonly_cache) {
-            try self.hip_ctx.memcpyAsync(conv_slot.?.mlp_state, mlp_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
-        }
+        const mlp_st_io = if (conv_slot) |cs| cs.mlp_state else null;
+        if (T == 1 and K_conv <= 8) {
+            // Fused T=1 Post-MoE ShortConv + in-place mlp_state update + FP32 residual add
+            try self.helpers.sconvStaticResT1(
+                moe_out_bf16,
+                lw.mlp_sconv_w,
+                mlp_st_io,
+                residual_f32,
+                hidden_out_f32,
+                D,
+                K_conv,
+                conv_slot != null and !readonly_cache,
+                self.compute_stream,
+            );
+        } else {
+            const mlp_conv_out = try self.arena.alloc(td_bf16);
+            const mlp_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
+            try self.attn.sconvStaticFwd(moe_out_bf16, lw.mlp_sconv_w, null, mlp_st_io, mlp_conv_out, mlp_st_out, T, D, K_conv, self.compute_stream);
+            if (conv_slot != null and !readonly_cache) {
+                try self.hip_ctx.memcpyAsync(conv_slot.?.mlp_state, mlp_st_out, conv_slot.?.hidden_state_bytes, .DeviceToDevice, self.compute_stream);
+            }
 
-        // Output residual in FP32
-        try self.helpers.addF32AndBf16ToF32(hidden_out_f32, residual_f32, mlp_conv_out, @as(u64, T) * D, self.compute_stream);
+            // Output residual in FP32
+            try self.helpers.addF32AndBf16ToF32(hidden_out_f32, residual_f32, mlp_conv_out, @as(u64, T) * D, self.compute_stream);
+        }
     }
 
     fn runSparseMoeForward(
@@ -3392,8 +3660,8 @@ pub const Inkling2Engine = struct {
 
         const hidden_bf16 = try self.arena.alloc(embed_bytes);
         try self.hip_ctx.memcpyAsync(hidden_bf16, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
-        const cur_h = try self.arena.alloc(td_f32);
-        const next_h = try self.arena.alloc(td_f32);
+        var cur_h = try self.arena.alloc(td_f32);
+        var next_h = try self.arena.alloc(td_f32);
         try self.moe.bf16ToFp32(hidden_bf16, cur_h, @as(usize, T) * D, self.compute_stream);
 
         var cur_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
@@ -3409,7 +3677,7 @@ pub const Inkling2Engine = struct {
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
                 cur_n_blocks += 1;
             }
-            try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+            std.mem.swap(*anyopaque, &cur_h, &next_h);
         }
 
         // Save pre-loop states
@@ -3441,8 +3709,12 @@ pub const Inkling2Engine = struct {
                 const start_b = @min(pre_loop_n_blocks + 1, prev_n_blocks);
                 prev_loop_slice_n = prev_n_blocks - start_b;
                 if (prev_loop_slice_n > 0) {
-                    prev_loop_slice = try self.arena.alloc(@as(usize, T) * prev_loop_slice_n * D * @sizeOf(f32));
-                    try self.helpers.sliceBlockStates(prev_blocks, prev_loop_slice, T, prev_n_blocks, start_b, prev_loop_slice_n, D, self.compute_stream);
+                    if (T == 1) {
+                        prev_loop_slice = rocm.hip.ptrAdd(prev_blocks, @as(usize, start_b) * D * @sizeOf(f32));
+                    } else {
+                        prev_loop_slice = try self.arena.alloc(@as(usize, T) * prev_loop_slice_n * D * @sizeOf(f32));
+                        try self.helpers.sliceBlockStates(prev_blocks, prev_loop_slice, T, prev_n_blocks, start_b, prev_loop_slice_n, D, self.compute_stream);
+                    }
                 }
                 try self.hip_ctx.memcpyAsync(cur_h, pre_loop_h, td_f32, .DeviceToDevice, self.compute_stream);
                 cur_n_blocks = pre_loop_n_blocks;
@@ -3466,7 +3738,7 @@ pub const Inkling2Engine = struct {
                     std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
                     cur_n_blocks += 1;
                 }
-                try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_h, &next_h);
             }
 
             // Capture amateur state at `pass_idx + 1 == contrast_pass`
@@ -3529,8 +3801,8 @@ pub const Inkling2Engine = struct {
         const max_blocks: u32 = 12;
         const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
 
-        const cur_h = try self.arena.alloc(td_f32);
-        const next_h = try self.arena.alloc(td_f32);
+        var cur_h = try self.arena.alloc(td_f32);
+        var next_h = try self.arena.alloc(td_f32);
         var cur_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
         var alt_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
         var cur_n_blocks = in_n_blocks;
@@ -3548,7 +3820,7 @@ pub const Inkling2Engine = struct {
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
                 cur_n_blocks += 1;
             }
-            try self.hip_ctx.memcpyAsync(cur_h, next_h, td_f32, .DeviceToDevice, self.compute_stream);
+            std.mem.swap(*anyopaque, &cur_h, &next_h);
         }
 
         // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
@@ -3562,12 +3834,10 @@ pub const Inkling2Engine = struct {
 
         // Only project last token `[T - 1]` through LM head!
         const last_f32 = rocm.hip.constPtrAdd(final_res_f32, @as(usize, T - 1) * D * @sizeOf(f32));
-        const last_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
         const last_norm_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
         const logits_gpu = try self.arena.alloc(@as(usize, V) * @sizeOf(f32));
 
-        try self.moe.fp32ToBf16(last_f32, last_bf16, D, self.compute_stream);
-        try self.attn.rmsNormFwd(last_bf16, self.weights.final_norm_w, null, last_norm_bf16, null, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+        try self.helpers.rmsnormF32ToBf16T1(1, last_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
 
         const cap = self.cfg.final_logit_softcapping;
         if (D <= 4096) {
