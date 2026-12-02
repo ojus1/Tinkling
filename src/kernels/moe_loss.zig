@@ -189,8 +189,10 @@ pub const MoeLossKernels = struct {
     // moe_quant.hip
     fn_dequant_nvfp4: hipFunction_t,
     fn_dequant_nvfp4_vec8: hipFunction_t,
+    fn_dequant_nvfp4_vec16: hipFunction_t,
     fn_dequant_mxfp8: hipFunction_t,
     fn_dequant_mxfp8_vec8: hipFunction_t,
+    fn_dequant_mxfp8_vec16: hipFunction_t,
     fn_router_topk_fwd: hipFunction_t,
     fn_router_topk_bwd: hipFunction_t,
     fn_chunk_count: hipFunction_t,
@@ -277,8 +279,10 @@ pub const MoeLossKernels = struct {
 
             .fn_dequant_nvfp4 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16"),
             .fn_dequant_nvfp4_vec8 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16_vec8"),
+            .fn_dequant_nvfp4_vec16 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16_vec16"),
             .fn_dequant_mxfp8 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16"),
             .fn_dequant_mxfp8_vec8 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16_vec8"),
+            .fn_dequant_mxfp8_vec16 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16_vec16"),
             .fn_router_topk_fwd = try hip.moduleGetFunction(mod_moe, "moe_router_topk_fwd"),
             .fn_router_topk_bwd = try hip.moduleGetFunction(mod_moe, "moe_router_topk_bwd"),
             .fn_chunk_count = try hip.moduleGetFunction(mod_moe, "moe_chunk_count_kernel"),
@@ -385,6 +389,18 @@ pub const MoeLossKernels = struct {
             @ptrCast(&n_rows),
             @ptrCast(&n_cols),
         };
+        if (num_experts <= 65535 and isAligned8(packed_ptr) and isAligned16(out_bf16_ptr)) {
+            const blocks_per_expert = rows * (cols / 16);
+            try self.hip.launchKernel(
+                self.fn_dequant_nvfp4_vec16,
+                .{ ceilDiv(blocks_per_expert, 256), @intCast(num_experts), 1 },
+                .{ 256, 1, 1 },
+                0,
+                stream,
+                &params,
+            );
+            return;
+        }
         if (num_experts <= 65535 and isAligned4(packed_ptr) and isAligned16(out_bf16_ptr)) {
             const half_per_expert = rows * (cols / 8);
             try self.hip.launchKernel(
@@ -417,6 +433,19 @@ pub const MoeLossKernels = struct {
         var p_w = fp8_weights_ptr;
         var p_s = ue8m0_scales_ptr;
         var p_out = out_bf16_ptr;
+
+        if ((cols % 32) == 0 and isAligned16(fp8_weights_ptr) and isAligned16(out_bf16_ptr)) {
+            const total_vec16 = total / 16;
+            var total_v16_ll: i64 = @intCast(total_vec16);
+            var vec_params = [_]?*anyopaque{
+                @ptrCast(&p_w),
+                @ptrCast(&p_s),
+                @ptrCast(&p_out),
+                @ptrCast(&total_v16_ll),
+            };
+            try self.hip.launchKernel(self.fn_dequant_mxfp8_vec16, .{ ceilDiv(total_vec16, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
+            return;
+        }
 
         if ((cols % 32) == 0 and isAligned8(fp8_weights_ptr) and isAligned16(out_bf16_ptr)) {
             const total_vec8 = total / 8;
@@ -699,7 +728,8 @@ pub const MoeLossKernels = struct {
             @ptrCast(&p_w),   @ptrCast(&p_deo), @ptrCast(&p_dw),  @ptrCast(&m_i),
             @ptrCast(&d_i),   @ptrCast(&k_i),
         };
-        try self.hip.launchKernel(self.fn_scatter_add_bwd, .{ @intCast(M_chunk), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        const blk: u32 = if ((D % 8) == 0 and (D / 8) == 288 and isAligned16(d_out_bf16) and isAligned16(expert_out_bf16) and isAligned16(d_expert_out_bf16)) 288 else 256;
+        try self.hip.launchKernel(self.fn_scatter_add_bwd, .{ @intCast(M_chunk), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
     }
 
     pub fn moeSwigluSoftcapFwd(
