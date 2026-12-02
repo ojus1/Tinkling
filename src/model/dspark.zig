@@ -129,6 +129,10 @@ pub const DsparkEngine = struct {
     fn_swiglu_bf16: hip.hipFunction_t,
     fn_res_add_rmsnorm_bf16: hip.hipFunction_t,
     fn_prepare_block_embed: hip.hipFunction_t,
+    fn_b8_gemm_bf16: hip.hipFunction_t,
+    fn_b8_qkv_bf16: hip.hipFunction_t,
+    fn_b8_gate_up_swiglu_bf16: hip.hipFunction_t,
+    fn_smallm_gemm_bf16_to_f32: hip.hipFunction_t,
     fn_rnn_proj_gemv: hip.hipFunction_t,
     fn_rnn_gates: hip.hipFunction_t,
     fn_folded_argmax_stage1: hip.hipFunction_t,
@@ -189,6 +193,11 @@ pub const DsparkEngine = struct {
     argmax_blk_sum_gpu: *anyopaque, // [8 * 256] FP32
     verify_pairs_gpu: *anyopaque, // [8, 2] u32
     verify_pairs_host: *[16]u32, // pinned host mirror
+    propose_meta_gpu: *anyopaque, // [2]u32: { pos_offset, ctx_len }
+    propose_meta_host: *[2]u32, // pinned host mirror
+    propose_graph_exec: hip.hipGraphExec_t = null,
+    propose_graph_lm_head: usize = 0,
+    propose_graph_gamma: u32 = 0,
 
     // Dynamic context write scratch (grows up to prompt_len)
     ctx_buf_cap: u32 = 0,
@@ -210,7 +219,7 @@ pub const DsparkEngine = struct {
 
     stats: DsparkStats = .{},
 
-    const ARGMAX_BLOCKS: u32 = 256;
+    const ARGMAX_BLOCKS: u32 = 384;
 
     pub fn tryInitFromModelDir(
         allocator: Allocator,
@@ -356,6 +365,8 @@ pub const DsparkEngine = struct {
         errdefer hip_ctx.hostFree(draft_toks_raw) catch {};
         const verify_pairs_raw = try hip_ctx.hostMalloc(16 * @sizeOf(u32), hip.hipHostMallocDefault);
         errdefer hip_ctx.hostFree(verify_pairs_raw) catch {};
+        const propose_meta_raw = try hip_ctx.hostMalloc(2 * @sizeOf(u32), hip.hipHostMallocDefault);
+        errdefer hip_ctx.hostFree(propose_meta_raw) catch {};
 
         self.* = .{
             .allocator = allocator,
@@ -370,6 +381,10 @@ pub const DsparkEngine = struct {
             .fn_swiglu_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_swiglu_bf16"),
             .fn_res_add_rmsnorm_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_res_add_rmsnorm_bf16"),
             .fn_prepare_block_embed = try hip_ctx.moduleGetFunction(mod, "dspark_prepare_block_embed"),
+            .fn_b8_gemm_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_b8_gemm_bf16"),
+            .fn_b8_qkv_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_b8_qkv_bf16"),
+            .fn_b8_gate_up_swiglu_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_b8_gate_up_swiglu_bf16"),
+            .fn_smallm_gemm_bf16_to_f32 = try hip_ctx.moduleGetFunction(mod, "dspark_smallm_gemm_bf16_to_f32"),
             .fn_rnn_proj_gemv = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_proj_gemv"),
             .fn_rnn_gates = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_gates"),
             .fn_folded_argmax_stage1 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage1"),
@@ -422,6 +437,8 @@ pub const DsparkEngine = struct {
             .argmax_blk_sum_gpu = try hip_ctx.malloc(8 * ARGMAX_BLOCKS * @sizeOf(f32)),
             .verify_pairs_gpu = try hip_ctx.malloc(16 * @sizeOf(u32)),
             .verify_pairs_host = @ptrCast(@alignCast(verify_pairs_raw)),
+            .propose_meta_gpu = try hip_ctx.malloc(2 * @sizeOf(u32)),
+            .propose_meta_host = @ptrCast(@alignCast(propose_meta_raw)),
         };
 
         std.log.info("[DSpark] Loaded mtp.safetensors (3-layer draft + folded Markov RNN, block=8, gamma=7)", .{});
@@ -440,8 +457,13 @@ pub const DsparkEngine = struct {
         if (self.swa_bak_blob_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.swa_bak_slots.len > 0) self.allocator.free(self.swa_bak_slots);
 
+        if (self.propose_graph_exec) |exec| {
+            self.hip_ctx.graphExecDestroy(exec) catch {};
+            self.propose_graph_exec = null;
+        }
         self.hip_ctx.hostFree(@ptrCast(self.draft_toks_host)) catch {};
         self.hip_ctx.hostFree(@ptrCast(self.verify_pairs_host)) catch {};
+        self.hip_ctx.hostFree(@ptrCast(self.propose_meta_host)) catch {};
 
         const scratch = [_]*anyopaque{
             self.f_rnn_gpu,          self.anchor_embed_gpu, self.block_h_gpu,
@@ -452,6 +474,7 @@ pub const DsparkEngine = struct {
             self.rnn_state_a_gpu,    self.rnn_state_b_gpu,  self.rnn_proj_out_gpu,
             self.rnn_latent_gpu,     self.draft_toks_gpu,   self.argmax_blk_val_gpu,
             self.argmax_blk_idx_gpu, self.argmax_blk_sum_gpu, self.verify_pairs_gpu,
+            self.propose_meta_gpu,
             self.fuse_alpha_gpu,     self.mask_embed_gpu,   self.norm_w_gpu,
             self.markov_dflare_norm_w, self.markov_w1_gpu,  self.rnn_proj_w_gpu,
             self.rnn_proj_b_gpu,     self.hidden_out_w_gpu, self.hidden_out_b_gpu,
@@ -700,7 +723,7 @@ pub const DsparkEngine = struct {
             try self.launchMixRmsNorm(taps_gpu, alpha_row, self.layers[li].dflare_norm_w.?, self.ctx_mix_gpu.?, T, stream);
             try blas.gemmBf16(T, kv_dim, D, 1.0, self.ctx_mix_gpu.?, false, self.layers[li].k_proj_ctx.?, true, 0.0, self.ctx_k_gpu.?, stream);
             try blas.gemmBf16(T, kv_dim, D, 1.0, self.ctx_mix_gpu.?, false, self.layers[li].v_proj_ctx.?, true, 0.0, self.ctx_v_gpu.?, stream);
-            try self.launchQkNormRope(null, self.ctx_k_gpu.?, null, self.layers[li].k_norm_ctx_w.?, pos_offset, T, stream);
+            try self.launchQkNormRope(null, self.ctx_k_gpu.?, null, self.layers[li].k_norm_ctx_w.?, null, pos_offset, T, stream);
             try self.launchWriteKvCtx(self.ctx_k_gpu.?, self.ctx_v_gpu.?, self.kv_k[li], self.kv_v[li], pos_offset, T, self.kv_cap[li], stream);
         }
 
@@ -712,42 +735,36 @@ pub const DsparkEngine = struct {
         self.ctx_len = pos_offset + T;
     }
 
-    /// Run 3-layer bidirectional block draft (`B=8`) + 7-step folded Markov RNN -> returns 7 draft tokens!
-    pub fn proposeBlock(
+    /// Emit the full 3-layer bidirectional block draft (`B=8`) + `gamma`-step folded Markov RNN
+    /// using fused Wave32 kernels (zero hipBLASLt calls, 100% HIP Graph capturable!).
+    fn emitProposeBlockKernels(
         self: *DsparkEngine,
-        anchor_embed_host_bf16: []const u16,
-        anchor_tok: u32,
-        pos_offset: u32,
         lm_head_w: *const anyopaque,
-        blas: *rocm.HipBlasLt,
+        gamma: u32,
         stream: hip.hipStream_t,
-    ) ![7]u32 {
+    ) !void {
         const D = self.cfg.hidden_size;
         const B = self.cfg.block_size; // 8
         const H_q = self.cfg.num_attention_heads;
         const H_kv = self.cfg.num_key_value_heads;
         const D_h = self.cfg.head_dim;
         const I = self.cfg.intermediate_size;
-        const R = self.cfg.markov_rank;
         const V = self.unpadded_vocab_size;
 
-        // 1. Upload anchor embedding + anchor token ID, build `[anchor, mask x 7]`
-        try self.hip_ctx.memcpyAsync(self.anchor_embed_gpu, @ptrCast(anchor_embed_host_bf16.ptr), D * @sizeOf(u16), .HostToDevice, stream);
-        self.draft_toks_host[0] = anchor_tok;
-        try self.hip_ctx.memcpyAsync(self.draft_toks_gpu, @ptrCast(self.draft_toks_host), @sizeOf(u32), .HostToDevice, stream);
-        try self.launchPrepareBlockEmbed(self.anchor_embed_gpu, self.mask_embed_gpu, self.block_h_gpu, B, stream);
+        const pos_ptr: *const anyopaque = self.propose_meta_gpu;
+        const ctx_len_ptr: *const anyopaque = hip.constPtrAdd(self.propose_meta_gpu, @sizeOf(u32)).?;
 
-        // 2. 3 dense BF16 Qwen3-style draft layers (bidirectional within B=8 + cached ctx KV)
+        // 1. Build `[anchor, mask x 7]` and zero `rnn_state_a_gpu` in 1 launch
+        try self.launchPrepareBlockEmbed(self.anchor_embed_gpu, self.mask_embed_gpu, self.block_h_gpu, self.rnn_state_a_gpu, B, stream);
+
+        // 2. 3 dense BF16 Qwen3-style draft layers (fused QKV + vectorized BlockAttn + fused Gate+Up+SwiGLU)
         for (0..3) |li| {
             const lw = &self.layers[li];
             const prev_mlp_delta: ?*const anyopaque = if (li == 0) null else self.block_proj_gpu;
             try self.launchResAddRmsNorm(self.block_h_gpu, prev_mlp_delta, lw.input_layernorm_w.?, self.block_norm_gpu, B, stream);
 
-            try blas.gemmBf16(B, H_q * D_h, D, 1.0, self.block_norm_gpu, false, lw.q_proj.?, true, 0.0, self.block_q_gpu, stream);
-            try blas.gemmBf16(B, H_kv * D_h, D, 1.0, self.block_norm_gpu, false, lw.k_proj.?, true, 0.0, self.block_k_gpu, stream);
-            try blas.gemmBf16(B, H_kv * D_h, D, 1.0, self.block_norm_gpu, false, lw.v_proj.?, true, 0.0, self.block_v_gpu, stream);
-
-            try self.launchQkNormRope(self.block_q_gpu, self.block_k_gpu, lw.q_norm_w.?, lw.k_norm_w.?, pos_offset, B, stream);
+            try self.launchB8Qkv(self.block_norm_gpu, lw.q_proj.?, lw.k_proj.?, lw.v_proj.?, self.block_q_gpu, self.block_k_gpu, self.block_v_gpu, H_q * D_h, H_kv * D_h, D, stream);
+            try self.launchQkNormRope(self.block_q_gpu, self.block_k_gpu, lw.q_norm_w.?, lw.k_norm_w.?, pos_ptr, 0, B, stream);
             try self.launchBlockAttn(
                 self.block_q_gpu,
                 self.block_k_gpu,
@@ -755,31 +772,28 @@ pub const DsparkEngine = struct {
                 self.kv_k[li],
                 self.kv_v[li],
                 self.block_attn_o_gpu,
-                self.ctx_len,
+                ctx_len_ptr,
+                0,
                 B,
                 self.kv_cap[li],
                 self.cfg.swaWindow(@intCast(li)),
                 stream,
             );
-            try blas.gemmBf16(B, D, H_q * D_h, 1.0, self.block_attn_o_gpu, false, lw.o_proj.?, true, 0.0, self.block_proj_gpu, stream);
+            try self.launchB8Gemm(self.block_attn_o_gpu, lw.o_proj.?, self.block_proj_gpu, D, H_q * D_h, stream);
 
             try self.launchResAddRmsNorm(self.block_h_gpu, self.block_proj_gpu, lw.post_attention_layernorm_w.?, self.block_norm_gpu, B, stream);
-            try blas.gemmBf16(B, I, D, 1.0, self.block_norm_gpu, false, lw.gate_proj.?, true, 0.0, self.block_gate_gpu, stream);
-            try blas.gemmBf16(B, I, D, 1.0, self.block_norm_gpu, false, lw.up_proj.?, true, 0.0, self.block_up_gpu, stream);
-            try self.launchSwiglu(self.block_gate_gpu, self.block_up_gpu, self.block_act_gpu, @as(u64, B) * I, stream);
-            try blas.gemmBf16(B, D, I, 1.0, self.block_act_gpu, false, lw.down_proj.?, true, 0.0, self.block_proj_gpu, stream);
+            try self.launchB8GateUpSwiglu(self.block_norm_gpu, lw.gate_proj.?, lw.up_proj.?, self.block_act_gpu, I, D, stream);
+            try self.launchB8Gemm(self.block_act_gpu, lw.down_proj.?, self.block_proj_gpu, D, I, stream);
         }
 
         // Final residual add + draft RMSNorm -> `draft_hidden [8, D]`
         try self.launchResAddRmsNorm(self.block_h_gpu, self.block_proj_gpu, self.norm_w_gpu, self.draft_hidden_gpu, B, stream);
 
-        // 3. Batched base logits for rows 1..gamma (`[gamma, V]` FP32 in 1 hipBLASLt call!)
-        const gamma = @min(self.cfg.verify_gamma, B - 1);
+        // 3. Batched base logits for rows 1..gamma (`[gamma, V]` FP32 via Wave32 u32x4 + v_dot2_f32_bf16)
         const dh_row1 = hip.constPtrAdd(self.draft_hidden_gpu, @as(usize, D) * @sizeOf(u16)).?;
-        try blas.gemmBf16ToF32(gamma, V, D, 1.0, dh_row1, false, lm_head_w, true, 0.0, self.base_logits_f32_gpu, stream);
+        try self.launchSmallMGemmToF32(dh_row1, lm_head_w, self.base_logits_f32_gpu, gamma, V, D, stream);
 
         // 4. Sequential `gamma`-step folded Markov RNN (zero host sync inside loop!)
-        try self.hip_ctx.memsetAsync(self.rnn_state_a_gpu, 0, R * @sizeOf(u16), stream);
         var cur_st = self.rnn_state_a_gpu;
         var nxt_st = self.rnn_state_b_gpu;
 
@@ -794,6 +808,58 @@ pub const DsparkEngine = struct {
             try self.launchFoldedArgmax(base_k, out_tok_ptr, stream);
 
             std.mem.swap(*anyopaque, &cur_st, &nxt_st);
+        }
+    }
+
+    /// Run 3-layer bidirectional block draft (`B=8`) + 7-step folded Markov RNN -> returns 7 draft tokens!
+    /// Captures and replays the entire 55-kernel proposal sequence as a single HIP Graph!
+    pub fn proposeBlock(
+        self: *DsparkEngine,
+        anchor_embed_host_bf16: []const u16,
+        anchor_tok: u32,
+        pos_offset: u32,
+        lm_head_w: *const anyopaque,
+        blas: *rocm.HipBlasLt,
+        stream: hip.hipStream_t,
+    ) ![7]u32 {
+        _ = blas;
+        const D = self.cfg.hidden_size;
+        const B = self.cfg.block_size; // 8
+        const gamma = @min(self.cfg.verify_gamma, B - 1);
+        const lm_addr = @intFromPtr(lm_head_w);
+
+        // 1. Upload anchor embedding + anchor token ID + `{pos_offset, ctx_len}` metadata
+        try self.hip_ctx.memcpyAsync(self.anchor_embed_gpu, @ptrCast(anchor_embed_host_bf16.ptr), D * @sizeOf(u16), .HostToDevice, stream);
+        self.draft_toks_host[0] = anchor_tok;
+        try self.hip_ctx.memcpyAsync(self.draft_toks_gpu, @ptrCast(self.draft_toks_host), @sizeOf(u32), .HostToDevice, stream);
+        self.propose_meta_host[0] = pos_offset;
+        self.propose_meta_host[1] = self.ctx_len;
+        try self.hip_ctx.memcpyAsync(self.propose_meta_gpu, @ptrCast(self.propose_meta_host), 2 * @sizeOf(u32), .HostToDevice, stream);
+
+        // 2. Replay cached HIP Graph, or capture on first call / key change
+        if (self.propose_graph_exec != null and self.propose_graph_lm_head == lm_addr and self.propose_graph_gamma == gamma) {
+            try self.hip_ctx.graphLaunch(self.propose_graph_exec, stream);
+        } else {
+            if (self.propose_graph_exec) |old_exec| {
+                self.hip_ctx.graphExecDestroy(old_exec) catch {};
+                self.propose_graph_exec = null;
+            }
+            try self.hip_ctx.streamBeginCapture(stream, .ThreadLocal);
+            var capturing = true;
+            errdefer if (capturing) {
+                if (self.hip_ctx.streamEndCapture(stream)) |g| {
+                    self.hip_ctx.graphDestroy(g) catch {};
+                } else |_| {}
+            };
+            try self.emitProposeBlockKernels(lm_head_w, gamma, stream);
+            const graph = try self.hip_ctx.streamEndCapture(stream);
+            capturing = false;
+            defer self.hip_ctx.graphDestroy(graph) catch {};
+            const exec = try self.hip_ctx.graphInstantiate(graph);
+            self.propose_graph_exec = exec;
+            self.propose_graph_lm_head = lm_addr;
+            self.propose_graph_gamma = gamma;
+            try self.hip_ctx.graphLaunch(exec, stream);
         }
 
         // Single small D2H copy for `gamma` draft tokens
@@ -857,19 +923,20 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_mix_rmsnorm, .{ T, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn launchQkNormRope(self: *const DsparkEngine, q: ?*anyopaque, k: *anyopaque, q_nw: ?*const anyopaque, k_nw: *const anyopaque, pos_offset: u32, T: u32, stream: hip.hipStream_t) !void {
+    fn launchQkNormRope(self: *const DsparkEngine, q: ?*anyopaque, k: *anyopaque, q_nw: ?*const anyopaque, k_nw: *const anyopaque, pos_offset_ptr: ?*const anyopaque, pos_offset_val: u32, T: u32, stream: hip.hipStream_t) !void {
         var a0: ?*anyopaque = q;
         var a1: ?*anyopaque = k;
         var a2: ?*const anyopaque = q_nw;
         var a3: ?*const anyopaque = k_nw;
-        var a4 = pos_offset;
-        var a5 = T;
-        var a6 = self.cfg.num_attention_heads;
-        var a7 = self.cfg.num_key_value_heads;
-        var a8 = self.cfg.head_dim;
-        var a9 = self.cfg.rms_norm_eps;
-        var a10 = self.cfg.rope_theta;
-        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9), @ptrCast(&a10) };
+        var a4: ?*const anyopaque = pos_offset_ptr;
+        var a5 = pos_offset_val;
+        var a6 = T;
+        var a7 = self.cfg.num_attention_heads;
+        var a8 = self.cfg.num_key_value_heads;
+        var a9 = self.cfg.head_dim;
+        var a10 = self.cfg.rms_norm_eps;
+        var a11 = self.cfg.rope_theta;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9), @ptrCast(&a10), @ptrCast(&a11) };
         const total_h = if (q != null) (self.cfg.num_attention_heads + self.cfg.num_key_value_heads) else self.cfg.num_key_value_heads;
         try self.hip_ctx.launchKernel(self.fn_qk_norm_rope, .{ T * total_h, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params);
     }
@@ -889,22 +956,23 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_write_kv_ctx, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn launchBlockAttn(self: *const DsparkEngine, q: *const anyopaque, k_blk: *const anyopaque, v_blk: *const anyopaque, k_cache: *const anyopaque, v_cache: *const anyopaque, out: *anyopaque, ctx_len: u32, B: u32, cap: u32, swa_win: u32, stream: hip.hipStream_t) !void {
+    fn launchBlockAttn(self: *const DsparkEngine, q: *const anyopaque, k_blk: *const anyopaque, v_blk: *const anyopaque, k_cache: *const anyopaque, v_cache: *const anyopaque, out: *anyopaque, ctx_len_ptr: ?*const anyopaque, ctx_len_val: u32, B: u32, cap: u32, swa_win: u32, stream: hip.hipStream_t) !void {
         var a0 = q;
         var a1 = k_blk;
         var a2 = v_blk;
         var a3 = k_cache;
         var a4 = v_cache;
         var a5 = out;
-        var a6 = ctx_len;
-        var a7 = B;
-        var a8 = cap;
-        var a9 = self.cfg.num_attention_heads;
-        var a10 = self.cfg.num_key_value_heads;
-        var a11 = self.cfg.head_dim;
-        var a12 = swa_win;
-        var a13: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
-        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9), @ptrCast(&a10), @ptrCast(&a11), @ptrCast(&a12), @ptrCast(&a13) };
+        var a6: ?*const anyopaque = ctx_len_ptr;
+        var a7 = ctx_len_val;
+        var a8 = B;
+        var a9 = cap;
+        var a10 = self.cfg.num_attention_heads;
+        var a11 = self.cfg.num_key_value_heads;
+        var a12 = self.cfg.head_dim;
+        var a13 = swa_win;
+        var a14: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9), @ptrCast(&a10), @ptrCast(&a11), @ptrCast(&a12), @ptrCast(&a13), @ptrCast(&a14) };
         try self.hip_ctx.launchKernel(self.fn_block_attn, .{ B * self.cfg.num_attention_heads, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params);
     }
 
@@ -929,15 +997,65 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_res_add_rmsnorm_bf16, .{ T, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn launchPrepareBlockEmbed(self: *const DsparkEngine, anchor: *const anyopaque, mask: *const anyopaque, out: *anyopaque, B: u32, stream: hip.hipStream_t) !void {
+    fn launchPrepareBlockEmbed(self: *const DsparkEngine, anchor: *const anyopaque, mask: *const anyopaque, out: *anyopaque, rnn_state_zero: ?*anyopaque, B: u32, stream: hip.hipStream_t) !void {
         var a0 = anchor;
         var a1 = mask;
         var a2 = out;
-        var a3 = B;
-        var a4 = self.cfg.hidden_size;
-        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4) };
+        var a3: ?*anyopaque = rnn_state_zero;
+        var a4 = B;
+        var a5 = self.cfg.hidden_size;
+        var a6 = self.cfg.markov_rank;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6) };
         const total = @as(u64, B) * self.cfg.hidden_size;
         try self.hip_ctx.launchKernel(self.fn_prepare_block_embed, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchB8Gemm(self: *const DsparkEngine, x: *const anyopaque, w: *const anyopaque, y: *anyopaque, N: u32, K: u32, stream: hip.hipStream_t) !void {
+        var a0 = x;
+        var a1 = w;
+        var a2 = y;
+        var a3 = N;
+        var a4 = K;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4) };
+        try self.hip_ctx.launchKernel(self.fn_b8_gemm_bf16, .{ (N + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchB8Qkv(self: *const DsparkEngine, x: *const anyopaque, wq: *const anyopaque, wk: *const anyopaque, wv: *const anyopaque, q: *anyopaque, k: *anyopaque, v: *anyopaque, N_q: u32, N_kv: u32, K: u32, stream: hip.hipStream_t) !void {
+        var a0 = x;
+        var a1 = wq;
+        var a2 = wk;
+        var a3 = wv;
+        var a4 = q;
+        var a5 = k;
+        var a6 = v;
+        var a7 = N_q;
+        var a8 = N_kv;
+        var a9 = K;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
+        const total_n = N_q + 2 * N_kv;
+        try self.hip_ctx.launchKernel(self.fn_b8_qkv_bf16, .{ (total_n + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchB8GateUpSwiglu(self: *const DsparkEngine, x: *const anyopaque, wgate: *const anyopaque, wup: *const anyopaque, act: *anyopaque, I: u32, K: u32, stream: hip.hipStream_t) !void {
+        var a0 = x;
+        var a1 = wgate;
+        var a2 = wup;
+        var a3 = act;
+        var a4 = I;
+        var a5 = K;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5) };
+        try self.hip_ctx.launchKernel(self.fn_b8_gate_up_swiglu_bf16, .{ (I + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchSmallMGemmToF32(self: *const DsparkEngine, x: *const anyopaque, w: *const anyopaque, y: *anyopaque, M: u32, N: u32, K: u32, stream: hip.hipStream_t) !void {
+        var a0 = x;
+        var a1 = w;
+        var a2 = y;
+        var a3 = M;
+        var a4 = N;
+        var a5 = K;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5) };
+        try self.hip_ctx.launchKernel(self.fn_smallm_gemm_bf16_to_f32, .{ (N + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn launchRnnProjGemv(self: *const DsparkEngine, state: *const anyopaque, prev_tok_ptr: *const anyopaque, hid_k: *const anyopaque, stream: hip.hipStream_t) !void {

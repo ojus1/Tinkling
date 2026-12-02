@@ -8,10 +8,21 @@
 typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
+typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
+typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+typedef float f32x4 __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ float bf16_to_f32(u16 h) {
     u32 bits = ((u32)h) << 16;
     return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float bf16_lo_to_f32(u32 packed2) {
+    return __uint_as_float(packed2 << 16);
+}
+
+__device__ __forceinline__ float bf16_hi_to_f32(u32 packed2) {
+    return __uint_as_float(packed2 & 0xFFFF0000u);
 }
 
 __device__ __forceinline__ u16 f32_to_bf16(float f) {
@@ -19,6 +30,16 @@ __device__ __forceinline__ u16 f32_to_bf16(float f) {
     u32 lsb = (bits >> 16) & 1u;
     bits += 0x7FFFu + lsb;
     return (u16)(bits >> 16);
+}
+
+__device__ __forceinline__ u32 pack_bf16_2(float lo, float hi) {
+    return ((u32)f32_to_bf16(lo)) | (((u32)f32_to_bf16(hi)) << 16);
+}
+
+__device__ __forceinline__ float dot2_f32_bf16(u32 a, u32 b, float c) {
+    float out;
+    asm("v_dot2_f32_bf16 %0, %1, %2, %3" : "=v"(out) : "v"(a), "v"(b), "v"(c));
+    return out;
 }
 
 __device__ __forceinline__ float bf16_round(float f) {
@@ -130,7 +151,8 @@ extern "C" __global__ __launch_bounds__(32) void dspark_qk_norm_rope(
     u16* __restrict__ k_bf16,
     const u16* __restrict__ q_norm_w,
     const u16* __restrict__ k_norm_w,
-    u32 pos_offset,
+    const u32* __restrict__ pos_offset_ptr,
+    u32 pos_offset_val,
     u32 T,
     u32 H_q,
     u32 H_kv,
@@ -155,6 +177,7 @@ extern "C" __global__ __launch_bounds__(32) void dspark_qk_norm_rope(
 
     const u32 lane = threadIdx.x; // 0..31
     const u32 half = D_h >> 1;    // 64 for D_h=128
+    const u32 pos_offset = (pos_offset_ptr != nullptr) ? pos_offset_ptr[0] : pos_offset_val;
     const float pos = (float)(pos_offset + t);
 
     // Load 4 elements per lane (2 pairs: (i, i+half)) for D_h <= 128
@@ -221,7 +244,7 @@ extern "C" __global__ __launch_bounds__(256) void dspark_write_kv_ctx(
 
 // ----------------------------------------------------------------------------
 // 4. dspark_block_attn: Draft block attention over [cached ctx KV, B block KV]
-//    1 Wave32 warp per (t in 0..B-1, h_q in 0..H_q-1), D_h=128 (4 dims/lane).
+//    1 Wave32 warp per (t in 0..B-1, h_q in 0..H_q-1), D_h=128 (4 contiguous dims/lane via u32x2 + v_dot2_f32_bf16).
 //    Attends over ctx [ctx_start..ctx_len) + ALL B block tokens (bidirectional!).
 //    Grid: (B * H_q, 1, 1), Block: (32, 1, 1)
 // ----------------------------------------------------------------------------
@@ -232,7 +255,8 @@ extern "C" __global__ __launch_bounds__(32) void dspark_block_attn(
     const u16* __restrict__ k_cache,     // [capacity, H_kv, D_h]
     const u16* __restrict__ v_cache,     // [capacity, H_kv, D_h]
     u16* __restrict__ out_bf16,          // [B, H_q, D_h]
-    u32 ctx_len,
+    const u32* __restrict__ ctx_len_ptr, // optional GPU pointer for HIP Graph replay
+    u32 ctx_len_val,
     u32 B,
     u32 capacity,
     u32 H_q,
@@ -247,13 +271,14 @@ extern "C" __global__ __launch_bounds__(32) void dspark_block_attn(
     const u32 h_q = gid - t * H_q;
     const u32 h_kv = h_q / (H_q / H_kv);
     const u32 lane = threadIdx.x; // 0..31
+    const u32 ctx_len = (ctx_len_ptr != nullptr) ? ctx_len_ptr[0] : ctx_len_val;
 
-    // Load 4 Q dims per lane (D_h = 128)
-    const u16* q_ptr = q_bf16 + ((u64)t * H_q + h_q) * D_h;
-    float q0 = bf16_to_f32(q_ptr[lane]);
-    float q1 = bf16_to_f32(q_ptr[lane + 32u]);
-    float q2 = bf16_to_f32(q_ptr[lane + 64u]);
-    float q3 = bf16_to_f32(q_ptr[lane + 96u]);
+    // Load 4 contiguous Q dims per lane (u32x2 = 8 bytes, D_h = 128)
+    const u32x2* q_ptr2 = reinterpret_cast<const u32x2*>(q_bf16 + ((u64)t * H_q + h_q) * D_h);
+    const u32x2 qv = q_ptr2[lane];
+
+    const float LOG2E = 1.4426950408889634f;
+    const float scale_log2 = inv_sqrt_d * LOG2E;
 
     float m_i = -1e30f;
     float l_i = 0.0f;
@@ -265,55 +290,51 @@ extern "C" __global__ __launch_bounds__(32) void dspark_block_attn(
     for (u32 p = ctx_start; p < ctx_len; ++p) {
         const u32 slot = p % capacity;
         const u64 kv_off = ((u64)slot * H_kv + h_kv) * D_h;
-        const u16* kp = k_cache + kv_off;
-        const u16* vp = v_cache + kv_off;
+        const u32x2 kv = reinterpret_cast<const u32x2*>(k_cache + kv_off)[lane];
+        const u32x2 vv = reinterpret_cast<const u32x2*>(v_cache + kv_off)[lane];
 
-        float dot = q0 * bf16_to_f32(kp[lane]) +
-                    q1 * bf16_to_f32(kp[lane + 32u]) +
-                    q2 * bf16_to_f32(kp[lane + 64u]) +
-                    q3 * bf16_to_f32(kp[lane + 96u]);
-        float score = warp_reduce_sum(dot) * inv_sqrt_d;
+        float dot = dot2_f32_bf16(qv[0], kv[0], 0.0f);
+        dot = dot2_f32_bf16(qv[1], kv[1], dot);
+        float score = warp_reduce_sum(dot) * scale_log2;
 
         float m_new = fmaxf(m_i, score);
-        float alpha = expf(m_i - m_new);
-        float beta = expf(score - m_new);
+        float alpha = exp2f(m_i - m_new);
+        float beta = exp2f(score - m_new);
         l_i = l_i * alpha + beta;
-        o0 = fmaf(beta, bf16_to_f32(vp[lane]),       o0 * alpha);
-        o1 = fmaf(beta, bf16_to_f32(vp[lane + 32u]), o1 * alpha);
-        o2 = fmaf(beta, bf16_to_f32(vp[lane + 64u]), o2 * alpha);
-        o3 = fmaf(beta, bf16_to_f32(vp[lane + 96u]), o3 * alpha);
+        o0 = fmaf(beta, bf16_lo_to_f32(vv[0]), o0 * alpha);
+        o1 = fmaf(beta, bf16_hi_to_f32(vv[0]), o1 * alpha);
+        o2 = fmaf(beta, bf16_lo_to_f32(vv[1]), o2 * alpha);
+        o3 = fmaf(beta, bf16_hi_to_f32(vv[1]), o3 * alpha);
         m_i = m_new;
     }
 
     // B) Bidirectional draft-block KV [0 .. B-1]
     for (u32 b = 0u; b < B; ++b) {
         const u64 kv_off = ((u64)b * H_kv + h_kv) * D_h;
-        const u16* kp = k_blk + kv_off;
-        const u16* vp = v_blk + kv_off;
+        const u32x2 kv = reinterpret_cast<const u32x2*>(k_blk + kv_off)[lane];
+        const u32x2 vv = reinterpret_cast<const u32x2*>(v_blk + kv_off)[lane];
 
-        float dot = q0 * bf16_to_f32(kp[lane]) +
-                    q1 * bf16_to_f32(kp[lane + 32u]) +
-                    q2 * bf16_to_f32(kp[lane + 64u]) +
-                    q3 * bf16_to_f32(kp[lane + 96u]);
-        float score = warp_reduce_sum(dot) * inv_sqrt_d;
+        float dot = dot2_f32_bf16(qv[0], kv[0], 0.0f);
+        dot = dot2_f32_bf16(qv[1], kv[1], dot);
+        float score = warp_reduce_sum(dot) * scale_log2;
 
         float m_new = fmaxf(m_i, score);
-        float alpha = expf(m_i - m_new);
-        float beta = expf(score - m_new);
+        float alpha = exp2f(m_i - m_new);
+        float beta = exp2f(score - m_new);
         l_i = l_i * alpha + beta;
-        o0 = fmaf(beta, bf16_to_f32(vp[lane]),       o0 * alpha);
-        o1 = fmaf(beta, bf16_to_f32(vp[lane + 32u]), o1 * alpha);
-        o2 = fmaf(beta, bf16_to_f32(vp[lane + 64u]), o2 * alpha);
-        o3 = fmaf(beta, bf16_to_f32(vp[lane + 96u]), o3 * alpha);
+        o0 = fmaf(beta, bf16_lo_to_f32(vv[0]), o0 * alpha);
+        o1 = fmaf(beta, bf16_hi_to_f32(vv[0]), o1 * alpha);
+        o2 = fmaf(beta, bf16_lo_to_f32(vv[1]), o2 * alpha);
+        o3 = fmaf(beta, bf16_hi_to_f32(vv[1]), o3 * alpha);
         m_i = m_new;
     }
 
     const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-    u16* op = out_bf16 + ((u64)t * H_q + h_q) * D_h;
-    op[lane]       = f32_to_bf16(o0 * inv_l);
-    op[lane + 32u] = f32_to_bf16(o1 * inv_l);
-    op[lane + 64u] = f32_to_bf16(o2 * inv_l);
-    op[lane + 96u] = f32_to_bf16(o3 * inv_l);
+    u32x2* op2 = reinterpret_cast<u32x2*>(out_bf16 + ((u64)t * H_q + h_q) * D_h);
+    u32x2 ov;
+    ov[0] = pack_bf16_2(o0 * inv_l, o1 * inv_l);
+    ov[1] = pack_bf16_2(o2 * inv_l, o3 * inv_l);
+    op2[lane] = ov;
 }
 
 // ----------------------------------------------------------------------------
@@ -379,20 +400,287 @@ extern "C" __global__ __launch_bounds__(256) void dspark_res_add_rmsnorm_bf16(
 
 // ----------------------------------------------------------------------------
 // 7. dspark_prepare_block_embed: row 0 = anchor_embed, rows 1..B-1 = mask_embed
+//    Also optionally zeros rnn_state_a[0..R-1] to avoid a separate memset inside HIP Graph.
 // ----------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256) void dspark_prepare_block_embed(
     const u16* __restrict__ anchor_embed,
     const u16* __restrict__ mask_embed,
     u16* __restrict__ out,
+    u16* __restrict__ rnn_state_zero,
     u32 B,
-    u32 D
+    u32 D,
+    u32 R
 ) {
     const u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (rnn_state_zero != nullptr && idx < R) {
+        rnn_state_zero[idx] = 0u;
+    }
     const u64 total = (u64)B * D;
     if (idx >= total) return;
     const u32 b = (u32)(idx / D);
     const u32 d = (u32)(idx - (u64)b * D);
     out[idx] = (b == 0u) ? anchor_embed[d] : mask_embed[d];
+}
+
+// ----------------------------------------------------------------------------
+// 7b. Fused Wave32 B=8 BF16 GEMM Kernels (u32x4 + v_dot2_f32_bf16 + conflict-free LDS X)
+//     Replaces 21 tiny M=8 hipBLASLt GEMMs + 3 SwiGLU launches + 1 M=7 LM Head GEMM!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void dspark_b8_gemm_bf16(
+    const u16* __restrict__ x_bf16,     // [8, K]
+    const u16* __restrict__ w_bf16,     // [N, K]
+    u16* __restrict__ y_bf16,           // [8, N]
+    u32 N,
+    u32 K
+) {
+    __shared__ u32 s_x[8][4][32];
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 row = blockIdx.x * 8u + wid;
+    const u32 K4 = K >> 3;
+
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const u32x4* w_row4 = (row < N) ? reinterpret_cast<const u32x4*>(w_bf16 + (u64)row * K) : nullptr;
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (u32 k = 0u; k < K4; k += 32u) {
+        const u32x4 xv = x4[(u64)wid * K4 + k + lane];
+        s_x[wid][0][lane] = xv[0];
+        s_x[wid][1][lane] = xv[1];
+        s_x[wid][2][lane] = xv[2];
+        s_x[wid][3][lane] = xv[3];
+        __syncthreads();
+
+        if (w_row4 != nullptr) {
+            const u32x4 w = w_row4[k + lane];
+            #pragma unroll
+            for (u32 b = 0u; b < 8u; ++b) {
+                acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[1], s_x[b][1][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[2], s_x[b][2][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[3], s_x[b][3][lane], acc[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < N) {
+        #pragma unroll
+        for (u32 b = 0u; b < 8u; ++b) {
+            float v = warp_reduce_sum(acc[b]);
+            if (lane == 0u) {
+                y_bf16[(u64)b * N + row] = f32_to_bf16(v);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void dspark_b8_qkv_bf16(
+    const u16* __restrict__ x_bf16,     // [8, K]
+    const u16* __restrict__ wq_bf16,    // [N_q, K]
+    const u16* __restrict__ wk_bf16,    // [N_kv, K]
+    const u16* __restrict__ wv_bf16,    // [N_kv, K]
+    u16* __restrict__ q_bf16,           // [8, N_q]
+    u16* __restrict__ k_bf16,           // [8, N_kv]
+    u16* __restrict__ v_bf16,           // [8, N_kv]
+    u32 N_q,
+    u32 N_kv,
+    u32 K
+) {
+    __shared__ u32 s_x[8][4][32];
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 row = blockIdx.x * 8u + wid;
+    const u32 total_n = N_q + 2u * N_kv;
+    const u32 K4 = K >> 3;
+
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const u32x4* w_row4 = nullptr;
+    u16* y_dst = nullptr;
+    u32 y_col = 0u;
+    u32 y_stride = 0u;
+
+    if (row < N_q) {
+        w_row4 = reinterpret_cast<const u32x4*>(wq_bf16 + (u64)row * K);
+        y_dst = q_bf16;
+        y_col = row;
+        y_stride = N_q;
+    } else if (row < N_q + N_kv) {
+        const u32 r = row - N_q;
+        w_row4 = reinterpret_cast<const u32x4*>(wk_bf16 + (u64)r * K);
+        y_dst = k_bf16;
+        y_col = r;
+        y_stride = N_kv;
+    } else if (row < total_n) {
+        const u32 r = row - N_q - N_kv;
+        w_row4 = reinterpret_cast<const u32x4*>(wv_bf16 + (u64)r * K);
+        y_dst = v_bf16;
+        y_col = r;
+        y_stride = N_kv;
+    }
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (u32 k = 0u; k < K4; k += 32u) {
+        const u32x4 xv = x4[(u64)wid * K4 + k + lane];
+        s_x[wid][0][lane] = xv[0];
+        s_x[wid][1][lane] = xv[1];
+        s_x[wid][2][lane] = xv[2];
+        s_x[wid][3][lane] = xv[3];
+        __syncthreads();
+
+        if (w_row4 != nullptr) {
+            const u32x4 w = w_row4[k + lane];
+            #pragma unroll
+            for (u32 b = 0u; b < 8u; ++b) {
+                acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[1], s_x[b][1][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[2], s_x[b][2][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[3], s_x[b][3][lane], acc[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (y_dst != nullptr) {
+        #pragma unroll
+        for (u32 b = 0u; b < 8u; ++b) {
+            float v = warp_reduce_sum(acc[b]);
+            if (lane == 0u) {
+                y_dst[(u64)b * y_stride + y_col] = f32_to_bf16(v);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void dspark_b8_gate_up_swiglu_bf16(
+    const u16* __restrict__ x_bf16,     // [8, K]
+    const u16* __restrict__ wgate_bf16, // [I, K]
+    const u16* __restrict__ wup_bf16,   // [I, K]
+    u16* __restrict__ act_bf16,         // [8, I]
+    u32 I,
+    u32 K
+) {
+    __shared__ u32 s_x[8][4][32];
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 row = blockIdx.x * 8u + wid;
+    const u32 K4 = K >> 3;
+
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const u32x4* wg_row4 = (row < I) ? reinterpret_cast<const u32x4*>(wgate_bf16 + (u64)row * K) : nullptr;
+    const u32x4* wu_row4 = (row < I) ? reinterpret_cast<const u32x4*>(wup_bf16 + (u64)row * K) : nullptr;
+
+    float acc_g[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc_u[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (u32 k = 0u; k < K4; k += 32u) {
+        const u32x4 xv = x4[(u64)wid * K4 + k + lane];
+        s_x[wid][0][lane] = xv[0];
+        s_x[wid][1][lane] = xv[1];
+        s_x[wid][2][lane] = xv[2];
+        s_x[wid][3][lane] = xv[3];
+        __syncthreads();
+
+        if (wg_row4 != nullptr) {
+            const u32x4 wg = wg_row4[k + lane];
+            const u32x4 wu = wu_row4[k + lane];
+            #pragma unroll
+            for (u32 b = 0u; b < 8u; ++b) {
+                const u32 x0 = s_x[b][0][lane];
+                const u32 x1 = s_x[b][1][lane];
+                const u32 x2 = s_x[b][2][lane];
+                const u32 x3 = s_x[b][3][lane];
+                acc_g[b] = dot2_f32_bf16(wg[0], x0, acc_g[b]);
+                acc_u[b] = dot2_f32_bf16(wu[0], x0, acc_u[b]);
+                acc_g[b] = dot2_f32_bf16(wg[1], x1, acc_g[b]);
+                acc_u[b] = dot2_f32_bf16(wu[1], x1, acc_u[b]);
+                acc_g[b] = dot2_f32_bf16(wg[2], x2, acc_g[b]);
+                acc_u[b] = dot2_f32_bf16(wu[2], x2, acc_u[b]);
+                acc_g[b] = dot2_f32_bf16(wg[3], x3, acc_g[b]);
+                acc_u[b] = dot2_f32_bf16(wu[3], x3, acc_u[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < I) {
+        #pragma unroll
+        for (u32 b = 0u; b < 8u; ++b) {
+            float g = warp_reduce_sum(acc_g[b]);
+            float u = warp_reduce_sum(acc_u[b]);
+            if (lane == 0u) {
+                float sg = g / (1.0f + expf(-g));
+                act_bf16[(u64)b * I + row] = f32_to_bf16(sg * u);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void dspark_smallm_gemm_bf16_to_f32(
+    const u16* __restrict__ x_bf16,     // [M, K] (M <= 8)
+    const u16* __restrict__ w_bf16,     // [N, K]
+    float* __restrict__ y_f32,          // [M, N]
+    u32 M,
+    u32 N,
+    u32 K
+) {
+    __shared__ u32 s_x[8][4][32];
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 row = blockIdx.x * 8u + wid;
+    const u32 K4 = K >> 3;
+
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const u32x4* w_row4 = (row < N) ? reinterpret_cast<const u32x4*>(w_bf16 + (u64)row * K) : nullptr;
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (u32 k = 0u; k < K4; k += 32u) {
+        if (wid < M) {
+            const u32x4 xv = x4[(u64)wid * K4 + k + lane];
+            s_x[wid][0][lane] = xv[0];
+            s_x[wid][1][lane] = xv[1];
+            s_x[wid][2][lane] = xv[2];
+            s_x[wid][3][lane] = xv[3];
+        }
+        __syncthreads();
+
+        if (w_row4 != nullptr) {
+            const u32x4 w = w_row4[k + lane];
+            if (M == 7u) {
+                #pragma unroll
+                for (u32 b = 0u; b < 7u; ++b) {
+                    acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[1], s_x[b][1][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[2], s_x[b][2][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[3], s_x[b][3][lane], acc[b]);
+                }
+            } else {
+                for (u32 b = 0u; b < M; ++b) {
+                    acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[1], s_x[b][1][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[2], s_x[b][2][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[3], s_x[b][3][lane], acc[b]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < N) {
+        for (u32 b = 0u; b < M; ++b) {
+            float v = warp_reduce_sum(acc[b]);
+            if (lane == 0u) {
+                y_f32[(u64)b * N + row] = v;
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -425,24 +713,69 @@ extern "C" __global__ __launch_bounds__(256) void dspark_rnn_proj_gemv(
     const u16* w = rnn_proj_w + (u64)row * width;
 
     float acc = 0.0f;
-    // Segment 0: state [0..R)
-    for (u32 i = lane; i < R; i += 32u) {
-        acc = fmaf(bf16_to_f32(w[i]), bf16_to_f32(state_bf16[i]), acc);
-    }
-    // Segment 1: markov_w1[prev_tok] [R..2R)
-    const u16* w1 = w + R;
-    for (u32 i = lane; i < R; i += 32u) {
-        acc = fmaf(bf16_to_f32(w1[i]), bf16_to_f32(emb[i]), acc);
-    }
-    // Segment 2: hidden_k [2R..2R+D)
-    const u16* w2 = w + 2u * R;
-    for (u32 i = lane; i < D; i += 32u) {
-        acc = fmaf(bf16_to_f32(w2[i]), bf16_to_f32(hidden_k[i]), acc);
-    }
-    // Segment 3: f_rnn [2R+D..2R+2D)
-    const u16* w3 = w + 2u * R + D;
-    for (u32 i = lane; i < D; i += 32u) {
-        acc = fmaf(bf16_to_f32(w3[i]), bf16_to_f32(f_rnn[i]), acc);
+    if (((R & 7u) == 0u) && ((D & 7u) == 0u)) {
+        const u32 R4 = R >> 3;
+        const u32 D4 = D >> 3;
+        const u32x4* w0 = reinterpret_cast<const u32x4*>(w);
+        const u32x4* st4 = reinterpret_cast<const u32x4*>(state_bf16);
+        for (u32 i = lane; i < R4; i += 32u) {
+            u32x4 wv = w0[i];
+            u32x4 xv = st4[i];
+            acc = dot2_f32_bf16(wv[0], xv[0], acc);
+            acc = dot2_f32_bf16(wv[1], xv[1], acc);
+            acc = dot2_f32_bf16(wv[2], xv[2], acc);
+            acc = dot2_f32_bf16(wv[3], xv[3], acc);
+        }
+        const u32x4* w1 = reinterpret_cast<const u32x4*>(w + R);
+        const u32x4* emb4 = reinterpret_cast<const u32x4*>(emb);
+        for (u32 i = lane; i < R4; i += 32u) {
+            u32x4 wv = w1[i];
+            u32x4 xv = emb4[i];
+            acc = dot2_f32_bf16(wv[0], xv[0], acc);
+            acc = dot2_f32_bf16(wv[1], xv[1], acc);
+            acc = dot2_f32_bf16(wv[2], xv[2], acc);
+            acc = dot2_f32_bf16(wv[3], xv[3], acc);
+        }
+        const u32x4* w2 = reinterpret_cast<const u32x4*>(w + 2u * R);
+        const u32x4* hk4 = reinterpret_cast<const u32x4*>(hidden_k);
+        for (u32 i = lane; i < D4; i += 32u) {
+            u32x4 wv = w2[i];
+            u32x4 xv = hk4[i];
+            acc = dot2_f32_bf16(wv[0], xv[0], acc);
+            acc = dot2_f32_bf16(wv[1], xv[1], acc);
+            acc = dot2_f32_bf16(wv[2], xv[2], acc);
+            acc = dot2_f32_bf16(wv[3], xv[3], acc);
+        }
+        const u32x4* w3 = reinterpret_cast<const u32x4*>(w + 2u * R + D);
+        const u32x4* fr4 = reinterpret_cast<const u32x4*>(f_rnn);
+        for (u32 i = lane; i < D4; i += 32u) {
+            u32x4 wv = w3[i];
+            u32x4 xv = fr4[i];
+            acc = dot2_f32_bf16(wv[0], xv[0], acc);
+            acc = dot2_f32_bf16(wv[1], xv[1], acc);
+            acc = dot2_f32_bf16(wv[2], xv[2], acc);
+            acc = dot2_f32_bf16(wv[3], xv[3], acc);
+        }
+    } else {
+        // Segment 0: state [0..R)
+        for (u32 i = lane; i < R; i += 32u) {
+            acc = fmaf(bf16_to_f32(w[i]), bf16_to_f32(state_bf16[i]), acc);
+        }
+        // Segment 1: markov_w1[prev_tok] [R..2R)
+        const u16* w1 = w + R;
+        for (u32 i = lane; i < R; i += 32u) {
+            acc = fmaf(bf16_to_f32(w1[i]), bf16_to_f32(emb[i]), acc);
+        }
+        // Segment 2: hidden_k [2R..2R+D)
+        const u16* w2 = w + 2u * R;
+        for (u32 i = lane; i < D; i += 32u) {
+            acc = fmaf(bf16_to_f32(w2[i]), bf16_to_f32(hidden_k[i]), acc);
+        }
+        // Segment 3: f_rnn [2R+D..2R+2D)
+        const u16* w3 = w + 2u * R + D;
+        for (u32 i = lane; i < D; i += 32u) {
+            acc = fmaf(bf16_to_f32(w3[i]), bf16_to_f32(f_rnn[i]), acc);
+        }
     }
 
     acc = warp_reduce_sum(acc);
@@ -493,9 +826,6 @@ extern "C" __global__ __launch_bounds__(256) void dspark_folded_argmax_stage1(
     __shared__ u32 s_idx[8];
 
     const u32 tid = threadIdx.x;
-    if (tid < R) s_lat[tid] = bf16_to_f32(latent_bf16[tid]);
-    __syncthreads();
-
     const u32 wid = tid >> 5;
     const u32 lane = tid & 31u;
     const u32 total_warps = gridDim.x * 8u;
@@ -504,19 +834,42 @@ extern "C" __global__ __launch_bounds__(256) void dspark_folded_argmax_stage1(
     float best_v = -1e30f;
     u32 best_i = 0u;
 
-    for (u32 v = g_warp; v < V; v += total_warps) {
-        const u16* row = fold_w + (u64)v * R;
-        float dot = 0.0f;
-        #pragma unroll 4
-        for (u32 k = lane; k < R; k += 32u) {
-            dot = fmaf(bf16_to_f32(row[k]), s_lat[k], dot);
+    if (R == 256u) {
+        // Fast path: 32 lanes * 8 BF16 (u32x4) = 256 = entire row in 1 coalesced 128-bit load!
+        const u32x4 lat = reinterpret_cast<const u32x4*>(latent_bf16)[lane];
+        const u32x4* fold_w4 = reinterpret_cast<const u32x4*>(fold_w);
+        for (u32 v = g_warp; v < V; v += total_warps) {
+            const u32x4 w = fold_w4[(u64)v * 32u + lane];
+            float dot0 = dot2_f32_bf16(w[0], lat[0], 0.0f);
+            float dot1 = dot2_f32_bf16(w[1], lat[1], 0.0f);
+            dot0 = dot2_f32_bf16(w[2], lat[2], dot0);
+            dot1 = dot2_f32_bf16(w[3], lat[3], dot1);
+            float dot = warp_reduce_sum(dot0 + dot1);
+            if (lane == 0u) {
+                float z = base_logits[v] + dot + bf16_to_f32(fold_b[v]);
+                if (z > best_v) {
+                    best_v = z;
+                    best_i = v;
+                }
+            }
         }
-        dot = warp_reduce_sum(dot);
-        if (lane == 0u) {
-            float z = base_logits[v] + dot + bf16_to_f32(fold_b[v]);
-            if (z > best_v) {
-                best_v = z;
-                best_i = v;
+    } else {
+        if (tid < R) s_lat[tid] = bf16_to_f32(latent_bf16[tid]);
+        __syncthreads();
+        for (u32 v = g_warp; v < V; v += total_warps) {
+            const u16* row = fold_w + (u64)v * R;
+            float dot = 0.0f;
+            #pragma unroll 4
+            for (u32 k = lane; k < R; k += 32u) {
+                dot = fmaf(bf16_to_f32(row[k]), s_lat[k], dot);
+            }
+            dot = warp_reduce_sum(dot);
+            if (lane == 0u) {
+                float z = base_logits[v] + dot + bf16_to_f32(fold_b[v]);
+                if (z > best_v) {
+                    best_v = z;
+                    best_i = v;
+                }
             }
         }
     }
@@ -599,15 +952,36 @@ extern "C" __global__ __launch_bounds__(256) void dspark_verify_greedy_stage1(
     u32 li = 0u;
     float ls = 0.0f;
 
-    for (u32 v = blockIdx.x * 256u + tid; v < V; v += NB * 256u) {
-        float z = row[v];
-        if (use_cap) z = softcap * tanhf(z * inv_cap);
-        if (z > lm) {
-            ls = ls * expf(lm - z) + 1.0f;
-            lm = z;
-            li = v;
-        } else {
-            ls += expf(z - lm);
+    const u32 V4 = V >> 2;
+    const f32x4* row4 = reinterpret_cast<const f32x4*>(row);
+    for (u32 v4 = blockIdx.x * 256u + tid; v4 < V4; v4 += NB * 256u) {
+        const f32x4 zv = row4[v4];
+        const u32 base_v = v4 << 2;
+        #pragma unroll
+        for (u32 j = 0u; j < 4u; ++j) {
+            float z = zv[j];
+            if (use_cap) z = softcap * tanhf(z * inv_cap);
+            if (z > lm) {
+                ls = ls * expf(lm - z) + 1.0f;
+                lm = z;
+                li = base_v + j;
+            } else {
+                ls += expf(z - lm);
+            }
+        }
+    }
+    if (blockIdx.x == 0u) {
+        const u32 tail_v = (V4 << 2) + tid;
+        if (tail_v < V) {
+            float z = row[tail_v];
+            if (use_cap) z = softcap * tanhf(z * inv_cap);
+            if (z > lm) {
+                ls = ls * expf(lm - z) + 1.0f;
+                lm = z;
+                li = tail_v;
+            } else {
+                ls += expf(z - lm);
+            }
         }
     }
 
