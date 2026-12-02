@@ -232,6 +232,10 @@ const HelperKernels = struct {
     fn_flash_attn_decode_graph_b: rocm.hip.hipFunction_t,
     fn_logits_sample_stage1_b: rocm.hip.hipFunction_t,
     fn_logits_sample_stage2_b: rocm.hip.hipFunction_t,
+    // Direct GPU-driven small-batch (2 <= T <= 256) quantized MoE forward kernels
+    fn_moe_small_batch_build_map: rocm.hip.hipFunction_t,
+    fn_moe_small_batch_w13_swiglu: rocm.hip.hipFunction_t,
+    fn_moe_small_batch_w2_scatter: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -289,6 +293,9 @@ const HelperKernels = struct {
             .fn_flash_attn_decode_graph_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_decode_graph_b"),
             .fn_logits_sample_stage1_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_sample_stage1_b"),
             .fn_logits_sample_stage2_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_sample_stage2_b"),
+            .fn_moe_small_batch_build_map = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_build_map"),
+            .fn_moe_small_batch_w13_swiglu = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w13_swiglu"),
+            .fn_moe_small_batch_w2_scatter = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w2_scatter"),
         };
     }
 
@@ -1937,6 +1944,116 @@ const HelperKernels = struct {
             @ptrCast(&p_ps2), @ptrCast(&p_op),  @ptrCast(&a_np),
         };
         try self.hip_ctx.launchKernel(self.fn_logits_sample_stage2_b, .{ 1, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
+    }
+
+    fn moeSmallBatchBuildMap(
+        self: *const HelperKernels,
+        topk_idx: ?*const anyopaque,
+        topk_w: ?*const anyopaque,
+        offsets: ?*anyopaque,
+        sorted_toks: ?*anyopaque,
+        sorted_w: ?*anyopaque,
+        T: i32,
+        K_top: i32,
+        E: i32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_ti = topk_idx;
+        var p_tw = topk_w;
+        var p_off = offsets;
+        var p_st = sorted_toks;
+        var p_sw = sorted_w;
+        var a_t = T;
+        var a_k = K_top;
+        var a_e = E;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_ti), @ptrCast(&p_tw), @ptrCast(&p_off), @ptrCast(&p_st),
+            @ptrCast(&p_sw), @ptrCast(&a_t),  @ptrCast(&a_k),   @ptrCast(&a_e),
+        };
+        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_build_map, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn moeSmallBatchW13Swiglu(
+        self: *const HelperKernels,
+        x_bf16: ?*const anyopaque,
+        w13_data: ?*const anyopaque,
+        w13_scales: ?*const anyopaque,
+        w13_amax: ?*const anyopaque,
+        offsets: ?*const anyopaque,
+        sorted_toks: ?*const anyopaque,
+        act_bf16: ?*anyopaque,
+        D: i32,
+        I: i32,
+        E: i32,
+        expert_format: i32,
+        outer_scale_denominator: f32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_x = x_bf16;
+        var p_wd = w13_data;
+        var p_ws = w13_scales;
+        var p_wa = w13_amax;
+        var p_off = offsets;
+        var p_st = sorted_toks;
+        var p_act = act_bf16;
+        var a_d = D;
+        var a_i = I;
+        var a_fmt = expert_format;
+        var a_osd = outer_scale_denominator;
+        var a_gc = gate_cap;
+        var a_uc = up_cap;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x),   @ptrCast(&p_wd),  @ptrCast(&p_ws), @ptrCast(&p_wa),
+            @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_act),
+            @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt),
+            @ptrCast(&a_osd), @ptrCast(&a_gc),  @ptrCast(&a_uc),
+        };
+        const gx: u32 = @intCast(@divTrunc(I + 7, 8));
+        const gy: u32 = @intCast(E);
+        const smem: u32 = 4 * @as(u32, @intCast(D)) * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn moeSmallBatchW2Scatter(
+        self: *const HelperKernels,
+        act_bf16: ?*const anyopaque,
+        w2_data: ?*const anyopaque,
+        w2_scales: ?*const anyopaque,
+        w2_amax: ?*const anyopaque,
+        offsets: ?*const anyopaque,
+        sorted_toks: ?*const anyopaque,
+        sorted_w: ?*const anyopaque,
+        out_f32: ?*anyopaque,
+        D: i32,
+        I: i32,
+        E: i32,
+        expert_format: i32,
+        outer_scale_denominator: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_act = act_bf16;
+        var p_wd = w2_data;
+        var p_ws = w2_scales;
+        var p_wa = w2_amax;
+        var p_off = offsets;
+        var p_st = sorted_toks;
+        var p_sw = sorted_w;
+        var p_out = out_f32;
+        var a_d = D;
+        var a_i = I;
+        var a_fmt = expert_format;
+        var a_osd = outer_scale_denominator;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_act), @ptrCast(&p_wd),  @ptrCast(&p_ws),  @ptrCast(&p_wa),
+            @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_sw),  @ptrCast(&p_out),
+            @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
+        };
+        const gx: u32 = @intCast(@divTrunc(D + 7, 8));
+        const gy: u32 = @intCast(E);
+        const smem: u32 = 8 * @as(u32, @intCast(I)) * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
 };
 
@@ -3731,6 +3848,72 @@ pub const Inkling2Engine = struct {
         try self.moe.moeRouterTopkFwd(router_logits, lw.router_bias_f32, topk_idx, topk_w, T, E, K_top, self.cfg.route_scale, self.compute_stream);
 
         const out_f32 = try self.arena.allocZeroed(@as(usize, T) * D * @sizeOf(f32), self.compute_stream);
+
+        // Direct GPU-driven small-batch (2 <= T <= 256) fused quantized MoE forward:
+        // Zero host syncs, zero BF16 dequant buffer in VRAM, zero tiny hipBLASLt GEMMs!
+        if (T >= 2 and T <= 256 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
+            const max_m: usize = @as(usize, T) * K_top;
+            const offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
+            const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
+            const sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
+            const act_bf16 = try self.arena.alloc(max_m * I * @sizeOf(u16));
+
+            try self.helpers.moeSmallBatchBuildMap(
+                topk_idx,
+                topk_w,
+                offsets,
+                sorted_toks,
+                sorted_w,
+                @intCast(T),
+                @intCast(K_top),
+                @intCast(E),
+                self.compute_stream,
+            );
+
+            const fmt_i: i32 = switch (lw.expert_format) {
+                .bf16 => 0,
+                .nvfp4 => 1,
+                .mxfp8 => 2,
+            };
+
+            try self.helpers.moeSmallBatchW13Swiglu(
+                x_bf16,
+                lw.w13_data,
+                lw.w13_scales,
+                lw.w13_amax,
+                offsets,
+                sorted_toks,
+                act_bf16,
+                @intCast(D),
+                @intCast(I),
+                @intCast(E),
+                fmt_i,
+                2688.0,
+                self.cfg.mlp_gate_softcap,
+                self.cfg.mlp_up_softcap,
+                self.compute_stream,
+            );
+
+            try self.helpers.moeSmallBatchW2Scatter(
+                act_bf16,
+                lw.w2_data,
+                lw.w2_scales,
+                lw.w2_amax,
+                offsets,
+                sorted_toks,
+                sorted_w,
+                out_f32,
+                @intCast(D),
+                @intCast(I),
+                @intCast(E),
+                fmt_i,
+                2688.0,
+                self.compute_stream,
+            );
+
+            try self.moe.fp32ToBf16(out_f32, out_bf16, @as(usize, T) * D, self.compute_stream);
+            return;
+        }
 
         // Process experts in chunks (16 at full scale, or E for small micro models)
         const e_chunk: usize = @min(E, 16);
