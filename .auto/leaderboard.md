@@ -9,3 +9,4 @@
 | 5 | 1 | **keep** | `14c2fae` | 171.80 | +73.30% | 68.19 | 3.65 | 14.87s / 827 | 19.81 | round2-swarm-merged-real |
 | 6 | 2 | **baseline** | `7d30938` | 132.84 | +0.00% | 69.72 | 3.23 | 8.03s / 1531 | 19.83 | round3-swarm-merged-real |
 | 7 | 4 | **baseline** | `f99d9d8` | 114.85 | +0.00% | 83.19 | 3.10 | 6.96s / 1765 | 19.83 | round5-swarm-merged-real |
+| 8 | 6 | **baseline** | `5c8767f` | 99.63 | +0.00% | 81.45 | 3.12 | 6.74s / 1823 | 19.81 | round7-final-verified-real |
