@@ -277,9 +277,178 @@ pub const HipBlasLt = struct {
     }
 
     /// Pre-load ROCm hipBLASLt/Tensile code-object families (NN/TN/NT for BF16 & FP32)
-    /// once during init() using tiny 16x16x16 slices of the existing workspace so the
-    /// first backward/transposed GEMM never stalls on lazy library loading.
-    fn prewarmTensileFamilies(self: *const HipBlasLt) void {
+    /// once during init() using slices of the existing workspace so the first backward/
+    /// transposed GEMM never stalls on lazy library loading, and pre-autotune core
+    /// small-M (T=128/148) real-model E2E shapes with zero extra VRAM.
+    fn preAutotuneShape(
+        self: *HipBlasLt,
+        key: PlanKey,
+        a_ptr: ?*const anyopaque,
+        b_ptr: ?*const anyopaque,
+        d_ptr: ?*anyopaque,
+        ws_sub: ?*anyopaque,
+        ws_sub_bytes: usize,
+        max_cands: usize,
+    ) void {
+        if (self.plans.contains(key)) return;
+
+        var desc: hipblasLtMatmulDesc_t = null;
+        if (self.hipblasLtMatmulDescCreate(&desc, key.compute_type, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return;
+        var keep_plan = false;
+        defer if (!keep_plan) {
+            _ = self.hipblasLtMatmulDescDestroy(desc);
+        };
+
+        var op_first: c_int = @intFromEnum(if (key.trans_b) Operation.T else Operation.N);
+        var op_second: c_int = @intFromEnum(if (key.trans_a) Operation.T else Operation.N);
+        if (self.hipblasLtMatmulDescSetAttribute(desc, @intFromEnum(MatmulDescAttr.TRANSA), &op_first, @sizeOf(c_int)) != HIPBLAS_STATUS_SUCCESS) return;
+        if (self.hipblasLtMatmulDescSetAttribute(desc, @intFromEnum(MatmulDescAttr.TRANSB), &op_second, @sizeOf(c_int)) != HIPBLAS_STATUS_SUCCESS) return;
+
+        const b_rows: u64 = if (key.trans_b) key.k else key.n;
+        const b_cols: u64 = if (key.trans_b) key.n else key.k;
+        const b_ld: i64 = @intCast(b_rows);
+
+        const a_rows: u64 = if (key.trans_a) key.m else key.k;
+        const a_cols: u64 = if (key.trans_a) key.k else key.m;
+        const a_ld: i64 = @intCast(a_rows);
+
+        const c_rows: u64 = key.n;
+        const c_cols: u64 = key.m;
+        const c_ld: i64 = @intCast(c_rows);
+
+        var lay_first: hipblasLtMatrixLayout_t = null;
+        var lay_second: hipblasLtMatrixLayout_t = null;
+        var lay_c: hipblasLtMatrixLayout_t = null;
+        var lay_d: hipblasLtMatrixLayout_t = null;
+
+        if (self.hipblasLtMatrixLayoutCreate(&lay_first, key.dtype_b, b_rows, b_cols, b_ld) != HIPBLAS_STATUS_SUCCESS) return;
+        defer if (!keep_plan) {
+            _ = self.hipblasLtMatrixLayoutDestroy(lay_first);
+        };
+        if (self.hipblasLtMatrixLayoutCreate(&lay_second, key.dtype_a, a_rows, a_cols, a_ld) != HIPBLAS_STATUS_SUCCESS) return;
+        defer if (!keep_plan) {
+            _ = self.hipblasLtMatrixLayoutDestroy(lay_second);
+        };
+        if (self.hipblasLtMatrixLayoutCreate(&lay_c, key.dtype_c, c_rows, c_cols, c_ld) != HIPBLAS_STATUS_SUCCESS) return;
+        defer if (!keep_plan) {
+            _ = self.hipblasLtMatrixLayoutDestroy(lay_c);
+        };
+        if (key.dtype_d == key.dtype_c) {
+            lay_d = lay_c;
+        } else {
+            if (self.hipblasLtMatrixLayoutCreate(&lay_d, key.dtype_d, c_rows, c_cols, c_ld) != HIPBLAS_STATUS_SUCCESS) return;
+        }
+        defer if (!keep_plan and lay_d != lay_c) {
+            _ = self.hipblasLtMatrixLayoutDestroy(lay_d);
+        };
+
+        var pref: hipblasLtMatmulPreference_t = null;
+        if (self.hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) return;
+        defer _ = self.hipblasLtMatmulPreferenceDestroy(pref);
+        var max_ws: u64 = ws_sub_bytes;
+        if (self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64)) != HIPBLAS_STATUS_SUCCESS) return;
+
+        var results: [128]MatmulHeuristicResult = undefined;
+        var returned_count: c_int = 0;
+        const req_count: c_int = @intCast(@min(max_cands, results.len));
+        if (self.hipblasLtMatmulAlgoGetHeuristic(
+            self.handle,
+            desc,
+            lay_first,
+            lay_second,
+            lay_c,
+            lay_d,
+            pref,
+            req_count,
+            &results,
+            &returned_count,
+        ) != HIPBLAS_STATUS_SUCCESS or returned_count <= 0) return;
+
+        const n_ret: usize = @min(@as(usize, @intCast(returned_count)), @as(usize, @intCast(req_count)));
+        var best_idx: usize = 0;
+        var found_valid = false;
+        var best_ms: f32 = std.math.inf(f32);
+        var alpha_v: f32 = 1.0;
+        var beta_v: f32 = 0.0;
+
+        for (0..n_ret) |i| {
+            if (results[i].state != HIPBLAS_STATUS_SUCCESS or results[i].workspace_size > ws_sub_bytes) continue;
+            if (!found_valid) {
+                best_idx = i;
+                found_valid = true;
+            }
+            const algo_ptr = &results[i].algo;
+
+            if (self.hipblasLtMatmul(
+                self.handle,
+                desc,
+                &alpha_v,
+                b_ptr,
+                lay_first,
+                a_ptr,
+                lay_second,
+                &beta_v,
+                d_ptr,
+                lay_c,
+                d_ptr,
+                lay_d,
+                algo_ptr,
+                ws_sub,
+                ws_sub_bytes,
+                null,
+            ) != HIPBLAS_STATUS_SUCCESS) continue;
+
+            self.hip_ctx.eventRecord(self.ev_start, null) catch continue;
+            var ok = true;
+            for (0..2) |_| {
+                if (self.hipblasLtMatmul(
+                    self.handle,
+                    desc,
+                    &alpha_v,
+                    b_ptr,
+                    lay_first,
+                    a_ptr,
+                    lay_second,
+                    &beta_v,
+                    d_ptr,
+                    lay_c,
+                    d_ptr,
+                    lay_d,
+                    algo_ptr,
+                    ws_sub,
+                    ws_sub_bytes,
+                    null,
+                ) != HIPBLAS_STATUS_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+
+            self.hip_ctx.eventRecord(self.ev_stop, null) catch continue;
+            self.hip_ctx.eventSynchronize(self.ev_stop) catch continue;
+            const elapsed_ms = self.hip_ctx.eventElapsedTime(self.ev_start, self.ev_stop) catch continue;
+            if (elapsed_ms > 0.0 and elapsed_ms < best_ms) {
+                best_ms = elapsed_ms;
+                best_idx = i;
+            }
+        }
+
+        if (!found_valid) return;
+        const plan = CachedPlan{
+            .desc = desc,
+            .lay_first = lay_first,
+            .lay_second = lay_second,
+            .lay_c = lay_c,
+            .lay_d = lay_d,
+            .algo = results[best_idx].algo,
+            .workspace_needed = results[best_idx].workspace_size,
+        };
+        self.plans.put(key, plan) catch return;
+        keep_plan = true;
+    }
+
+    fn prewarmTensileFamilies(self: *HipBlasLt) void {
         const ws = self.workspace orelse return;
         if (self.workspace_bytes < 64 * 1024) return;
 
@@ -357,6 +526,62 @@ pub const HipBlasLt = struct {
             );
         }
         self.hip_ctx.streamSynchronize(null) catch {};
+
+        // Pre-autotune core small-M Inkling-2-Mini E2E dense GEMMs (T=128 prefill/fwd_only
+        // & T=148 ELM fwdbwd) directly inside the existing 32+ MiB workspace (0 extra VRAM).
+        const PRE_SCRATCH_BYTES: usize = 18 * 1024 * 1024;
+        if (self.workspace_bytes >= 32 * 1024 * 1024 and self.ev_start != null and self.ev_stop != null) {
+            self.hip_ctx.memset(ws, 0, PRE_SCRATCH_BYTES) catch return;
+            const pa: ?*const anyopaque = ws;
+            const pb: ?*const anyopaque = hip.ptrAdd(ws, 1 * 1024 * 1024);
+            const pd: ?*anyopaque = hip.ptrAdd(ws, 16 * 1024 * 1024);
+            const pws: ?*anyopaque = hip.ptrAdd(ws, PRE_SCRATCH_BYTES);
+            const pws_bytes: usize = self.workspace_bytes - PRE_SCRATCH_BYTES;
+
+            const PreShape = struct {
+                dtype_out: DataType,
+                m: u64,
+                n: u64,
+                k: u64,
+                trans_b: bool,
+            };
+            const e2e_shapes = [_]PreShape{
+                // T=128 prefill & forward_only
+                .{ .dtype_out = .R_16BF, .m = 128, .n = 3072, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 128, .n = 1024, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 128, .n = 2304, .k = 3072, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 128, .n = 384, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_32F, .m = 128, .n = 128, .k = 2304, .trans_b = true },
+                // T=148 ELM forward + backward (128 + K=20 soft prompt)
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 3072, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 1024, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 2304, .k = 3072, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 384, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_32F, .m = 148, .n = 128, .k = 2304, .trans_b = true },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 3072, .k = 2304, .trans_b = false },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 2304, .k = 3072, .trans_b = false },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 2304, .k = 1024, .trans_b = false },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 2304, .k = 384, .trans_b = false },
+                .{ .dtype_out = .R_16BF, .m = 148, .n = 2304, .k = 128, .trans_b = false },
+            };
+            for (e2e_shapes) |s| {
+                const key = PlanKey{
+                    .dtype_a = HIP_R_16BF,
+                    .dtype_b = HIP_R_16BF,
+                    .dtype_c = @intFromEnum(s.dtype_out),
+                    .dtype_d = @intFromEnum(s.dtype_out),
+                    .compute_type = HIPBLAS_COMPUTE_32F,
+                    .m = s.m,
+                    .n = s.n,
+                    .k = s.k,
+                    .trans_a = false,
+                    .trans_b = s.trans_b,
+                    .batch_count = 1,
+                };
+                self.preAutotuneShape(key, pa, pb, pd, pws, pws_bytes, 96);
+            }
+            self.hip_ctx.streamSynchronize(null) catch {};
+        }
     }
 
     pub fn deinit(self: *HipBlasLt) void {
@@ -483,12 +708,13 @@ pub const HipBlasLt = struct {
         try checkStatus(self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64)), "MatmulPrefSet(MAX_WS)");
 
         // Targeted heuristic autotuning strictly for large warmed training GEMMs
-        // (Chunked CE-30 m=1024, V=201024 and MoE-128 Chunk-16 m=768..4096).
-        // Never runs on prefill/decode shapes (m < 512) or full-sequence attention
-        // projections (m > 4096) to avoid first-call autotune stalls on un-warmed shapes.
+        // (Chunked CE-30 m=1024, V=201024; MoE-128 Chunk-16 m=768..4096; and warmed
+        // full-sequence forward Attn/router projections). Never runs on small prefill/
+        // decode shapes (m < 512) or unwarmed large transposed backward projections.
         const work: u128 = @as(u128, key.m) * @as(u128, key.n) * @as(u128, key.k) * @as(u128, key.batch_count);
-        const is_target_shape: bool = key.m >= 512 and key.m <= 4096 and
-            (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000);
+        const is_target_shape: bool =
+            (key.m >= 512 and key.m <= 4096 and (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000)) or
+            (key.m > 4096 and (!key.trans_b or key.n <= 128) and work >= 500_000_000);
         const ptrs_safe: bool = a_ptr != null and b_ptr != null and d_ptr != null and
             @intFromPtr(a_ptr.?) != @intFromPtr(d_ptr.?) and
             @intFromPtr(b_ptr.?) != @intFromPtr(d_ptr.?);
@@ -498,7 +724,7 @@ pub const HipBlasLt = struct {
             self.ev_start != null and
             self.ev_stop != null;
 
-        var results: [96]MatmulHeuristicResult = undefined;
+        var results: [256]MatmulHeuristicResult = undefined;
         var returned_count: c_int = 0;
         const req_count: c_int = if (want_autotune) @intCast(results.len) else 8;
         try checkStatus(
@@ -521,7 +747,7 @@ pub const HipBlasLt = struct {
         }
 
         const n_ret: usize = @min(@as(usize, @intCast(returned_count)), @as(usize, @intCast(req_count)));
-        var valid_indices: [96]usize = undefined;
+        var valid_indices: [256]usize = undefined;
         var n_valid: usize = 0;
         for (0..n_ret) |i| {
             if (results[i].state == HIPBLAS_STATUS_SUCCESS and results[i].workspace_size <= self.workspace_bytes) {
@@ -533,7 +759,7 @@ pub const HipBlasLt = struct {
         const can_autotune: bool = want_autotune and n_valid > 1;
 
         if (can_autotune) {
-            const candidate_cap: usize = if (work >= 50_000_000_000) 48 else 96;
+            const candidate_cap: usize = if (work >= 200_000_000_000) 96 else if (work >= 50_000_000_000) 64 else 256;
             const max_candidates: usize = @min(n_valid, candidate_cap);
             const n_bench_iters: usize = if (work >= 50_000_000_000) 1 else if (work >= 10_000_000_000) 2 else 3;
             var best_ms: f32 = std.math.inf(f32);

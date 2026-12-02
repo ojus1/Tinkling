@@ -42,10 +42,16 @@ struct __attribute__((aligned(16))) u32x4 {
     unsigned int x, y, z, w;
 };
 
+__device__ __forceinline__ float fast_rcp_f32(float x) {
+    float out;
+    asm("v_rcp_f32 %0, %1" : "=v"(out) : "v"(x));
+    return out;
+}
+
 __device__ __forceinline__ float fast_tanh_f32(float x) {
     const float ax = fabsf(x);
     const float e = exp2f(-2.8853900817779268147f * ax);
-    const float t = (1.0f - e) / (1.0f + e);
+    const float t = (1.0f - e) * fast_rcp_f32(1.0f + e);
     return (x < 0.0f) ? -t : t;
 }
 
@@ -1256,7 +1262,7 @@ __device__ __forceinline__ bf16x16 load_bf16x16_lds64(const unsigned short* ptr)
 //   Pass 1: stream h, m once -> compute inv_rms_h, inv_rms_m and WMMA down_proj -> g_lat [16, 64]
 //   Pass 2: WMMA forget_proj & gain_proj from register-resident g_lat -> fused tanh mix -> out
 // Safe when out aliases h or m.
-extern "C" __global__ void message_gate_wmma_r64_fwd(
+extern "C" __global__ __launch_bounds__(128) void message_gate_wmma_r64_fwd(
     const float* h,                              // [T, D] FP32
     const float* m,                              // [T, D] FP32
     const unsigned short* __restrict__ down_w,   // [64, 2*D] BF16
@@ -1415,7 +1421,7 @@ extern "C" __global__ void message_gate_wmma_r64_fwd(
 //           (uses exact bilinear identity dot(d_vh, h) = dot(d_g_lat, proj_h) -> zero extra pass!)
 //   Pass 2: recompute f_raw, g_raw + WMMA d_vh, d_vm -> write final d_h, d_m in one coalesced pass.
 // 100% safe for arbitrary pointer aliasing among h, m, d_out, d_h, d_m!
-extern "C" __global__ void message_gate_wmma_r64_bwd(
+extern "C" __global__ __launch_bounds__(128) void message_gate_wmma_r64_bwd(
     const float* h,                              // [T, D] FP32
     const float* m,                              // [T, D] FP32
     const float* __restrict__ g_lat,             // [T, 64] FP32
@@ -1628,6 +1634,15 @@ extern "C" __global__ void message_gate_wmma_r64_bwd(
     __syncthreads();
 
     // Pass 2: transpose down_w tiles -> WMMA d_vh, d_vm & recomputed f_raw, g_raw -> final d_h, d_m
+    // Cache g_lat and d_g_lat WMMA fragments in registers (eliminates 288 redundant LDS loads/thread)
+    bf16x16 gl_frag[4];
+    bf16x16 dgl_frag[4];
+    #pragma unroll
+    for (int rs = 0; rs < 4; ++rs) {
+        gl_frag[rs]  = load_bf16x16_lds64(&sh_glat[idx16][rs * 16]);
+        dgl_frag[rs] = load_bf16x16_lds64(&sh_dglat[idx16][rs * 16]);
+    }
+
     const int r_ld   = tid & 63;
     const int d_half = (tid >> 6) * 32;
     const unsigned short* dw_h_row = down_w + (long long)r_ld * stride_2d + d_half;
@@ -1672,17 +1687,15 @@ extern "C" __global__ void message_gate_wmma_r64_bwd(
 
         #pragma unroll
         for (int rs = 0; rs < 4; ++rs) {
-            bf16x16 glf  = load_bf16x16_lds64(&sh_glat[idx16][rs * 16]);
             bf16x16 fwf  = load_bf16x16_v4(fw_row + rs * 16);
             bf16x16 gwf  = load_bf16x16_v4(gw_row + rs * 16);
-            f_raw = wmma_bf16(glf, fwf, f_raw);
-            g_raw = wmma_bf16(glf, gwf, g_raw);
+            f_raw = wmma_bf16(gl_frag[rs], fwf, f_raw);
+            g_raw = wmma_bf16(gl_frag[rs], gwf, g_raw);
 
-            bf16x16 dglf = load_bf16x16_lds64(&sh_dglat[idx16][rs * 16]);
             bf16x16 dwhf = load_bf16x16_lds64(&sh_fwT[d_local][rs * 16]);
             bf16x16 dwmf = load_bf16x16_lds64(&sh_gwT[d_local][rs * 16]);
-            dvh = wmma_bf16(dglf, dwhf, dvh);
-            dvm = wmma_bf16(dglf, dwmf, dvm);
+            dvh = wmma_bf16(dgl_frag[rs], dwhf, dvh);
+            dvm = wmma_bf16(dgl_frag[rs], dwmf, dvm);
         }
 
         #pragma unroll
