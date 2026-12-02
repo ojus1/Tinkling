@@ -263,6 +263,7 @@ pub const MoeLossKernels = struct {
 
     // loss_optim.hip
     fn_softcap_ce_fused: hipFunction_t,
+    fn_softcap_ce_fused_1024: hipFunction_t,
     fn_softcap_logprobs_fwd: hipFunction_t,
     fn_softcap_logprobs_bwd: hipFunction_t,
     fn_tinker_rl_loss: hipFunction_t,
@@ -375,6 +376,7 @@ pub const MoeLossKernels = struct {
             .msg_blas = msg_blas,
 
             .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
+            .fn_softcap_ce_fused_1024 = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd_1024"),
             .fn_softcap_logprobs_fwd = try hip.moduleGetFunction(mod_loss, "softcap_logprobs_fwd"),
             .fn_softcap_logprobs_bwd = try hip.moduleGetFunction(mod_loss, "softcap_logprobs_bwd"),
             .fn_tinker_rl_loss = try hip.moduleGetFunction(mod_loss, "tinker_rl_loss_fwd_bwd"),
@@ -451,7 +453,7 @@ pub const MoeLossKernels = struct {
             const half_per_expert = rows * (cols / 8);
             try self.hip.launchKernel(
                 self.fn_dequant_nvfp4_vec8,
-                .{ ceilDiv(half_per_expert, 256), @intCast(num_experts), 1 },
+                .{ ceilDiv(half_per_expert, 1024), @intCast(num_experts), 1 },
                 .{ 256, 1, 1 },
                 0,
                 stream,
@@ -501,7 +503,7 @@ pub const MoeLossKernels = struct {
                 @ptrCast(&p_out),
                 @ptrCast(&total_v8_ll),
             };
-            try self.hip.launchKernel(self.fn_dequant_mxfp8_vec8, .{ ceilDiv(total_vec8, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
+            try self.hip.launchKernel(self.fn_dequant_mxfp8_vec8, .{ ceilDiv(total_vec8, 1024), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
             return;
         }
 
@@ -1595,7 +1597,11 @@ pub const MoeLossKernels = struct {
             @ptrCast(&ct_i),   @ptrCast(&v_i),   @ptrCast(&sc),
             @ptrCast(&iws),
         };
-        try self.hip.launchKernel(self.fn_softcap_ce_fused, .{ @intCast(chunk_T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        if (V >= 32768) {
+            try self.hip.launchKernel(self.fn_softcap_ce_fused_1024, .{ @intCast(chunk_T), 1, 1 }, .{ 1024, 1, 1 }, 0, stream, &params);
+        } else {
+            try self.hip.launchKernel(self.fn_softcap_ce_fused, .{ @intCast(chunk_T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
     }
 
     pub fn softcapLogprobsFwd(

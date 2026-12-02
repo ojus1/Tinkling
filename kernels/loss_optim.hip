@@ -82,6 +82,40 @@ __device__ __forceinline__ float block_reduce_max_256(float val, float* sh_warp)
     return res;
 }
 
+__device__ __forceinline__ float block_reduce_sum_1024(float val, float* sh_warp) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    val = warp_reduce_sum_32(val);
+    if (lane == 0) sh_warp[wid] = val;
+    __syncthreads();
+    if (wid == 0) {
+        val = sh_warp[lane];
+        val = warp_reduce_sum_32(val);
+        if (lane == 0) sh_warp[0] = val;
+    }
+    __syncthreads();
+    float res = sh_warp[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ float block_reduce_max_1024(float val, float* sh_warp) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    val = warp_reduce_max_32(val);
+    if (lane == 0) sh_warp[wid] = val;
+    __syncthreads();
+    if (wid == 0) {
+        val = sh_warp[lane];
+        val = warp_reduce_max_32(val);
+        if (lane == 0) sh_warp[0] = val;
+    }
+    __syncthreads();
+    float res = sh_warp[0];
+    __syncthreads();
+    return res;
+}
+
 // ============================================================================
 // 1. Fused Chunked Softcap-30 Cross-Entropy Forward + Backward
 // ============================================================================
@@ -274,6 +308,251 @@ extern "C" __global__ __launch_bounds__(256) void softcap_ce_fused_fwd_bwd(
         }
     } else {
         for (int v = threadIdx.x; v < V; v += blockDim.x) {
+            float x = row_in[v];
+            float z, jac;
+            if (use_cap) {
+                float th = fast_tanh_f32(x * inv_cap);
+                z   = softcap * th;
+                jac = 1.0f - th * th;
+            } else {
+                z   = x;
+                jac = 1.0f;
+            }
+            float p = exp2f((z - lse) * LOG2E_F32);
+            float dz = grad_scale * (p - ((v == tgt) ? 1.0f : 0.0f));
+            row_out[v] = dz * jac;
+        }
+    }
+}
+
+// MALL-Resident 1024-thread Fused Softcap-30 Cross-Entropy for large vocab (V >= 32768):
+// On RX 7900 XTX (96 CUs, 96 MiB MALL, max 32 waves/CU), 1024 threads/block = 32 waves/block
+// forces strictly 1 block/CU (96 concurrent rows x 804 KiB = 77.2 MiB < 96 MiB MALL),
+// so Pass 2 hits the 96 MiB Infinity Cache instead of thrashing GDDR6!
+extern "C" __global__ __launch_bounds__(1024, 1) void softcap_ce_fused_fwd_bwd_1024(
+    const float* __restrict__ logits_raw,
+    const int* __restrict__ targets,
+    const float* __restrict__ weights,
+    float* __restrict__ out_logprobs,
+    float* __restrict__ out_nll,
+    float* __restrict__ d_logits_raw,
+    int chunk_T,
+    int V,
+    float softcap,
+    float inv_weight_sum
+) {
+    const int t = blockIdx.x;
+    if (t >= chunk_T) return;
+
+    const int tgt = targets[t];
+    const float w = weights[t];
+    const float* row_in = logits_raw + (long long)t * V;
+    float* row_out      = d_logits_raw + (long long)t * V;
+    const bool use_cap  = (softcap > 0.0f);
+    const float inv_cap = use_cap ? (1.0f / softcap) : 1.0f;
+    const bool can_vec4 = ((V & 3) == 0) &&
+        ((((unsigned long long)row_in | (unsigned long long)row_out) & 15ULL) == 0ULL);
+
+    __shared__ float sh_warp[32];
+
+    if (tgt < 0 || tgt >= V) {
+        if (threadIdx.x == 0) {
+            out_logprobs[t] = 0.0f;
+            out_nll[t] = 0.0f;
+        }
+        if (can_vec4) {
+            const int V4 = V >> 2;
+            f32x4* out4 = reinterpret_cast<f32x4*>(row_out);
+            f32x4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int v4 = threadIdx.x; v4 < V4; v4 += 1024) {
+                out4[v4] = z4;
+            }
+        } else {
+            for (int v = threadIdx.x; v < V; v += 1024) {
+                row_out[v] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const float x_tgt = (threadIdx.x == 0) ? row_in[tgt] : 0.0f;
+
+    const float neg2_log2e_inv_cap = -2.8853900817779268147f * inv_cap;
+    float lse;
+    if (use_cap && softcap <= 40.0f) {
+        const float cap_log2e = softcap * LOG2E_F32;
+        float local_s0 = 0.0f;
+        float local_s1 = 0.0f;
+        if (can_vec4) {
+            const int V4 = V >> 2;
+            const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
+            int v4 = threadIdx.x;
+            for (; v4 + 1024 < V4; v4 += 2048) {
+                f32x4 xa = in4[v4];
+                f32x4 xb = in4[v4 + 1024];
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xa[0], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xa[1], neg2_log2e_inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xa[2], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xa[3], neg2_log2e_inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xb[0], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xb[1], neg2_log2e_inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xb[2], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xb[3], neg2_log2e_inv_cap));
+            }
+            if (v4 < V4) {
+                f32x4 xv = in4[v4];
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[0], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[1], neg2_log2e_inv_cap));
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[2], neg2_log2e_inv_cap));
+                local_s1 += exp2f(cap_log2e * fast_tanh_scaled_f32(xv[3], neg2_log2e_inv_cap));
+            }
+        } else {
+            for (int v = threadIdx.x; v < V; v += 1024) {
+                local_s0 += exp2f(cap_log2e * fast_tanh_scaled_f32(row_in[v], neg2_log2e_inv_cap));
+            }
+        }
+        const float global_s = block_reduce_sum_1024(local_s0 + local_s1, sh_warp);
+        lse = logf(global_s);
+    } else {
+        float local_m = -3.402823466e+38f;
+        float local_s = 0.0f;
+        if (can_vec4) {
+            const int V4 = V >> 2;
+            const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
+            for (int v4 = threadIdx.x; v4 < V4; v4 += 1024) {
+                f32x4 xv = in4[v4];
+                float z0 = use_cap ? (softcap * fast_tanh_f32(xv[0] * inv_cap)) : xv[0];
+                float z1 = use_cap ? (softcap * fast_tanh_f32(xv[1] * inv_cap)) : xv[1];
+                float z2 = use_cap ? (softcap * fast_tanh_f32(xv[2] * inv_cap)) : xv[2];
+                float z3 = use_cap ? (softcap * fast_tanh_f32(xv[3] * inv_cap)) : xv[3];
+                float m4 = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+                if (m4 > local_m) {
+                    local_s *= exp2f((local_m - m4) * LOG2E_F32);
+                    local_m = m4;
+                }
+                local_s += exp2f((z0 - local_m) * LOG2E_F32);
+                local_s += exp2f((z1 - local_m) * LOG2E_F32);
+                local_s += exp2f((z2 - local_m) * LOG2E_F32);
+                local_s += exp2f((z3 - local_m) * LOG2E_F32);
+            }
+        } else {
+            for (int v = threadIdx.x; v < V; v += 1024) {
+                float x = row_in[v];
+                float z = use_cap ? (softcap * fast_tanh_f32(x * inv_cap)) : x;
+                if (z > local_m) {
+                    local_s = local_s * exp2f((local_m - z) * LOG2E_F32) + 1.0f;
+                    local_m = z;
+                } else {
+                    local_s += exp2f((z - local_m) * LOG2E_F32);
+                }
+            }
+        }
+        const float global_m = block_reduce_max_1024(local_m, sh_warp);
+        const float scaled_s = local_s * exp2f((local_m - global_m) * LOG2E_F32);
+        const float global_s = block_reduce_sum_1024(scaled_s, sh_warp);
+        lse = global_m + logf(global_s);
+    }
+
+    if (threadIdx.x == 0) {
+        float z_tgt = use_cap ? (softcap * fast_tanh_f32(x_tgt * inv_cap)) : x_tgt;
+        float lp = z_tgt - lse;
+        out_logprobs[t] = lp;
+        out_nll[t]      = -w * lp;
+    }
+
+    const float grad_scale = w * inv_weight_sum;
+    if (grad_scale == 0.0f) {
+        if (can_vec4) {
+            const int V4 = V >> 2;
+            f32x4* out4 = reinterpret_cast<f32x4*>(row_out);
+            f32x4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int v4 = threadIdx.x; v4 < V4; v4 += 1024) {
+                out4[v4] = z4;
+            }
+        } else {
+            for (int v = threadIdx.x; v < V; v += 1024) {
+                row_out[v] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    if (can_vec4) {
+        const int V4 = V >> 2;
+        const f32x4* in4 = reinterpret_cast<const f32x4*>(row_in);
+        f32x4* out4      = reinterpret_cast<f32x4*>(row_out);
+        if (use_cap) {
+            const float cap_log2e = softcap * LOG2E_F32;
+            const float neg_lse_log2 = -lse * LOG2E_F32;
+            int v4 = threadIdx.x;
+            for (; v4 + 1024 < V4; v4 += 2048) {
+                const int vba = v4 << 2;
+                const int vbb = (v4 + 1024) << 2;
+                f32x4 xa = in4[v4];
+                f32x4 xb = in4[v4 + 1024];
+
+                float tha0 = fast_tanh_scaled_f32(xa[0], neg2_log2e_inv_cap);
+                float tha1 = fast_tanh_scaled_f32(xa[1], neg2_log2e_inv_cap);
+                float tha2 = fast_tanh_scaled_f32(xa[2], neg2_log2e_inv_cap);
+                float tha3 = fast_tanh_scaled_f32(xa[3], neg2_log2e_inv_cap);
+                float pa0 = exp2f(fmaf(cap_log2e, tha0, neg_lse_log2));
+                float pa1 = exp2f(fmaf(cap_log2e, tha1, neg_lse_log2));
+                float pa2 = exp2f(fmaf(cap_log2e, tha2, neg_lse_log2));
+                float pa3 = exp2f(fmaf(cap_log2e, tha3, neg_lse_log2));
+                f32x4 ova;
+                ova[0] = grad_scale * (pa0 - ((vba     == tgt) ? 1.0f : 0.0f)) * (1.0f - tha0 * tha0);
+                ova[1] = grad_scale * (pa1 - ((vba + 1 == tgt) ? 1.0f : 0.0f)) * (1.0f - tha1 * tha1);
+                ova[2] = grad_scale * (pa2 - ((vba + 2 == tgt) ? 1.0f : 0.0f)) * (1.0f - tha2 * tha2);
+                ova[3] = grad_scale * (pa3 - ((vba + 3 == tgt) ? 1.0f : 0.0f)) * (1.0f - tha3 * tha3);
+                out4[v4] = ova;
+
+                float thb0 = fast_tanh_scaled_f32(xb[0], neg2_log2e_inv_cap);
+                float thb1 = fast_tanh_scaled_f32(xb[1], neg2_log2e_inv_cap);
+                float thb2 = fast_tanh_scaled_f32(xb[2], neg2_log2e_inv_cap);
+                float thb3 = fast_tanh_scaled_f32(xb[3], neg2_log2e_inv_cap);
+                float pb0 = exp2f(fmaf(cap_log2e, thb0, neg_lse_log2));
+                float pb1 = exp2f(fmaf(cap_log2e, thb1, neg_lse_log2));
+                float pb2 = exp2f(fmaf(cap_log2e, thb2, neg_lse_log2));
+                float pb3 = exp2f(fmaf(cap_log2e, thb3, neg_lse_log2));
+                f32x4 ovb;
+                ovb[0] = grad_scale * (pb0 - ((vbb     == tgt) ? 1.0f : 0.0f)) * (1.0f - thb0 * thb0);
+                ovb[1] = grad_scale * (pb1 - ((vbb + 1 == tgt) ? 1.0f : 0.0f)) * (1.0f - thb1 * thb1);
+                ovb[2] = grad_scale * (pb2 - ((vbb + 2 == tgt) ? 1.0f : 0.0f)) * (1.0f - thb2 * thb2);
+                ovb[3] = grad_scale * (pb3 - ((vbb + 3 == tgt) ? 1.0f : 0.0f)) * (1.0f - thb3 * thb3);
+                out4[v4 + 1024] = ovb;
+            }
+            if (v4 < V4) {
+                const int vb = v4 << 2;
+                f32x4 xv = in4[v4];
+                float th0 = fast_tanh_scaled_f32(xv[0], neg2_log2e_inv_cap);
+                float th1 = fast_tanh_scaled_f32(xv[1], neg2_log2e_inv_cap);
+                float th2 = fast_tanh_scaled_f32(xv[2], neg2_log2e_inv_cap);
+                float th3 = fast_tanh_scaled_f32(xv[3], neg2_log2e_inv_cap);
+                float p0 = exp2f(fmaf(cap_log2e, th0, neg_lse_log2));
+                float p1 = exp2f(fmaf(cap_log2e, th1, neg_lse_log2));
+                float p2 = exp2f(fmaf(cap_log2e, th2, neg_lse_log2));
+                float p3 = exp2f(fmaf(cap_log2e, th3, neg_lse_log2));
+                f32x4 ov;
+                ov[0] = grad_scale * (p0 - ((vb     == tgt) ? 1.0f : 0.0f)) * (1.0f - th0 * th0);
+                ov[1] = grad_scale * (p1 - ((vb + 1 == tgt) ? 1.0f : 0.0f)) * (1.0f - th1 * th1);
+                ov[2] = grad_scale * (p2 - ((vb + 2 == tgt) ? 1.0f : 0.0f)) * (1.0f - th2 * th2);
+                ov[3] = grad_scale * (p3 - ((vb + 3 == tgt) ? 1.0f : 0.0f)) * (1.0f - th3 * th3);
+                out4[v4] = ov;
+            }
+        } else {
+            for (int v4 = threadIdx.x; v4 < V4; v4 += 1024) {
+                const int vb = v4 << 2;
+                f32x4 xv = in4[v4];
+                f32x4 ov;
+                ov[0] = grad_scale * (exp2f((xv[0] - lse) * LOG2E_F32) - ((vb     == tgt) ? 1.0f : 0.0f));
+                ov[1] = grad_scale * (exp2f((xv[1] - lse) * LOG2E_F32) - ((vb + 1 == tgt) ? 1.0f : 0.0f));
+                ov[2] = grad_scale * (exp2f((xv[2] - lse) * LOG2E_F32) - ((vb + 2 == tgt) ? 1.0f : 0.0f));
+                ov[3] = grad_scale * (exp2f((xv[3] - lse) * LOG2E_F32) - ((vb + 3 == tgt) ? 1.0f : 0.0f));
+                out4[v4] = ov;
+            }
+        }
+    } else {
+        for (int v = threadIdx.x; v < V; v += 1024) {
             float x = row_in[v];
             float z, jac;
             if (use_cap) {

@@ -38,7 +38,11 @@ __device__ __forceinline__ unsigned int pack_bf16x2(float f0, float f1) {
 }
 
 __device__ __forceinline__ unsigned int pack_bf16x2_fast(float f0, float f1) {
-    return (unsigned int)f32_to_bf16_fast(f0) | ((unsigned int)f32_to_bf16_fast(f1) << 16);
+    unsigned int u0 = __float_as_uint(f0);
+    unsigned int u1 = __float_as_uint(f1);
+    u0 += 0x7FFFu + ((u0 >> 16) & 1u);
+    u1 += 0x7FFFu + ((u1 >> 16) & 1u);
+    return (u0 >> 16) | (u1 & 0xFFFF0000u);
 }
 
 // Native RDNA3 (gfx1100) hardware fire-and-forget FP32 global atomic add (eliminates CAS loop)
@@ -178,9 +182,9 @@ extern "C" __global__ void dequant_nvfp4_to_bf16(
     }
 }
 
-// Vectorized 128-bit NVFP4 -> BF16 (2 threads per 16-elem block: 100% coalesced u32 reads +
-// 100% contiguous 512B/wave u32x4 stores, LDS E2M1 LUT, block-hoisted o_scale, zero per-thread divs)
-// Grid: (ceilDiv(rows * (cols / 8), 256), num_experts, 1), Block: (256, 1, 1)
+// Vectorized 128-bit NVFP4 -> BF16 (4x-unrolled MLP, 1-cycle LDS s_f8_scaled[256] + s_e2m1[16] LUTs,
+// 4x fewer block launches & barriers, 100% coalesced u32 reads + 512B/wave u32x4 stores)
+// Grid: (ceilDiv(rows * (cols / 8), 1024), num_experts, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256) void dequant_nvfp4_to_bf16_vec8(
     const unsigned char* __restrict__ packed,
     const unsigned char* __restrict__ block_scales,
@@ -195,38 +199,86 @@ extern "C" __global__ __launch_bounds__(256) void dequant_nvfp4_to_bf16_vec8(
     if (e >= num_experts) return;
 
     __shared__ float s_e2m1[16];
-    __shared__ float s_o_scale;
+    __shared__ float s_f8_scaled[256];
+    const float o_scale = (expert_amax != nullptr) ? (expert_amax[e] / outer_scale_denominator) : 1.0f;
     if (threadIdx.x < 16) {
         s_e2m1[threadIdx.x] = e2m1_to_f32_fast(threadIdx.x);
     }
-    if (threadIdx.x == 0) {
-        s_o_scale = (expert_amax != nullptr) ? (expert_amax[e] / outer_scale_denominator) : 1.0f;
-    }
+    s_f8_scaled[threadIdx.x] = f8_e4m3fn_to_f32_fast(threadIdx.x) * o_scale;
     __syncthreads();
 
     const long long blocks_per_expert = (long long)rows * (long long)(cols >> 4);
     const long long half_per_expert   = blocks_per_expert << 1;
-    const long long half_idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
-    if (half_idx >= half_per_expert) return;
+    const long long base_blk_e        = (long long)e * blocks_per_expert;
+    const long long base_half_e       = (long long)e * half_per_expert;
+    const long long block_half_base   = (long long)blockIdx.x * 1024LL;
 
-    const long long blk_global  = (long long)e * blocks_per_expert + (half_idx >> 1);
-    const long long half_global = (long long)e * half_per_expert + half_idx;
+    const unsigned int* pk_base = reinterpret_cast<const unsigned int*>(packed) + base_half_e;
+    const unsigned char* sc_base = block_scales + base_blk_e;
+    u32x4* dst4 = reinterpret_cast<u32x4*>(out_bf16) + base_half_e;
 
-    const float b_scale = f8_e4m3fn_to_f32_fast((unsigned int)block_scales[blk_global]);
-    const float scale   = b_scale * s_o_scale;
+    if (block_half_base + 1024LL <= half_per_expert) {
+        const long long h0 = block_half_base + (long long)threadIdx.x;
+        const long long h1 = h0 + 256LL;
+        const long long h2 = h0 + 512LL;
+        const long long h3 = h0 + 768LL;
 
-    const unsigned int pk = reinterpret_cast<const unsigned int*>(packed)[half_global];
+        const unsigned int pk0 = pk_base[h0];
+        const unsigned int pk1 = pk_base[h1];
+        const unsigned int pk2 = pk_base[h2];
+        const unsigned int pk3 = pk_base[h3];
+        const unsigned char sc0 = sc_base[h0 >> 1];
+        const unsigned char sc1 = sc_base[h1 >> 1];
+        const unsigned char sc2 = sc_base[h2 >> 1];
+        const unsigned char sc3 = sc_base[h3 >> 1];
 
-    u32x4 out4;
-    out4[0] = pack_bf16x2_fast(s_e2m1[ pk        & 0xFu] * scale,
-                               s_e2m1[(pk >>  4) & 0xFu] * scale);
-    out4[1] = pack_bf16x2_fast(s_e2m1[(pk >>  8) & 0xFu] * scale,
-                               s_e2m1[(pk >> 12) & 0xFu] * scale);
-    out4[2] = pack_bf16x2_fast(s_e2m1[(pk >> 16) & 0xFu] * scale,
-                               s_e2m1[(pk >> 20) & 0xFu] * scale);
-    out4[3] = pack_bf16x2_fast(s_e2m1[(pk >> 24) & 0xFu] * scale,
-                               s_e2m1[(pk >> 28) & 0xFu] * scale);
-    reinterpret_cast<u32x4*>(out_bf16)[half_global] = out4;
+        const float s0 = s_f8_scaled[sc0];
+        u32x4 o0;
+        o0[0] = pack_bf16x2_fast(s_e2m1[ pk0        & 0xFu] * s0, s_e2m1[(pk0 >>  4) & 0xFu] * s0);
+        o0[1] = pack_bf16x2_fast(s_e2m1[(pk0 >>  8) & 0xFu] * s0, s_e2m1[(pk0 >> 12) & 0xFu] * s0);
+        o0[2] = pack_bf16x2_fast(s_e2m1[(pk0 >> 16) & 0xFu] * s0, s_e2m1[(pk0 >> 20) & 0xFu] * s0);
+        o0[3] = pack_bf16x2_fast(s_e2m1[(pk0 >> 24) & 0xFu] * s0, s_e2m1[(pk0 >> 28) & 0xFu] * s0);
+        dst4[h0] = o0;
+
+        const float s1 = s_f8_scaled[sc1];
+        u32x4 o1;
+        o1[0] = pack_bf16x2_fast(s_e2m1[ pk1        & 0xFu] * s1, s_e2m1[(pk1 >>  4) & 0xFu] * s1);
+        o1[1] = pack_bf16x2_fast(s_e2m1[(pk1 >>  8) & 0xFu] * s1, s_e2m1[(pk1 >> 12) & 0xFu] * s1);
+        o1[2] = pack_bf16x2_fast(s_e2m1[(pk1 >> 16) & 0xFu] * s1, s_e2m1[(pk1 >> 20) & 0xFu] * s1);
+        o1[3] = pack_bf16x2_fast(s_e2m1[(pk1 >> 24) & 0xFu] * s1, s_e2m1[(pk1 >> 28) & 0xFu] * s1);
+        dst4[h1] = o1;
+
+        const float s2 = s_f8_scaled[sc2];
+        u32x4 o2;
+        o2[0] = pack_bf16x2_fast(s_e2m1[ pk2        & 0xFu] * s2, s_e2m1[(pk2 >>  4) & 0xFu] * s2);
+        o2[1] = pack_bf16x2_fast(s_e2m1[(pk2 >>  8) & 0xFu] * s2, s_e2m1[(pk2 >> 12) & 0xFu] * s2);
+        o2[2] = pack_bf16x2_fast(s_e2m1[(pk2 >> 16) & 0xFu] * s2, s_e2m1[(pk2 >> 20) & 0xFu] * s2);
+        o2[3] = pack_bf16x2_fast(s_e2m1[(pk2 >> 24) & 0xFu] * s2, s_e2m1[(pk2 >> 28) & 0xFu] * s2);
+        dst4[h2] = o2;
+
+        const float s3 = s_f8_scaled[sc3];
+        u32x4 o3;
+        o3[0] = pack_bf16x2_fast(s_e2m1[ pk3        & 0xFu] * s3, s_e2m1[(pk3 >>  4) & 0xFu] * s3);
+        o3[1] = pack_bf16x2_fast(s_e2m1[(pk3 >>  8) & 0xFu] * s3, s_e2m1[(pk3 >> 12) & 0xFu] * s3);
+        o3[2] = pack_bf16x2_fast(s_e2m1[(pk3 >> 16) & 0xFu] * s3, s_e2m1[(pk3 >> 20) & 0xFu] * s3);
+        o3[3] = pack_bf16x2_fast(s_e2m1[(pk3 >> 24) & 0xFu] * s3, s_e2m1[(pk3 >> 28) & 0xFu] * s3);
+        dst4[h3] = o3;
+        return;
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const long long h = block_half_base + (long long)k * 256LL + (long long)threadIdx.x;
+        if (h >= half_per_expert) break;
+        const float scale = s_f8_scaled[sc_base[h >> 1]];
+        const unsigned int pk = pk_base[h];
+        u32x4 out4;
+        out4[0] = pack_bf16x2_fast(s_e2m1[ pk        & 0xFu] * scale, s_e2m1[(pk >>  4) & 0xFu] * scale);
+        out4[1] = pack_bf16x2_fast(s_e2m1[(pk >>  8) & 0xFu] * scale, s_e2m1[(pk >> 12) & 0xFu] * scale);
+        out4[2] = pack_bf16x2_fast(s_e2m1[(pk >> 16) & 0xFu] * scale, s_e2m1[(pk >> 20) & 0xFu] * scale);
+        out4[3] = pack_bf16x2_fast(s_e2m1[(pk >> 24) & 0xFu] * scale, s_e2m1[(pk >> 28) & 0xFu] * scale);
+        dst4[h] = out4;
+    }
 }
 
 // Vectorized 16-elem/thread NVFP4 -> BF16 (1 thread per full [1,16] block: 1 scale load, u32x2 read, 2x u32x4 stores)
@@ -324,32 +376,96 @@ extern "C" __global__ void dequant_mxfp8_to_bf16(
     out_bf16[idx] = f32_to_bf16(w * s);
 }
 
-// Vectorized 128-bit MXFP8 -> BF16 (exact OCP MX [1, 32] scales for cols % 32 == 0,
-// 100% coalesced 256B/wave u32x2 loads + 512B/wave u32x4 stores, branchless BF16 pack)
+// Vectorized 128-bit MXFP8 -> BF16 (4x-unrolled MLP + 1-cycle LDS s_f8[256] LUT,
+// exact OCP MX [1, 32] scales for cols % 32 == 0, 256B/wave u32x2 loads + 512B/wave u32x4 stores)
+// Grid: (ceilDiv(total_vec8, 1024), 1, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256) void dequant_mxfp8_to_bf16_vec8(
     const unsigned char* __restrict__ fp8_weights,
     const unsigned char* __restrict__ ue8m0_scales,
     unsigned short* __restrict__ out_bf16,
     long long total_vec8
 ) {
-    const long long v_idx = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;
-    if (v_idx >= total_vec8) return;
+    __shared__ float s_f8[256];
+    s_f8[threadIdx.x] = f8_e4m3fn_to_f32_fast(threadIdx.x);
+    __syncthreads();
 
-    const float s = ue8m0_to_f32(ue8m0_scales[v_idx >> 2]);
-    const u32x2 pk = reinterpret_cast<const u32x2*>(fp8_weights)[v_idx];
-    const unsigned int w0 = pk[0];
-    const unsigned int w1 = pk[1];
+    const long long block_base = (long long)blockIdx.x * 1024LL;
+    const u32x2* pk_base = reinterpret_cast<const u32x2*>(fp8_weights);
+    u32x4* dst4 = reinterpret_cast<u32x4*>(out_bf16);
 
-    u32x4 out4;
-    out4[0] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w0        & 0xFFu) * s,
-                               f8_e4m3fn_to_f32_fast((w0 >>  8) & 0xFFu) * s);
-    out4[1] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w0 >> 16) & 0xFFu) * s,
-                               f8_e4m3fn_to_f32_fast( w0 >> 24         ) * s);
-    out4[2] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast( w1        & 0xFFu) * s,
-                               f8_e4m3fn_to_f32_fast((w1 >>  8) & 0xFFu) * s);
-    out4[3] = pack_bf16x2_fast(f8_e4m3fn_to_f32_fast((w1 >> 16) & 0xFFu) * s,
-                               f8_e4m3fn_to_f32_fast( w1 >> 24         ) * s);
-    reinterpret_cast<u32x4*>(out_bf16)[v_idx] = out4;
+    if (block_base + 1024LL <= total_vec8) {
+        const long long v0 = block_base + (long long)threadIdx.x;
+        const long long v1 = v0 + 256LL;
+        const long long v2 = v0 + 512LL;
+        const long long v3 = v0 + 768LL;
+
+        const u32x2 p0 = pk_base[v0];
+        const u32x2 p1 = pk_base[v1];
+        const u32x2 p2 = pk_base[v2];
+        const u32x2 p3 = pk_base[v3];
+        const unsigned char u0 = ue8m0_scales[v0 >> 2];
+        const unsigned char u1 = ue8m0_scales[v1 >> 2];
+        const unsigned char u2 = ue8m0_scales[v2 >> 2];
+        const unsigned char u3 = ue8m0_scales[v3 >> 2];
+
+        {
+            const float s = ue8m0_to_f32(u0);
+            const unsigned int w0 = p0[0], w1 = p0[1];
+            u32x4 o;
+            o[0] = pack_bf16x2_fast(s_f8[ w0        & 0xFFu] * s, s_f8[(w0 >>  8) & 0xFFu] * s);
+            o[1] = pack_bf16x2_fast(s_f8[(w0 >> 16) & 0xFFu] * s, s_f8[ w0 >> 24         ] * s);
+            o[2] = pack_bf16x2_fast(s_f8[ w1        & 0xFFu] * s, s_f8[(w1 >>  8) & 0xFFu] * s);
+            o[3] = pack_bf16x2_fast(s_f8[(w1 >> 16) & 0xFFu] * s, s_f8[ w1 >> 24         ] * s);
+            dst4[v0] = o;
+        }
+        {
+            const float s = ue8m0_to_f32(u1);
+            const unsigned int w0 = p1[0], w1 = p1[1];
+            u32x4 o;
+            o[0] = pack_bf16x2_fast(s_f8[ w0        & 0xFFu] * s, s_f8[(w0 >>  8) & 0xFFu] * s);
+            o[1] = pack_bf16x2_fast(s_f8[(w0 >> 16) & 0xFFu] * s, s_f8[ w0 >> 24         ] * s);
+            o[2] = pack_bf16x2_fast(s_f8[ w1        & 0xFFu] * s, s_f8[(w1 >>  8) & 0xFFu] * s);
+            o[3] = pack_bf16x2_fast(s_f8[(w1 >> 16) & 0xFFu] * s, s_f8[ w1 >> 24         ] * s);
+            dst4[v1] = o;
+        }
+        {
+            const float s = ue8m0_to_f32(u2);
+            const unsigned int w0 = p2[0], w1 = p2[1];
+            u32x4 o;
+            o[0] = pack_bf16x2_fast(s_f8[ w0        & 0xFFu] * s, s_f8[(w0 >>  8) & 0xFFu] * s);
+            o[1] = pack_bf16x2_fast(s_f8[(w0 >> 16) & 0xFFu] * s, s_f8[ w0 >> 24         ] * s);
+            o[2] = pack_bf16x2_fast(s_f8[ w1        & 0xFFu] * s, s_f8[(w1 >>  8) & 0xFFu] * s);
+            o[3] = pack_bf16x2_fast(s_f8[(w1 >> 16) & 0xFFu] * s, s_f8[ w1 >> 24         ] * s);
+            dst4[v2] = o;
+        }
+        {
+            const float s = ue8m0_to_f32(u3);
+            const unsigned int w0 = p3[0], w1 = p3[1];
+            u32x4 o;
+            o[0] = pack_bf16x2_fast(s_f8[ w0        & 0xFFu] * s, s_f8[(w0 >>  8) & 0xFFu] * s);
+            o[1] = pack_bf16x2_fast(s_f8[(w0 >> 16) & 0xFFu] * s, s_f8[ w0 >> 24         ] * s);
+            o[2] = pack_bf16x2_fast(s_f8[ w1        & 0xFFu] * s, s_f8[(w1 >>  8) & 0xFFu] * s);
+            o[3] = pack_bf16x2_fast(s_f8[(w1 >> 16) & 0xFFu] * s, s_f8[ w1 >> 24         ] * s);
+            dst4[v3] = o;
+        }
+        return;
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const long long v_idx = block_base + (long long)k * 256LL + (long long)threadIdx.x;
+        if (v_idx >= total_vec8) break;
+        const float s = ue8m0_to_f32(ue8m0_scales[v_idx >> 2]);
+        const u32x2 pk = pk_base[v_idx];
+        const unsigned int w0 = pk[0];
+        const unsigned int w1 = pk[1];
+        u32x4 out4;
+        out4[0] = pack_bf16x2_fast(s_f8[ w0        & 0xFFu] * s, s_f8[(w0 >>  8) & 0xFFu] * s);
+        out4[1] = pack_bf16x2_fast(s_f8[(w0 >> 16) & 0xFFu] * s, s_f8[ w0 >> 24         ] * s);
+        out4[2] = pack_bf16x2_fast(s_f8[ w1        & 0xFFu] * s, s_f8[(w1 >>  8) & 0xFFu] * s);
+        out4[3] = pack_bf16x2_fast(s_f8[(w1 >> 16) & 0xFFu] * s, s_f8[ w1 >> 24         ] * s);
+        dst4[v_idx] = out4;
+    }
 }
 
 // Vectorized 16-elem/thread MXFP8 -> BF16 (exact OCP MX [1, 32] scales for cols % 32 == 0, u32x4 load + 2x u32x4 stores)
