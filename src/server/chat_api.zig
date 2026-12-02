@@ -476,24 +476,26 @@ const LiveSseSink = struct {
         self.anth_block_idx += 1;
     }
 
-    fn ensureAnthMessageStart(self: *LiveSseSink, prompt_tokens: usize, cached_tokens: u32) void {
+    fn appendAnthMessageStart(self: *LiveSseSink, out: *std.ArrayList(u8), prompt_tokens: usize, cached_tokens: u32) void {
         if (self.protocol != .anthropic or self.anth_started) return;
         self.anth_started = true;
-        var out = &self.sse_buf;
-        out.clearRetainingCapacity();
         out.appendSlice(self.allocator, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_inkling\",\"type\":\"message\",\"role\":\"assistant\",\"model\":") catch return;
         appendJsonString(self.allocator, out, self.model_name) catch return;
         var ubuf: [160]u8 = undefined;
         const us = std.fmt.bufPrint(&ubuf, ",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":0}}}}\n\n", .{ prompt_tokens, cached_tokens }) catch return;
         out.appendSlice(self.allocator, us) catch return;
+    }
+
+    fn ensureAnthMessageStart(self: *LiveSseSink, prompt_tokens: usize, cached_tokens: u32) void {
+        if (self.protocol != .anthropic or self.anth_started) return;
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
+        self.appendAnthMessageStart(out, prompt_tokens, cached_tokens);
         self.writeFlush(out.items);
     }
 
     fn emitTextOrThinkDelta(self: *LiveSseSink, is_thinking: bool, chunk: []const u8) void {
         if (chunk.len == 0 or self.failed) return;
-        if (self.protocol == .anthropic and !self.anth_started) {
-            self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
-        }
         var out = &self.sse_buf;
         out.clearRetainingCapacity();
         if (self.protocol == .openai) {
@@ -509,6 +511,9 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n") catch return;
             self.writeFlush(out.items);
         } else {
+            if (!self.anth_started) {
+                self.appendAnthMessageStart(out, self.prompt_tokens_count, self.live_cache_hit);
+            }
             if (!self.anth_block_open) {
                 var bbuf: [160]u8 = undefined;
                 const bs = if (is_thinking)
