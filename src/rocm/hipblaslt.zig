@@ -482,7 +482,7 @@ pub const HipBlasLt = struct {
         var max_ws: u64 = self.workspace_bytes;
         try checkStatus(self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64)), "MatmulPrefSet(MAX_WS)");
 
-        var results: [32]MatmulHeuristicResult = undefined;
+        var results: [96]MatmulHeuristicResult = undefined;
         var returned_count: c_int = 0;
         try checkStatus(
             self.hipblasLtMatmulAlgoGetHeuristic(
@@ -504,7 +504,7 @@ pub const HipBlasLt = struct {
         }
 
         const n_ret: usize = @min(@as(usize, @intCast(returned_count)), results.len);
-        var valid_indices: [32]usize = undefined;
+        var valid_indices: [96]usize = undefined;
         var n_valid: usize = 0;
         for (0..n_ret) |i| {
             if (results[i].state == HIPBLAS_STATUS_SUCCESS and results[i].workspace_size <= self.workspace_bytes) {
@@ -514,7 +514,7 @@ pub const HipBlasLt = struct {
         }
         var best_idx: usize = if (n_valid > 0) valid_indices[0] else 0;
 
-        // Targeted top-24 heuristic autotuning strictly for large warmed training GEMMs
+        // Targeted heuristic autotuning strictly for large warmed training GEMMs
         // (Chunked CE-30 m=1024, V=201024 and MoE-128 Chunk-16 m=768..4096).
         // Never runs on small prefill/decode shapes (m < 256) or full-sequence attention
         // projections (m > 4096) to avoid first-call autotune stalls on un-warmed shapes.
@@ -532,8 +532,9 @@ pub const HipBlasLt = struct {
             self.ev_stop != null;
 
         if (can_autotune) {
-            const max_candidates: usize = @min(n_valid, 24);
-            const n_bench_iters: usize = if (work >= 10_000_000_000) 1 else 2;
+            const candidate_cap: usize = if (work >= 50_000_000_000) 48 else 96;
+            const max_candidates: usize = @min(n_valid, candidate_cap);
+            const n_bench_iters: usize = if (work >= 50_000_000_000) 1 else if (work >= 10_000_000_000) 2 else 3;
             var best_ms: f32 = std.math.inf(f32);
             var alpha_v: f32 = alpha;
             var beta_v: f32 = 0.0;

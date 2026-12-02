@@ -1633,6 +1633,7 @@ extern "C" __global__ __launch_bounds__(256) void moe_decode_w2_reduce_t1(
     __shared__ int s_idx[16];
     __shared__ float s_w[16];
     __shared__ float s_e2m1[16];
+    __shared__ long long s_blk_base[16];
     // 9216 BF16 = 18 KiB LDS: fits all K_top=8 x I=1152 rows in one load & 3 blocks/CU (288/96 CUs exact!)
     __shared__ __align__(16) unsigned short s_act[9216];
 
@@ -1642,6 +1643,7 @@ extern "C" __global__ __launch_bounds__(256) void moe_decode_w2_reduce_t1(
     if (threadIdx.x < K_top) {
         const int e = topk_indices[threadIdx.x];
         s_idx[threadIdx.x] = e;
+        s_blk_base[threadIdx.x] = (long long)e * (long long)D * (long long)(I >> 4);
         float w_eff = topk_weights[threadIdx.x];
         if (expert_format == 1 && w2_amax != nullptr) {
             w_eff *= (w2_amax[e] / outer_scale_denominator);
@@ -1661,24 +1663,68 @@ extern "C" __global__ __launch_bounds__(256) void moe_decode_w2_reduce_t1(
         __syncthreads();
 
         if (d < D) {
-            for (int k = 0; k < K_top; ++k) {
-                const unsigned short* s_row_act = s_act + k * I;
-                const int e = s_idx[k];
-                const long long row_global = (long long)e * D + d;
-                float val_lane = 0.0f;
-                if (expert_format == 0) {
-                    const unsigned short* w_all = reinterpret_cast<const unsigned short*>(w2_data);
-                    val_lane = dot_bf16_row_lane32(s_row_act, w_all + row_global * I, I, lane);
-                } else if (expert_format == 1) {
-                    const long long half_i = (long long)(I >> 1);
-                    const long long blk_i  = (long long)(I >> 4);
-                    val_lane = dot_nvfp4_row_lane32(s_row_act, s_e2m1, w2_data + row_global * half_i, w2_scales + row_global * blk_i, I, lane);
-                } else {
-                    const int scale_cols = (I + 31) >> 5;
-                    const unsigned char* s_row = w2_scales + row_global * scale_cols;
-                    val_lane = dot_mxfp8_row_lane32(s_row_act, w2_data + row_global * I, s_row, I, lane);
+            if (expert_format == 1 && I >= 512 && (I & 15) == 0 && ((((unsigned long long)w2_data) & 7ULL) == 0ULL)) {
+                // Flattened (k, b) NVFP4 loop: eliminates per-expert tail divergence (e.g. 8*72=576 -> 18 full warps vs 24)
+                const int n_blocks = I >> 4;
+                const int total_blocks = K_top * n_blocks;
+                const u32x2* w2_pk = reinterpret_cast<const u32x2*>(w2_data);
+                const u32x4* x4 = reinterpret_cast<const u32x4*>(s_act);
+                const long long d_off = (long long)d * (long long)n_blocks;
+                int k = 0;
+                int b = lane;
+                for (int idx = lane; idx < total_blocks; idx += 32) {
+                    const long long blk_off = s_blk_base[k] + d_off + b;
+                    const u32x2 pk = w2_pk[blk_off];
+                    const float scale = f8_e4m3fn_to_f32_fast((unsigned int)w2_scales[blk_off]) * s_w[k];
+                    const u32x4 xlo = x4[idx << 1];
+                    const u32x4 xhi = x4[(idx << 1) | 1];
+                    const unsigned int w0 = pk[0];
+                    const unsigned int w1 = pk[1];
+                    float d0 = 0.0f;
+                    float d1 = 0.0f;
+                    d0 = fmaf(bf16_lo_to_f32(xlo[0]), s_e2m1[ w0        & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xlo[0]), s_e2m1[(w0 >>  4) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xlo[1]), s_e2m1[(w0 >>  8) & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xlo[1]), s_e2m1[(w0 >> 12) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xlo[2]), s_e2m1[(w0 >> 16) & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xlo[2]), s_e2m1[(w0 >> 20) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xlo[3]), s_e2m1[(w0 >> 24) & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xlo[3]), s_e2m1[(w0 >> 28) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xhi[0]), s_e2m1[ w1        & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xhi[0]), s_e2m1[(w1 >>  4) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xhi[1]), s_e2m1[(w1 >>  8) & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xhi[1]), s_e2m1[(w1 >> 12) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xhi[2]), s_e2m1[(w1 >> 16) & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xhi[2]), s_e2m1[(w1 >> 20) & 0xFu], d1);
+                    d0 = fmaf(bf16_lo_to_f32(xhi[3]), s_e2m1[(w1 >> 24) & 0xFu], d0);
+                    d1 = fmaf(bf16_hi_to_f32(xhi[3]), s_e2m1[(w1 >> 28) & 0xFu], d1);
+                    total_lane = fmaf(d0 + d1, scale, total_lane);
+                    b += 32;
+                    if (b >= n_blocks) {
+                        b -= n_blocks;
+                        ++k;
+                    }
                 }
-                total_lane = fmaf(s_w[k], val_lane, total_lane);
+            } else {
+                for (int k = 0; k < K_top; ++k) {
+                    const unsigned short* s_row_act = s_act + k * I;
+                    const int e = s_idx[k];
+                    const long long row_global = (long long)e * D + d;
+                    float val_lane = 0.0f;
+                    if (expert_format == 0) {
+                        const unsigned short* w_all = reinterpret_cast<const unsigned short*>(w2_data);
+                        val_lane = dot_bf16_row_lane32(s_row_act, w_all + row_global * I, I, lane);
+                    } else if (expert_format == 1) {
+                        const long long half_i = (long long)(I >> 1);
+                        const long long blk_i  = (long long)(I >> 4);
+                        val_lane = dot_nvfp4_row_lane32(s_row_act, s_e2m1, w2_data + row_global * half_i, w2_scales + row_global * blk_i, I, lane);
+                    } else {
+                        const int scale_cols = (I + 31) >> 5;
+                        const unsigned char* s_row = w2_scales + row_global * scale_cols;
+                        val_lane = dot_mxfp8_row_lane32(s_row_act, w2_data + row_global * I, s_row, I, lane);
+                    }
+                    total_lane = fmaf(s_w[k], val_lane, total_lane);
+                }
             }
         }
     } else {
