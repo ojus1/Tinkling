@@ -1958,6 +1958,7 @@ const HelperKernels = struct {
         offsets: ?*anyopaque,
         sorted_toks: ?*anyopaque,
         sorted_w: ?*anyopaque,
+        active_experts: ?*anyopaque,
         T: i32,
         K_top: i32,
         E: i32,
@@ -1968,12 +1969,14 @@ const HelperKernels = struct {
         var p_off = offsets;
         var p_st = sorted_toks;
         var p_sw = sorted_w;
+        var p_act = active_experts;
         var a_t = T;
         var a_k = K_top;
         var a_e = E;
         var params = [_]?*anyopaque{
             @ptrCast(&p_ti), @ptrCast(&p_tw), @ptrCast(&p_off), @ptrCast(&p_st),
-            @ptrCast(&p_sw), @ptrCast(&a_t),  @ptrCast(&a_k),   @ptrCast(&a_e),
+            @ptrCast(&p_sw), @ptrCast(&p_act), @ptrCast(&a_t),  @ptrCast(&a_k),
+            @ptrCast(&a_e),
         };
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_build_map, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
@@ -1986,10 +1989,12 @@ const HelperKernels = struct {
         w13_amax: ?*const anyopaque,
         offsets: ?*const anyopaque,
         sorted_toks: ?*const anyopaque,
+        active_experts: ?*const anyopaque,
         act_bf16: ?*anyopaque,
         D: i32,
         I: i32,
         E: i32,
+        max_active: u32,
         expert_format: i32,
         outer_scale_denominator: f32,
         gate_cap: f32,
@@ -2002,21 +2007,23 @@ const HelperKernels = struct {
         var p_wa = w13_amax;
         var p_off = offsets;
         var p_st = sorted_toks;
+        var p_ae = active_experts;
         var p_act = act_bf16;
         var a_d = D;
         var a_i = I;
+        var a_e = E;
         var a_fmt = expert_format;
         var a_osd = outer_scale_denominator;
         var a_gc = gate_cap;
         var a_uc = up_cap;
         var params = [_]?*anyopaque{
-            @ptrCast(&p_x),   @ptrCast(&p_wd),  @ptrCast(&p_ws), @ptrCast(&p_wa),
-            @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_act),
-            @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt),
+            @ptrCast(&p_x),   @ptrCast(&p_wd),  @ptrCast(&p_ws),  @ptrCast(&p_wa),
+            @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_ae),  @ptrCast(&p_act),
+            @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_e),   @ptrCast(&a_fmt),
             @ptrCast(&a_osd), @ptrCast(&a_gc),  @ptrCast(&a_uc),
         };
         const gx: u32 = @intCast(@divTrunc(I + 7, 8));
-        const gy: u32 = @intCast(E);
+        const gy: u32 = max_active;
         const smem: u32 = 4 * @as(u32, @intCast(D)) * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w13_swiglu, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
@@ -2030,10 +2037,12 @@ const HelperKernels = struct {
         offsets: ?*const anyopaque,
         sorted_toks: ?*const anyopaque,
         sorted_w: ?*const anyopaque,
+        active_experts: ?*const anyopaque,
         out_f32: ?*anyopaque,
         D: i32,
         I: i32,
         E: i32,
+        max_active: u32,
         expert_format: i32,
         outer_scale_denominator: f32,
         stream: rocm.hip.hipStream_t,
@@ -2045,18 +2054,21 @@ const HelperKernels = struct {
         var p_off = offsets;
         var p_st = sorted_toks;
         var p_sw = sorted_w;
+        var p_ae = active_experts;
         var p_out = out_f32;
         var a_d = D;
         var a_i = I;
+        var a_e = E;
         var a_fmt = expert_format;
         var a_osd = outer_scale_denominator;
         var params = [_]?*anyopaque{
             @ptrCast(&p_act), @ptrCast(&p_wd),  @ptrCast(&p_ws),  @ptrCast(&p_wa),
-            @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_sw),  @ptrCast(&p_out),
-            @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_fmt), @ptrCast(&a_osd),
+            @ptrCast(&p_off), @ptrCast(&p_st),  @ptrCast(&p_sw),  @ptrCast(&p_ae),
+            @ptrCast(&p_out), @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_e),
+            @ptrCast(&a_fmt), @ptrCast(&a_osd),
         };
         const gx: u32 = @intCast(@divTrunc(D + 7, 8));
-        const gy: u32 = @intCast(E);
+        const gy: u32 = max_active;
         const smem: u32 = 8 * @as(u32, @intCast(I)) * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_w2_scatter, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
@@ -4052,7 +4064,9 @@ pub const Inkling2Engine = struct {
         // Zero host syncs, zero BF16 dequant buffer in VRAM, zero tiny hipBLASLt GEMMs!
         if (T >= 2 and T <= 256 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (D % 16 == 0) and (I % 16 == 0)) {
             const max_m: usize = @as(usize, T) * K_top;
+            const max_active: u32 = @intCast(@min(max_m, E));
             const offsets = try self.arena.alloc((E + 1) * @sizeOf(i32));
+            const active_experts = try self.arena.alloc((E + 1) * @sizeOf(i32));
             const sorted_toks = try self.arena.alloc(max_m * @sizeOf(i32));
             const sorted_w = try self.arena.alloc(max_m * @sizeOf(f32));
             const act_bf16 = try self.arena.alloc(max_m * I * @sizeOf(u16));
@@ -4063,6 +4077,7 @@ pub const Inkling2Engine = struct {
                 offsets,
                 sorted_toks,
                 sorted_w,
+                active_experts,
                 @intCast(T),
                 @intCast(K_top),
                 @intCast(E),
@@ -4082,10 +4097,12 @@ pub const Inkling2Engine = struct {
                 lw.w13_amax,
                 offsets,
                 sorted_toks,
+                active_experts,
                 act_bf16,
                 @intCast(D),
                 @intCast(I),
                 @intCast(E),
+                max_active,
                 fmt_i,
                 2688.0,
                 self.cfg.mlp_gate_softcap,
@@ -4101,10 +4118,12 @@ pub const Inkling2Engine = struct {
                 offsets,
                 sorted_toks,
                 sorted_w,
+                active_experts,
                 out_f32,
                 @intCast(D),
                 @intCast(I),
                 @intCast(E),
+                max_active,
                 fmt_i,
                 2688.0,
                 self.compute_stream,
