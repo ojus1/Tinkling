@@ -197,8 +197,12 @@ const HelperKernels = struct {
     fn_transpose_ht_to_th_bf16: rocm.hip.hipFunction_t,
     fn_loopcd_extrapolate_f32: rocm.hip.hipFunction_t,
     fn_splice_soft_prompt_bf16: rocm.hip.hipFunction_t,
+    // Selective fused T=1 decode MoE functions loaded from `moe.mod_moe_quant` (not owned here)
+    fn_moe_decode_router_topk_t1: rocm.hip.hipFunction_t,
+    fn_moe_decode_w13_swiglu_t1: rocm.hip.hipFunction_t,
+    fn_moe_decode_w2_reduce_t1: rocm.hip.hipFunction_t,
 
-    fn init(hip_ctx: *const rocm.Hip, rtc: *const rocm.HipRtc, allocator: std.mem.Allocator) !HelperKernels {
+    fn init(hip_ctx: *const rocm.Hip, rtc: *const rocm.HipRtc, moe_mod: rocm.hip.hipModule_t, allocator: std.mem.Allocator) !HelperKernels {
         const mod = try rtc.compileAndLoad(hip_ctx, allocator, HELPER_KERNELS_SRC, "inkling2_helpers.hip", &.{});
         errdefer hip_ctx.moduleUnload(mod) catch {};
         return .{
@@ -217,6 +221,9 @@ const HelperKernels = struct {
             .fn_transpose_ht_to_th_bf16 = try hip_ctx.moduleGetFunction(mod, "transpose_ht_to_th_bf16"),
             .fn_loopcd_extrapolate_f32 = try hip_ctx.moduleGetFunction(mod, "loopcd_extrapolate_f32"),
             .fn_splice_soft_prompt_bf16 = try hip_ctx.moduleGetFunction(mod, "splice_soft_prompt_bf16"),
+            .fn_moe_decode_router_topk_t1 = try hip_ctx.moduleGetFunction(moe_mod, "moe_decode_router_topk_t1"),
+            .fn_moe_decode_w13_swiglu_t1 = try hip_ctx.moduleGetFunction(moe_mod, "moe_decode_w13_swiglu_t1"),
+            .fn_moe_decode_w2_reduce_t1 = try hip_ctx.moduleGetFunction(moe_mod, "moe_decode_w2_reduce_t1"),
         };
     }
 
@@ -372,6 +379,112 @@ const HelperKernels = struct {
         var a_k = k_elems;
         var params = [_]?*anyopaque{ @ptrCast(&p_s), @ptrCast(&p_h), @ptrCast(&a_k) };
         try self.hip_ctx.launchKernel(self.fn_splice_soft_prompt_bf16, .{ grid1d(k_elems), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn moeDecodeRouterTopkT1(
+        self: *const HelperKernels,
+        x_bf16: ?*const anyopaque,
+        router_w: ?*const anyopaque,
+        gate_bias: ?*const anyopaque,
+        topk_indices: ?*anyopaque,
+        topk_weights: ?*anyopaque,
+        D: i32,
+        E: i32,
+        K: i32,
+        route_scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_x = x_bf16;
+        var p_rw = router_w;
+        var p_b = gate_bias;
+        var p_idx = topk_indices;
+        var p_w = topk_weights;
+        var a_d = D;
+        var a_e = E;
+        var a_k = K;
+        var a_rs = route_scale;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_rw), @ptrCast(&p_b), @ptrCast(&p_idx), @ptrCast(&p_w),
+            @ptrCast(&a_d), @ptrCast(&a_e),  @ptrCast(&a_k), @ptrCast(&a_rs),
+        };
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_router_topk_t1, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn moeDecodeW13SwigluT1(
+        self: *const HelperKernels,
+        x_bf16: ?*const anyopaque,
+        w13_data: ?*const anyopaque,
+        w13_scales: ?*const anyopaque,
+        w13_amax: ?*const anyopaque,
+        topk_indices: ?*const anyopaque,
+        act_bf16: ?*anyopaque,
+        D: i32,
+        I: i32,
+        K_top: i32,
+        expert_format: i32,
+        outer_scale_denominator: f32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_x = x_bf16;
+        var p_d = w13_data;
+        var p_s = w13_scales;
+        var p_a = w13_amax;
+        var p_idx = topk_indices;
+        var p_act = act_bf16;
+        var a_d = D;
+        var a_i = I;
+        var a_k = K_top;
+        var a_fmt = expert_format;
+        var a_den = outer_scale_denominator;
+        var a_gc = gate_cap;
+        var a_uc = up_cap;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x),   @ptrCast(&p_d),   @ptrCast(&p_s),   @ptrCast(&p_a), @ptrCast(&p_idx),
+            @ptrCast(&p_act), @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_k), @ptrCast(&a_fmt),
+            @ptrCast(&a_den), @ptrCast(&a_gc),  @ptrCast(&a_uc),
+        };
+        const gx: u32 = @intCast((@as(usize, @intCast(I)) + 7) / 8);
+        const gy: u32 = @intCast(K_top);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w13_swiglu_t1, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn moeDecodeW2ReduceT1(
+        self: *const HelperKernels,
+        act_bf16: ?*const anyopaque,
+        w2_data: ?*const anyopaque,
+        w2_scales: ?*const anyopaque,
+        w2_amax: ?*const anyopaque,
+        topk_indices: ?*const anyopaque,
+        topk_weights: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+        D: i32,
+        I: i32,
+        K_top: i32,
+        expert_format: i32,
+        outer_scale_denominator: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_act = act_bf16;
+        var p_d = w2_data;
+        var p_s = w2_scales;
+        var p_a = w2_amax;
+        var p_idx = topk_indices;
+        var p_w = topk_weights;
+        var p_out = out_bf16;
+        var a_d = D;
+        var a_i = I;
+        var a_k = K_top;
+        var a_fmt = expert_format;
+        var a_den = outer_scale_denominator;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_act), @ptrCast(&p_d),   @ptrCast(&p_s), @ptrCast(&p_a), @ptrCast(&p_idx),
+            @ptrCast(&p_w),   @ptrCast(&p_out), @ptrCast(&a_d), @ptrCast(&a_i), @ptrCast(&a_k),
+            @ptrCast(&a_fmt), @ptrCast(&a_den),
+        };
+        const gx: u32 = @intCast((@as(usize, @intCast(D)) + 7) / 8);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 };
 
@@ -894,7 +1007,7 @@ pub const Inkling2Engine = struct {
         var moe = try kernels_moe.MoeLossKernels.init(&hip_ctx, &hiprtc, allocator);
         errdefer moe.deinit();
 
-        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, allocator);
+        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, moe.mod_moe_quant, allocator);
         errdefer helpers.deinit();
 
         var weights = try ModelWeights.initSynthetic(allocator, &hip_ctx, cfg, 0x1337_C0DE);
@@ -995,7 +1108,7 @@ pub const Inkling2Engine = struct {
         var moe = try kernels_moe.MoeLossKernels.init(&hip_ctx, &hiprtc, allocator);
         errdefer moe.deinit();
 
-        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, allocator);
+        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, moe.mod_moe_quant, allocator);
         errdefer helpers.deinit();
 
         var weights = try ModelWeights.loadFromSafetensors(allocator, &hip_ctx, cfg, &col);
@@ -1468,6 +1581,67 @@ pub const Inkling2Engine = struct {
         const I: usize = self.cfg.intermediate_size;
         const E: usize = self.cfg.n_routed_experts;
         const K_top: usize = self.cfg.num_experts_per_tok;
+
+        // Selective K_top-expert fused T=1 decode MoE (BF16/NVFP4/MXFP8) with ZERO host syncs
+        const fmt_aligned = (lw.expert_format != .nvfp4) or ((D % 16 == 0) and (I % 16 == 0));
+        if (T == 1 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and fmt_aligned) {
+            const topk_idx = try self.arena.alloc(K_top * @sizeOf(i32));
+            const topk_w = try self.arena.alloc(K_top * @sizeOf(f32));
+            const act_bf16 = try self.arena.alloc(K_top * I * @sizeOf(u16));
+
+            try self.helpers.moeDecodeRouterTopkT1(
+                x_bf16,
+                lw.router_w,
+                lw.router_bias_f32,
+                topk_idx,
+                topk_w,
+                @intCast(D),
+                @intCast(E),
+                @intCast(K_top),
+                self.cfg.route_scale,
+                self.compute_stream,
+            );
+
+            const fmt_i: i32 = switch (lw.expert_format) {
+                .bf16 => 0,
+                .nvfp4 => 1,
+                .mxfp8 => 2,
+            };
+
+            try self.helpers.moeDecodeW13SwigluT1(
+                x_bf16,
+                lw.w13_data,
+                lw.w13_scales,
+                lw.w13_amax,
+                topk_idx,
+                act_bf16,
+                @intCast(D),
+                @intCast(I),
+                @intCast(K_top),
+                fmt_i,
+                2688.0,
+                self.cfg.mlp_gate_softcap,
+                self.cfg.mlp_up_softcap,
+                self.compute_stream,
+            );
+
+            try self.helpers.moeDecodeW2ReduceT1(
+                act_bf16,
+                lw.w2_data,
+                lw.w2_scales,
+                lw.w2_amax,
+                topk_idx,
+                topk_w,
+                out_bf16,
+                @intCast(D),
+                @intCast(I),
+                @intCast(K_top),
+                fmt_i,
+                2688.0,
+                self.compute_stream,
+            );
+            return;
+        }
 
         // Router logits: X[T, D] @ router_w^T[D, E] -> FP32 [T, E]
         const router_logits = try self.arena.alloc(@as(usize, T) * E * @sizeOf(f32));
