@@ -468,18 +468,24 @@ extern "C" __global__ __launch_bounds__(256) void dspark_res_add_rmsnorm_bf16(
 
 // ----------------------------------------------------------------------------
 // 7. dspark_prepare_block_embed: row 0 = anchor_embed, rows 1..B-1 = mask_embed
-//    Also optionally zeros rnn_state_a[0..R-1] to avoid a separate memset inside HIP Graph.
+//    Also optionally zeros rnn_state_a[0..R-1] and copies anchor_tok into draft_toks[0]
+//    so proposeBlock needs only 1 single pinned H2D upload before HIP Graph replay.
 // ----------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256) void dspark_prepare_block_embed(
     const u16* __restrict__ anchor_embed,
     const u16* __restrict__ mask_embed,
     u16* __restrict__ out,
     u16* __restrict__ rnn_state_zero,
+    const u32* __restrict__ anchor_tok_ptr,
+    u32* __restrict__ draft_toks_out,
     u32 B,
     u32 D,
     u32 R
 ) {
     const u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0u && anchor_tok_ptr != nullptr && draft_toks_out != nullptr) {
+        draft_toks_out[0] = anchor_tok_ptr[0];
+    }
     if (rnn_state_zero != nullptr && idx < R) {
         rnn_state_zero[idx] = 0u;
     }
@@ -833,7 +839,21 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_gemm_bf16_to_f32
     } while (0)
 
     u32 k = lane;
-    if (M == 4u) {
+    if (M == 3u) {
+        for (; k + 32u < K4; k += 64u) {
+            const u32x4 w0a = w0_ptr[k];
+            const u32x4 w1a = w1_ptr[k];
+            const u32x4 w0b = w0_ptr[k + 32u];
+            const u32x4 w1b = w1_ptr[k + 32u];
+            DSPARK_SMALLM_STEP_UNROLL(3u, k, w0a, w1a);
+            DSPARK_SMALLM_STEP_UNROLL(3u, k + 32u, w0b, w1b);
+        }
+        if (k < K4) {
+            const u32x4 w0a = w0_ptr[k];
+            const u32x4 w1a = w1_ptr[k];
+            DSPARK_SMALLM_STEP_UNROLL(3u, k, w0a, w1a);
+        }
+    } else if (M == 4u) {
         for (; k + 32u < K4; k += 64u) {
             const u32x4 w0a = w0_ptr[k];
             const u32x4 w1a = w1_ptr[k];
@@ -924,6 +944,160 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_gemm_bf16_to_f32
     }
 }
 
+// Dedicated 4-rows/warp, 1-barrier, 4-WG/CU (13.5 KiB LDS) Wave32 BF16->FP32 LM Head for M == 3 (+ fused fold_b)
+// Cuts global X loads, barriers, and LDS reads in half vs 2-rows/warp while keeping 4 u32x4 W loads in flight!
+// Grid: ((N + 31) / 32, 1, 1), Block: (256, 1, 1), Dynamic smem: 3 * K * 2 bytes
+extern "C" __global__ __launch_bounds__(256) void dspark_m3_gemm_bf16_to_f32(
+    const u16* __restrict__ x_bf16,     // [3, K]
+    const u16* __restrict__ w_bf16,     // [N, K]
+    const u16* __restrict__ bias_bf16,  // [N] nullable
+    float* __restrict__ y_f32,          // [3, N]
+    u32 N,
+    u32 K
+) {
+    extern __shared__ __align__(16) u32 smem_raw[];
+    u32x4* sx4 = reinterpret_cast<u32x4*>(smem_raw);
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 K4 = K >> 3;
+
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const u32 total_x4 = 3u * K4;
+    for (u32 idx = tid; idx < total_x4; idx += 256u) {
+        sx4[idx] = x4[idx];
+    }
+    __syncthreads();
+
+    const u32 row0 = blockIdx.x * 32u + wid * 4u;
+    if (row0 >= N) return;
+    const u32 row1 = row0 + 1u;
+    const u32 row2 = row0 + 2u;
+    const u32 row3 = row0 + 3u;
+    const bool has_r1 = (row1 < N);
+    const bool has_r2 = (row2 < N);
+    const bool has_r3 = (row3 < N);
+
+    const u32x4* w0_ptr = reinterpret_cast<const u32x4*>(w_bf16 + (u64)row0 * K);
+    const u32x4* w1_ptr = has_r1 ? reinterpret_cast<const u32x4*>(w_bf16 + (u64)row1 * K) : w0_ptr;
+    const u32x4* w2_ptr = has_r2 ? reinterpret_cast<const u32x4*>(w_bf16 + (u64)row2 * K) : w0_ptr;
+    const u32x4* w3_ptr = has_r3 ? reinterpret_cast<const u32x4*>(w_bf16 + (u64)row3 * K) : w0_ptr;
+
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f;
+    float a30 = 0.0f, a31 = 0.0f, a32 = 0.0f;
+
+    const u32x4* sx0 = sx4;
+    const u32x4* sx1 = sx4 + K4;
+    const u32x4* sx2 = sx4 + 2u * K4;
+
+    for (u32 k = lane; k < K4; k += 32u) {
+        const u32x4 w0 = w0_ptr[k];
+        const u32x4 w1 = w1_ptr[k];
+        const u32x4 w2 = w2_ptr[k];
+        const u32x4 w3 = w3_ptr[k];
+
+        const u32x4 x0 = sx0[k];
+        a00 = dot2_f32_bf16(w0[0], x0[0], a00);
+        a10 = dot2_f32_bf16(w1[0], x0[0], a10);
+        a20 = dot2_f32_bf16(w2[0], x0[0], a20);
+        a30 = dot2_f32_bf16(w3[0], x0[0], a30);
+        a00 = dot2_f32_bf16(w0[1], x0[1], a00);
+        a10 = dot2_f32_bf16(w1[1], x0[1], a10);
+        a20 = dot2_f32_bf16(w2[1], x0[1], a20);
+        a30 = dot2_f32_bf16(w3[1], x0[1], a30);
+        a00 = dot2_f32_bf16(w0[2], x0[2], a00);
+        a10 = dot2_f32_bf16(w1[2], x0[2], a10);
+        a20 = dot2_f32_bf16(w2[2], x0[2], a20);
+        a30 = dot2_f32_bf16(w3[2], x0[2], a30);
+        a00 = dot2_f32_bf16(w0[3], x0[3], a00);
+        a10 = dot2_f32_bf16(w1[3], x0[3], a10);
+        a20 = dot2_f32_bf16(w2[3], x0[3], a20);
+        a30 = dot2_f32_bf16(w3[3], x0[3], a30);
+
+        const u32x4 x1 = sx1[k];
+        a01 = dot2_f32_bf16(w0[0], x1[0], a01);
+        a11 = dot2_f32_bf16(w1[0], x1[0], a11);
+        a21 = dot2_f32_bf16(w2[0], x1[0], a21);
+        a31 = dot2_f32_bf16(w3[0], x1[0], a31);
+        a01 = dot2_f32_bf16(w0[1], x1[1], a01);
+        a11 = dot2_f32_bf16(w1[1], x1[1], a11);
+        a21 = dot2_f32_bf16(w2[1], x1[1], a21);
+        a31 = dot2_f32_bf16(w3[1], x1[1], a31);
+        a01 = dot2_f32_bf16(w0[2], x1[2], a01);
+        a11 = dot2_f32_bf16(w1[2], x1[2], a11);
+        a21 = dot2_f32_bf16(w2[2], x1[2], a21);
+        a31 = dot2_f32_bf16(w3[2], x1[2], a31);
+        a01 = dot2_f32_bf16(w0[3], x1[3], a01);
+        a11 = dot2_f32_bf16(w1[3], x1[3], a11);
+        a21 = dot2_f32_bf16(w2[3], x1[3], a21);
+        a31 = dot2_f32_bf16(w3[3], x1[3], a31);
+
+        const u32x4 x2 = sx2[k];
+        a02 = dot2_f32_bf16(w0[0], x2[0], a02);
+        a12 = dot2_f32_bf16(w1[0], x2[0], a12);
+        a22 = dot2_f32_bf16(w2[0], x2[0], a22);
+        a32 = dot2_f32_bf16(w3[0], x2[0], a32);
+        a02 = dot2_f32_bf16(w0[1], x2[1], a02);
+        a12 = dot2_f32_bf16(w1[1], x2[1], a12);
+        a22 = dot2_f32_bf16(w2[1], x2[1], a22);
+        a32 = dot2_f32_bf16(w3[1], x2[1], a32);
+        a02 = dot2_f32_bf16(w0[2], x2[2], a02);
+        a12 = dot2_f32_bf16(w1[2], x2[2], a12);
+        a22 = dot2_f32_bf16(w2[2], x2[2], a22);
+        a32 = dot2_f32_bf16(w3[2], x2[2], a32);
+        a02 = dot2_f32_bf16(w0[3], x2[3], a02);
+        a12 = dot2_f32_bf16(w1[3], x2[3], a12);
+        a22 = dot2_f32_bf16(w2[3], x2[3], a22);
+        a32 = dot2_f32_bf16(w3[3], x2[3], a32);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a00 += __shfl_xor(a00, off, 32); a10 += __shfl_xor(a10, off, 32);
+        a20 += __shfl_xor(a20, off, 32); a30 += __shfl_xor(a30, off, 32);
+        a01 += __shfl_xor(a01, off, 32); a11 += __shfl_xor(a11, off, 32);
+        a21 += __shfl_xor(a21, off, 32); a31 += __shfl_xor(a31, off, 32);
+        a02 += __shfl_xor(a02, off, 32); a12 += __shfl_xor(a12, off, 32);
+        a22 += __shfl_xor(a22, off, 32); a32 += __shfl_xor(a32, off, 32);
+    }
+
+    if (lane == 0u) {
+        const float b0 = (bias_bf16 != nullptr) ? bf16_to_f32(bias_bf16[row0]) : 0.0f;
+        const float b1 = (bias_bf16 != nullptr && has_r1) ? bf16_to_f32(bias_bf16[row1]) : 0.0f;
+        const float b2 = (bias_bf16 != nullptr && has_r2) ? bf16_to_f32(bias_bf16[row2]) : 0.0f;
+        const float b3 = (bias_bf16 != nullptr && has_r3) ? bf16_to_f32(bias_bf16[row3]) : 0.0f;
+        if (has_r3 && ((N & 3u) == 0u) && ((((u64)y_f32) & 15ULL) == 0ULL)) {
+            f32x4 v0; v0[0] = a00 + b0; v0[1] = a10 + b1; v0[2] = a20 + b2; v0[3] = a30 + b3;
+            f32x4 v1; v1[0] = a01 + b0; v1[1] = a11 + b1; v1[2] = a21 + b2; v1[3] = a31 + b3;
+            f32x4 v2; v2[0] = a02 + b0; v2[1] = a12 + b1; v2[2] = a22 + b2; v2[3] = a32 + b3;
+            *reinterpret_cast<f32x4*>(y_f32 + (u64)0u * N + row0) = v0;
+            *reinterpret_cast<f32x4*>(y_f32 + (u64)1u * N + row0) = v1;
+            *reinterpret_cast<f32x4*>(y_f32 + (u64)2u * N + row0) = v2;
+        } else {
+            y_f32[(u64)0u * N + row0] = a00 + b0;
+            y_f32[(u64)1u * N + row0] = a01 + b0;
+            y_f32[(u64)2u * N + row0] = a02 + b0;
+            if (has_r1) {
+                y_f32[(u64)0u * N + row1] = a10 + b1;
+                y_f32[(u64)1u * N + row1] = a11 + b1;
+                y_f32[(u64)2u * N + row1] = a12 + b1;
+            }
+            if (has_r2) {
+                y_f32[(u64)0u * N + row2] = a20 + b2;
+                y_f32[(u64)1u * N + row2] = a21 + b2;
+                y_f32[(u64)2u * N + row2] = a22 + b2;
+            }
+            if (has_r3) {
+                y_f32[(u64)0u * N + row3] = a30 + b3;
+                y_f32[(u64)1u * N + row3] = a31 + b3;
+                y_f32[(u64)2u * N + row3] = a32 + b3;
+            }
+        }
+    }
+}
+
 // Dynamic-LDS 1-barrier, 2x K-unrolled Wave32 KV-ctx projection for 1 <= M <= 8
 // Grid: ((2 * N_kv + 7) / 8, 1, 1), Block: (256, 1, 1), Dynamic smem: M * K * 2 bytes
 extern "C" __global__ __launch_bounds__(256) void dspark_smallm_kv_ctx_bf16(
@@ -969,23 +1143,66 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_kv_ctx_bf16(
 
     float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
+    #define DSPARK_KVCTX_STEP_UNROLL(M_CNT, WA, WB, K_IDX) do { \
+        _Pragma("unroll") \
+        for (u32 b = 0u; b < (M_CNT); ++b) { \
+            const u32x4 xa = sx4[(u64)b * K4 + (K_IDX)]; \
+            const u32x4 xb = sx4[(u64)b * K4 + (K_IDX) + 32u]; \
+            acc[b] = dot2_f32_bf16((WA)[0], xa[0], acc[b]); \
+            acc[b] = dot2_f32_bf16((WA)[1], xa[1], acc[b]); \
+            acc[b] = dot2_f32_bf16((WA)[2], xa[2], acc[b]); \
+            acc[b] = dot2_f32_bf16((WA)[3], xa[3], acc[b]); \
+            acc[b] = dot2_f32_bf16((WB)[0], xb[0], acc[b]); \
+            acc[b] = dot2_f32_bf16((WB)[1], xb[1], acc[b]); \
+            acc[b] = dot2_f32_bf16((WB)[2], xb[2], acc[b]); \
+            acc[b] = dot2_f32_bf16((WB)[3], xb[3], acc[b]); \
+        } \
+    } while (0)
+
     u32 k = lane;
-    for (; k + 32u < K4; k += 64u) {
-        const u32x4 wa = w_row4[k];
-        const u32x4 wb = w_row4[k + 32u];
-        for (u32 b = 0u; b < M; ++b) {
-            const u32x4 xa = sx4[(u64)b * K4 + k];
-            const u32x4 xb = sx4[(u64)b * K4 + k + 32u];
-            acc[b] = dot2_f32_bf16(wa[0], xa[0], acc[b]);
-            acc[b] = dot2_f32_bf16(wa[1], xa[1], acc[b]);
-            acc[b] = dot2_f32_bf16(wa[2], xa[2], acc[b]);
-            acc[b] = dot2_f32_bf16(wa[3], xa[3], acc[b]);
-            acc[b] = dot2_f32_bf16(wb[0], xb[0], acc[b]);
-            acc[b] = dot2_f32_bf16(wb[1], xb[1], acc[b]);
-            acc[b] = dot2_f32_bf16(wb[2], xb[2], acc[b]);
-            acc[b] = dot2_f32_bf16(wb[3], xb[3], acc[b]);
+    if (M == 1u) {
+        for (; k + 32u < K4; k += 64u) {
+            const u32x4 wa = w_row4[k];
+            const u32x4 wb = w_row4[k + 32u];
+            DSPARK_KVCTX_STEP_UNROLL(1u, wa, wb, k);
+        }
+    } else if (M == 2u) {
+        for (; k + 32u < K4; k += 64u) {
+            const u32x4 wa = w_row4[k];
+            const u32x4 wb = w_row4[k + 32u];
+            DSPARK_KVCTX_STEP_UNROLL(2u, wa, wb, k);
+        }
+    } else if (M == 3u) {
+        for (; k + 32u < K4; k += 64u) {
+            const u32x4 wa = w_row4[k];
+            const u32x4 wb = w_row4[k + 32u];
+            DSPARK_KVCTX_STEP_UNROLL(3u, wa, wb, k);
+        }
+    } else if (M == 4u) {
+        for (; k + 32u < K4; k += 64u) {
+            const u32x4 wa = w_row4[k];
+            const u32x4 wb = w_row4[k + 32u];
+            DSPARK_KVCTX_STEP_UNROLL(4u, wa, wb, k);
+        }
+    } else {
+        for (; k + 32u < K4; k += 64u) {
+            const u32x4 wa = w_row4[k];
+            const u32x4 wb = w_row4[k + 32u];
+            for (u32 b = 0u; b < M; ++b) {
+                const u32x4 xa = sx4[(u64)b * K4 + k];
+                const u32x4 xb = sx4[(u64)b * K4 + k + 32u];
+                acc[b] = dot2_f32_bf16(wa[0], xa[0], acc[b]);
+                acc[b] = dot2_f32_bf16(wa[1], xa[1], acc[b]);
+                acc[b] = dot2_f32_bf16(wa[2], xa[2], acc[b]);
+                acc[b] = dot2_f32_bf16(wa[3], xa[3], acc[b]);
+                acc[b] = dot2_f32_bf16(wb[0], xb[0], acc[b]);
+                acc[b] = dot2_f32_bf16(wb[1], xb[1], acc[b]);
+                acc[b] = dot2_f32_bf16(wb[2], xb[2], acc[b]);
+                acc[b] = dot2_f32_bf16(wb[3], xb[3], acc[b]);
+            }
         }
     }
+    #undef DSPARK_KVCTX_STEP_UNROLL
     if (k < K4) {
         const u32x4 wa = w_row4[k];
         for (u32 b = 0u; b < M; ++b) {
