@@ -126,11 +126,11 @@ extern "C" __global__ void dequant_nvfp4_to_bf16(
 }
 
 // ============================================================================
-// 2. MXFP8 (F8_E4M3FN, block [32, 32], U8 UE8M0 scale) -> BF16
+// 2. MXFP8 (F8_E4M3FN, OCP MX block [1, 32], U8 UE8M0 scale) -> BF16
 // ============================================================================
-// fp8_weights:  [num_experts, rows, cols]                      uint8 (F8_E4M3FN)
-// ue8m0_scales: [num_experts, (rows+31)/32, (cols+31)/32]      uint8 (UE8M0)
-// out_bf16:     [num_experts, rows, cols]                      bf16
+// fp8_weights:  [num_experts, rows, cols]            uint8 (F8_E4M3FN)
+// ue8m0_scales: [num_experts, rows, (cols+31)/32]    uint8 (UE8M0)
+// out_bf16:     [num_experts, rows, cols]            bf16
 extern "C" __global__ void dequant_mxfp8_to_bf16(
     const unsigned char* __restrict__ fp8_weights,
     const unsigned char* __restrict__ ue8m0_scales,
@@ -149,9 +149,8 @@ extern "C" __global__ void dequant_mxfp8_to_bf16(
     const int r = (int)(rem / cols);
     const int c = (int)(rem - (long long)r * cols);
 
-    const int scale_rows = (rows + 31) >> 5;
     const int scale_cols = (cols + 31) >> 5;
-    const long long s_idx = ((long long)e * scale_rows + (r >> 5)) * scale_cols + (c >> 5);
+    const long long s_idx = ((long long)e * rows + r) * scale_cols + (c >> 5);
 
     const float s = ue8m0_to_f32(ue8m0_scales[s_idx]);
     const float w = f8_e4m3fn_to_f32(fp8_weights[idx]);
@@ -876,11 +875,9 @@ extern "C" __global__ void moe_decode_w13_swiglu_t1(
         gate = dot_nvfp4_row_warp32(s_x, w13_data + gate_row * half_d, w13_scales + gate_row * blk_d, o_scale, D, lane);
         up   = dot_nvfp4_row_warp32(s_x, w13_data + up_row * half_d,   w13_scales + up_row * blk_d,   o_scale, D, lane);
     } else {
-        const int scale_rows = (2 * I + 31) >> 5;
         const int scale_cols = (D + 31) >> 5;
-        const long long s_base_e = (long long)e * scale_rows * scale_cols;
-        const unsigned char* s_gate = w13_scales + s_base_e + (long long)(i >> 5) * scale_cols;
-        const unsigned char* s_up   = w13_scales + s_base_e + (long long)((I + i) >> 5) * scale_cols;
+        const unsigned char* s_gate = w13_scales + gate_row * scale_cols;
+        const unsigned char* s_up   = w13_scales + up_row * scale_cols;
         gate = dot_mxfp8_row_warp32(s_x, w13_data + gate_row * D, s_gate, D, lane);
         up   = dot_mxfp8_row_warp32(s_x, w13_data + up_row * D,   s_up,   D, lane);
     }
@@ -944,9 +941,8 @@ extern "C" __global__ void moe_decode_w2_reduce_t1(
                 const long long blk_i  = (long long)(I >> 4);
                 val = dot_nvfp4_row_warp32(s_act, w2_data + row_global * half_i, w2_scales + row_global * blk_i, o_scale, I, lane);
             } else {
-                const int scale_rows = (D + 31) >> 5;
                 const int scale_cols = (I + 31) >> 5;
-                const unsigned char* s_row = w2_scales + ((long long)e * scale_rows + (d >> 5)) * scale_cols;
+                const unsigned char* s_row = w2_scales + row_global * scale_cols;
                 val = dot_mxfp8_row_warp32(s_act, w2_data + row_global * I, s_row, I, lane);
             }
             if (lane == 0) {

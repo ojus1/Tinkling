@@ -248,9 +248,9 @@ pub fn main(init: std.process.Init) !void {
     const nv_amax_bytes = E_CHUNK * @sizeOf(f32);
 
     const mx_w13_bytes = E_CHUNK * (2 * I_MOE) * D;
-    const mx_w13_scale_bytes = E_CHUNK * ((2 * I_MOE) / 32) * (D / 32);
+    const mx_w13_scale_bytes = E_CHUNK * (2 * I_MOE) * ((D + 31) / 32);
     const mx_w2_bytes = E_CHUNK * D * I_MOE;
-    const mx_w2_scale_bytes = E_CHUNK * (D / 32) * (I_MOE / 32);
+    const mx_w2_scale_bytes = E_CHUNK * D * ((I_MOE + 31) / 32);
 
     const w_lm_head_bytes = V_VOCAB * D * @sizeOf(u16);
     const w_attn_res_q_bytes = 4 * D * @sizeOf(f32);

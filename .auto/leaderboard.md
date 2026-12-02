@@ -3,3 +3,5 @@
 | # | Seg | Status | Commit | Score | Delta % | Decode (tok/s) | 64K DecAttn (ms) | 12K Train P=3 (s / tok/s) | VRAM (GiB) | Description |
 |---:|---:|---|---|---:|---:|---:|---:|---:|---:|---|
 | 1 | 0 | **baseline** | `75e8abd` | 98.76 | +0.00% | 2.28 | 122.94 | 20.20s / 608 | 19.79 | initial-baseline |
+| 2 | 0 | **keep** | `300196e` | 890.97 | +802.18% | 446.55 | 3.11 | 16.42s / 748 | 19.79 | swarm-merged-combined |
+| 3 | 0 | **keep** | `300196e` | 1208.96 | +35.69% | 21.92 | 3.12 | 16.48s / 746 | 19.79 | swarm-merged-real-verify |

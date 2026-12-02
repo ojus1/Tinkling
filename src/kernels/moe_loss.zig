@@ -362,7 +362,7 @@ pub const MoeLossKernels = struct {
         try self.hip.launchKernel(self.fn_dequant_nvfp4, .{ ceilDiv(total_blocks, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    /// Dequantize MXFP8 (F8_E4M3FN, [32, 32] block, U8 UE8M0 scale) -> BF16.
+    /// Dequantize MXFP8 (F8_E4M3FN, OCP MX [1, 32] block, U8 UE8M0 scale) -> BF16.
     pub fn dequantMxfp8ToBf16(
         self: *const MoeLossKernels,
         fp8_weights_ptr: ?*const anyopaque,

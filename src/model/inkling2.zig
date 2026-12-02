@@ -1737,7 +1737,7 @@ pub const Inkling2Engine = struct {
                 const dq_w2 = try self.arena.alloc(cur_chunk * D * I * @sizeOf(u16));
                 try self.moe.dequantMxfp8ToBf16(
                     rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D),
-                    rocm.hip.constPtrAdd(lw.w13_scales, e_start * ((2 * I + 31) / 32) * ((D + 31) / 32)),
+                    rocm.hip.constPtrAdd(lw.w13_scales, e_start * (2 * I) * ((D + 31) / 32)),
                     dq_w13,
                     cur_chunk,
                     2 * I,
@@ -1746,7 +1746,7 @@ pub const Inkling2Engine = struct {
                 );
                 try self.moe.dequantMxfp8ToBf16(
                     rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I),
-                    rocm.hip.constPtrAdd(lw.w2_scales, e_start * ((D + 31) / 32) * ((I + 31) / 32)),
+                    rocm.hip.constPtrAdd(lw.w2_scales, e_start * D * ((I + 31) / 32)),
                     dq_w2,
                     cur_chunk,
                     D,
@@ -2343,7 +2343,7 @@ pub const Inkling2Engine = struct {
                 const dq_w2 = try self.arena.alloc(cur_chunk * D * I * @sizeOf(u16));
                 try self.moe.dequantMxfp8ToBf16(
                     rocm.hip.constPtrAdd(lw.w13_data, e_start * 2 * I * D),
-                    rocm.hip.constPtrAdd(lw.w13_scales, e_start * ((2 * I + 31) / 32) * ((D + 31) / 32)),
+                    rocm.hip.constPtrAdd(lw.w13_scales, e_start * (2 * I) * ((D + 31) / 32)),
                     dq_w13,
                     cur_chunk,
                     2 * I,
@@ -2352,7 +2352,7 @@ pub const Inkling2Engine = struct {
                 );
                 try self.moe.dequantMxfp8ToBf16(
                     rocm.hip.constPtrAdd(lw.w2_data, e_start * D * I),
-                    rocm.hip.constPtrAdd(lw.w2_scales, e_start * ((D + 31) / 32) * ((I + 31) / 32)),
+                    rocm.hip.constPtrAdd(lw.w2_scales, e_start * D * ((I + 31) / 32)),
                     dq_w2,
                     cur_chunk,
                     D,

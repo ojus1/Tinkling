@@ -170,7 +170,7 @@ test "NVFP4 dequantize-to-BF16 exactness on RX 7900 XTX" {
 }
 
 // ============================================================================
-// Test 2: MXFP8 (F8_E4M3FN, [32, 32], U8 UE8M0 scale) -> BF16
+// Test 2: MXFP8 (F8_E4M3FN, OCP MX [1, 32], U8 UE8M0 scale) -> BF16
 // ============================================================================
 test "MXFP8 dequantize-to-BF16 exactness on RX 7900 XTX" {
     const allocator = std.testing.allocator;
@@ -191,7 +191,6 @@ test "MXFP8 dequantize-to-BF16 exactness on RX 7900 XTX" {
         const rows = sh[1];
         const cols = sh[2];
         const total = E * rows * cols;
-        const s_rows = (rows + 31) / 32;
         const s_cols = (cols + 31) / 32;
 
         const w_h = try allocator.alloc(u8, total);
@@ -203,7 +202,7 @@ test "MXFP8 dequantize-to-BF16 exactness on RX 7900 XTX" {
             b.* = v;
         }
 
-        const s_h = try allocator.alloc(u8, E * s_rows * s_cols);
+        const s_h = try allocator.alloc(u8, E * rows * s_cols);
         defer allocator.free(s_h);
         for (s_h, 0..) |*s, idx| {
             s.* = switch (idx % 5) {
@@ -234,7 +233,7 @@ test "MXFP8 dequantize-to-BF16 exactness on RX 7900 XTX" {
             for (0..rows) |r| {
                 for (0..cols) |c| {
                     const flat = (e * rows + r) * cols + c;
-                    const s_idx = (e * s_rows + (r / 32)) * s_cols + (c / 32);
+                    const s_idx = (e * rows + r) * s_cols + (c / 32);
                     const expected = f32ToBf16(cpuF8E4m3fnToF32(w_h[flat]) * cpuUe8m0ToF32(s_h[s_idx]));
                     if (out_gpu[flat] != expected) {
                         mismatches += 1;

@@ -71,17 +71,18 @@ if peak_vram >= 22.5:
     print(f"VRAM GUARD FAILED: peak_vram_gib={peak_vram:.3f} >= 22.5", file=sys.stderr)
     sys.exit(1)
 
-# Baseline anchors (RX 7900 XTX initial measured baseline -> combined_score = 100.0)
-BASE_TRAIN_TOK_S = 621.38
-BASE_DECODE_TOK_S = 2.29 if d["mode"] == "real_checkpoint" else 296.70
-BASE_DK_48PASS_MS = 121.536
+# Round-2 Baseline anchors (RX 7900 XTX post-Round-1 merged baseline -> combined_score = 100.0)
+BASE_TRAIN_TOK_S = 746.0
+BASE_DECODE_TOK_S = 21.92 if d["mode"] == "real_checkpoint" else 446.55
+BASE_DK_48PASS_MS = 3.12
 
-r_train = float(t["p3_tok_per_s"]) / BASE_TRAIN_TOK_S
-r_decode = float(d["decode_base_tok_per_s"]) / BASE_DECODE_TOK_S
-r_dk = BASE_DK_48PASS_MS / max(float(d["dk_proj_48pass_ms"]), 1e-6)
+r_train = max(float(t["p3_tok_per_s"]) / BASE_TRAIN_TOK_S, 1e-6)
+r_decode = max(float(d["decode_base_tok_per_s"]) / BASE_DECODE_TOK_S, 1e-6)
+r_dk = max(BASE_DK_48PASS_MS / max(float(d["dk_proj_48pass_ms"]), 1e-6), 1e-6)
 
-# Composite score (higher is better; 100.0 = baseline)
-combined_score = 100.0 * (0.40 * r_train + 0.40 * r_decode + 0.20 * r_dk)
+# Geometric-mean composite score (higher is better; 100.0 = Round-2 baseline)
+# Balanced so both Training (45%) and Decode (45%) carry strong leverage while 64K DecAttn (10%) prevents regression.
+combined_score = 100.0 * (r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)
 
 # RX 7900 XTX Roofline Diagnostics (960 GB/s GDDR6, ~122 TFLOP/s BF16 WMMA)
 # Active weights per T=1 token across 48 passes: ~1.55 GiB (8/128 experts + dense + unembed)

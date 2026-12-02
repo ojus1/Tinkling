@@ -833,6 +833,414 @@ fn runEngineGuard(alloc: std.mem.Allocator) !struct { pass: bool, loss0: f64, lo
     return .{ .pass = ok and det_ok, .loss0 = loss0, .loss2 = loss2, .det_ok = det_ok };
 }
 
+// =============================================================================
+// Guard 7: Selective Fused T=1 Decode MoE (BF16, NVFP4, MXFP8 [1,32]) vs FP64
+//          Directly verifies moe_decode_router_topk_t1 / w13_swiglu_t1 / w2_reduce_t1
+// =============================================================================
+fn cpuE2m1ToF64(nibble: u8) f64 {
+    const mag = nibble & 7;
+    const v: f64 = switch (mag) {
+        0 => 0.0,
+        1 => 0.5,
+        2 => 1.0,
+        3 => 1.5,
+        4 => 2.0,
+        5 => 3.0,
+        6 => 4.0,
+        else => 6.0,
+    };
+    return if ((nibble & 8) != 0) -v else v;
+}
+
+fn cpuF8E4m3fnToF64(b: u8) f64 {
+    const sign: u32 = (@as(u32, b) >> 7) & 1;
+    const exp: u32 = (@as(u32, b) >> 3) & 0xF;
+    const man: u32 = @as(u32, b) & 7;
+    if (exp == 0) {
+        if (man == 0) return if (sign != 0) -0.0 else 0.0;
+        const v: f64 = @as(f64, @floatFromInt(man)) / 512.0;
+        return if (sign != 0) -v else v;
+    }
+    if (exp == 15 and man == 7) return std.math.nan(f64);
+    const bits: u32 = (sign << 31) | ((exp + 120) << 23) | (man << 20);
+    return @as(f64, @as(f32, @bitCast(bits)));
+}
+
+fn cpuUe8m0ToF64(u: u8) f64 {
+    if (u == 255) return std.math.nan(f64);
+    if (u == 0) return @as(f64, @as(f32, @bitCast(@as(u32, 0x00400000))));
+    return @as(f64, @as(f32, @bitCast(@as(u32, u) << 23)));
+}
+
+fn runMoeDecodeT1Guard(
+    alloc: std.mem.Allocator,
+    hip: *const Hip,
+    moe_k: *const MoeLossKernels,
+    stream: rocm.hip.hipStream_t,
+) !struct { pass: bool, bf16_rel: f64, nvfp4_rel: f64, mxfp8_rel: f64 } {
+    const fn_router = try hip.moduleGetFunction(moe_k.mod_moe_quant, "moe_decode_router_topk_t1");
+    const fn_w13 = try hip.moduleGetFunction(moe_k.mod_moe_quant, "moe_decode_w13_swiglu_t1");
+    const fn_w2 = try hip.moduleGetFunction(moe_k.mod_moe_quant, "moe_decode_w2_reduce_t1");
+
+    const D: usize = 256;
+    const I: usize = 128;
+    const E: usize = 16;
+    const K_TOP: usize = 4;
+    const ROUTE_SCALE: f32 = 2.5;
+    const GATE_CAP: f32 = 4.0;
+    const UP_CAP: f32 = 25.0;
+    const OUTER_DENOM: f32 = 2688.0;
+
+    var rng = std.Random.DefaultPrng.init(0xD3C0_DE55);
+    const h_x = try alloc.alloc(u16, D);
+    defer alloc.free(h_x);
+    const h_rw = try alloc.alloc(u16, E * D);
+    defer alloc.free(h_rw);
+    const h_rb = try alloc.alloc(f32, E);
+    defer alloc.free(h_rb);
+    for (h_x) |*v| v.* = f32ToBf16(randVal(&rng, 0.8));
+    for (h_rw) |*v| v.* = f32ToBf16(randVal(&rng, 0.2));
+    for (h_rb, 0..) |*v, ei| v.* = randVal(&rng, 0.3) + @as(f32, @floatFromInt(ei)) * 0.01;
+
+    const d_x = try uploadSlice(hip, u16, h_x);
+    defer hip.free(d_x) catch {};
+    const d_rw = try uploadSlice(hip, u16, h_rw);
+    defer hip.free(d_rw) catch {};
+    const d_rb = try uploadSlice(hip, f32, h_rb);
+    defer hip.free(d_rb) catch {};
+    const d_idx = try hip.malloc(K_TOP * @sizeOf(i32));
+    defer hip.free(d_idx) catch {};
+    const d_w = try hip.malloc(K_TOP * @sizeOf(f32));
+    defer hip.free(d_w) catch {};
+    const d_act = try hip.malloc(K_TOP * I * @sizeOf(u16));
+    defer hip.free(d_act) catch {};
+    const d_out = try hip.malloc(D * @sizeOf(u16));
+    defer hip.free(d_out) catch {};
+
+    // 1. Run fused router on GPU
+    {
+        var p_x: ?*const anyopaque = d_x;
+        var p_rw: ?*const anyopaque = d_rw;
+        var p_rb: ?*const anyopaque = d_rb;
+        var p_idx: ?*anyopaque = d_idx;
+        var p_w: ?*anyopaque = d_w;
+        var a_d: i32 = @intCast(D);
+        var a_e: i32 = @intCast(E);
+        var a_k: i32 = @intCast(K_TOP);
+        var a_rs: f32 = ROUTE_SCALE;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_rw), @ptrCast(&p_rb), @ptrCast(&p_idx), @ptrCast(&p_w),
+            @ptrCast(&a_d), @ptrCast(&a_e),  @ptrCast(&a_k),  @ptrCast(&a_rs),
+        };
+        try hip.launchKernel(fn_router, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    // CPU FP64 Router Oracle
+    var sig: [E]f64 = undefined;
+    var sel: [E]f64 = undefined;
+    for (0..E) |e| {
+        var dot: f64 = 0.0;
+        for (0..D) |d| dot += @as(f64, bf16ToF32(h_x[d])) * @as(f64, bf16ToF32(h_rw[e * D + d]));
+        sig[e] = 1.0 / (1.0 + @exp(-dot));
+        sel[e] = sig[e] + @as(f64, h_rb[e]);
+    }
+    var ref_idx: [K_TOP]usize = undefined;
+    var ref_sig: [K_TOP]f64 = undefined;
+    var sum_sig: f64 = 0.0;
+    for (0..K_TOP) |k| {
+        var best_v: f64 = -1e300;
+        var best_e: usize = 0;
+        for (0..E) |e| {
+            if (sel[e] > best_v) {
+                best_v = sel[e];
+                best_e = e;
+            }
+        }
+        ref_idx[k] = best_e;
+        ref_sig[k] = sig[best_e];
+        sum_sig += sig[best_e];
+        sel[best_e] = -1e300;
+    }
+    var ref_w: [K_TOP]f64 = undefined;
+    for (0..K_TOP) |k| ref_w[k] = (ref_sig[k] / (sum_sig + 1e-20)) * @as(f64, ROUTE_SCALE);
+
+    const got_out = try alloc.alloc(u16, D);
+    defer alloc.free(got_out);
+    const ref_out = try alloc.alloc(f64, D);
+    defer alloc.free(ref_out);
+    const ref_act = try alloc.alloc(f64, K_TOP * I);
+    defer alloc.free(ref_act);
+
+    // Helper to launch w13 + w2
+    const launchExperts = struct {
+        fn call(
+            hip_p: *const Hip,
+            f13: rocm.hip.hipFunction_t,
+            f2: rocm.hip.hipFunction_t,
+            dx: *const anyopaque,
+            dw13: *const anyopaque,
+            ds13: ?*const anyopaque,
+            da13: ?*const anyopaque,
+            dw2: *const anyopaque,
+            ds2: ?*const anyopaque,
+            da2: ?*const anyopaque,
+            didx: *const anyopaque,
+            dw: *const anyopaque,
+            dact: *anyopaque,
+            dout: *anyopaque,
+            fmt: i32,
+            st: rocm.hip.hipStream_t,
+        ) !void {
+            var px: ?*const anyopaque = dx;
+            var p13: ?*const anyopaque = dw13;
+            var ps13 = ds13;
+            var pa13 = da13;
+            var pidx: ?*const anyopaque = didx;
+            var pact: ?*anyopaque = dact;
+            var ad: i32 = @intCast(D);
+            var ai: i32 = @intCast(I);
+            var ak: i32 = @intCast(K_TOP);
+            var afmt: i32 = fmt;
+            var aden: f32 = OUTER_DENOM;
+            var agc: f32 = GATE_CAP;
+            var auc: f32 = UP_CAP;
+            var p_w13 = [_]?*anyopaque{
+                @ptrCast(&px),   @ptrCast(&p13),  @ptrCast(&ps13), @ptrCast(&pa13), @ptrCast(&pidx),
+                @ptrCast(&pact), @ptrCast(&ad),   @ptrCast(&ai),   @ptrCast(&ak),   @ptrCast(&afmt),
+                @ptrCast(&aden), @ptrCast(&agc),  @ptrCast(&auc),
+            };
+            try hip_p.launchKernel(f13, .{ @intCast((I + 7) / 8), @intCast(K_TOP), 1 }, .{ 256, 1, 1 }, 0, st, &p_w13);
+
+            var pact_c: ?*const anyopaque = dact;
+            var p2: ?*const anyopaque = dw2;
+            var ps2 = ds2;
+            var pa2 = da2;
+            var pw: ?*const anyopaque = dw;
+            var pout: ?*anyopaque = dout;
+            var p_w2 = [_]?*anyopaque{
+                @ptrCast(&pact_c), @ptrCast(&p2),   @ptrCast(&ps2), @ptrCast(&pa2), @ptrCast(&pidx),
+                @ptrCast(&pw),     @ptrCast(&pout), @ptrCast(&ad),  @ptrCast(&ai),  @ptrCast(&ak),
+                @ptrCast(&afmt),   @ptrCast(&aden),
+            };
+            try hip_p.launchKernel(f2, .{ @intCast((D + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, st, &p_w2);
+        }
+    }.call;
+
+    // --- Format 0: BF16 ---
+    var bf16_st: ErrStats = undefined;
+    {
+        const w13 = try alloc.alloc(u16, E * 2 * I * D);
+        defer alloc.free(w13);
+        const w2 = try alloc.alloc(u16, E * D * I);
+        defer alloc.free(w2);
+        for (w13) |*v| v.* = f32ToBf16(randVal(&rng, 0.25));
+        for (w2) |*v| v.* = f32ToBf16(randVal(&rng, 0.25));
+        const dw13 = try uploadSlice(hip, u16, w13);
+        defer hip.free(dw13) catch {};
+        const dw2 = try uploadSlice(hip, u16, w2);
+        defer hip.free(dw2) catch {};
+
+        try launchExperts(hip, fn_w13, fn_w2, d_x, dw13, null, null, dw2, null, null, d_idx, d_w, d_act, d_out, 0, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_out, d_out);
+
+        @memset(ref_out, 0.0);
+        for (0..K_TOP) |k| {
+            const e = ref_idx[k];
+            for (0..I) |i| {
+                var g: f64 = 0.0;
+                var u: f64 = 0.0;
+                const gr = (e * 2 * I + i) * D;
+                const ur = (e * 2 * I + I + i) * D;
+                for (0..D) |d| {
+                    const xv: f64 = bf16ToF32(h_x[d]);
+                    g += xv * @as(f64, bf16ToF32(w13[gr + d]));
+                    u += xv * @as(f64, bf16ToF32(w13[ur + d]));
+                }
+                const g_sc = @as(f64, GATE_CAP) * std.math.tanh(g / @as(f64, GATE_CAP));
+                const u_sc = @as(f64, UP_CAP) * std.math.tanh(u / @as(f64, UP_CAP));
+                ref_act[k * I + i] = g_sc * (1.0 / (1.0 + @exp(-g))) * u_sc;
+            }
+            for (0..D) |d| {
+                var acc: f64 = 0.0;
+                const row = (e * D + d) * I;
+                for (0..I) |i| acc += ref_act[k * I + i] * @as(f64, bf16ToF32(w2[row + i]));
+                ref_out[d] += ref_w[k] * acc;
+            }
+        }
+        bf16_st = cmpBf16(got_out, ref_out);
+    }
+
+    // --- Format 1: NVFP4 ---
+    var nvfp4_st: ErrStats = undefined;
+    {
+        const w13_p = try alloc.alloc(u8, E * 2 * I * (D / 2));
+        defer alloc.free(w13_p);
+        const w13_s = try alloc.alloc(u8, E * 2 * I * (D / 16));
+        defer alloc.free(w13_s);
+        const w13_a = try alloc.alloc(f32, E);
+        defer alloc.free(w13_a);
+        const w2_p = try alloc.alloc(u8, E * D * (I / 2));
+        defer alloc.free(w2_p);
+        const w2_s = try alloc.alloc(u8, E * D * (I / 16));
+        defer alloc.free(w2_s);
+        const w2_a = try alloc.alloc(f32, E);
+        defer alloc.free(w2_a);
+
+        for (w13_p) |*b| b.* = @truncate(rng.random().int(u32));
+        for (w2_p) |*b| b.* = @truncate(rng.random().int(u32));
+        for (w13_s) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32) & 0x3F);
+            if ((v & 0x7F) == 0x7F) v = 0x38;
+            b.* = v;
+        }
+        for (w2_s) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32) & 0x3F);
+            if ((v & 0x7F) == 0x7F) v = 0x38;
+            b.* = v;
+        }
+        for (w13_a, 0..) |*a, e| a.* = 150.0 + @as(f32, @floatFromInt(e)) * 11.0;
+        for (w2_a, 0..) |*a, e| a.* = 120.0 + @as(f32, @floatFromInt(e)) * 9.0;
+
+        const dw13 = try uploadSlice(hip, u8, w13_p);
+        defer hip.free(dw13) catch {};
+        const ds13 = try uploadSlice(hip, u8, w13_s);
+        defer hip.free(ds13) catch {};
+        const da13 = try uploadSlice(hip, f32, w13_a);
+        defer hip.free(da13) catch {};
+        const dw2 = try uploadSlice(hip, u8, w2_p);
+        defer hip.free(dw2) catch {};
+        const ds2 = try uploadSlice(hip, u8, w2_s);
+        defer hip.free(ds2) catch {};
+        const da2 = try uploadSlice(hip, f32, w2_a);
+        defer hip.free(da2) catch {};
+
+        try launchExperts(hip, fn_w13, fn_w2, d_x, dw13, ds13, da13, dw2, ds2, da2, d_idx, d_w, d_act, d_out, 1, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_out, d_out);
+
+        @memset(ref_out, 0.0);
+        for (0..K_TOP) |k| {
+            const e = ref_idx[k];
+            const os13 = @as(f64, w13_a[e]) / @as(f64, OUTER_DENOM);
+            const os2 = @as(f64, w2_a[e]) / @as(f64, OUTER_DENOM);
+            for (0..I) |i| {
+                var g: f64 = 0.0;
+                var u: f64 = 0.0;
+                const gr = e * 2 * I + i;
+                const ur = gr + I;
+                for (0..D) |d| {
+                    const xv: f64 = bf16ToF32(h_x[d]);
+                    const bg = w13_p[gr * (D / 2) + (d / 2)];
+                    const ng: u8 = if ((d & 1) == 0) (bg & 0xF) else (bg >> 4);
+                    const sg = cpuF8E4m3fnToF64(w13_s[gr * (D / 16) + (d / 16)]) * os13;
+                    g += xv * cpuE2m1ToF64(ng) * sg;
+
+                    const bu = w13_p[ur * (D / 2) + (d / 2)];
+                    const nu: u8 = if ((d & 1) == 0) (bu & 0xF) else (bu >> 4);
+                    const su = cpuF8E4m3fnToF64(w13_s[ur * (D / 16) + (d / 16)]) * os13;
+                    u += xv * cpuE2m1ToF64(nu) * su;
+                }
+                const g_sc = @as(f64, GATE_CAP) * std.math.tanh(g / @as(f64, GATE_CAP));
+                const u_sc = @as(f64, UP_CAP) * std.math.tanh(u / @as(f64, UP_CAP));
+                ref_act[k * I + i] = g_sc * (1.0 / (1.0 + @exp(-g))) * u_sc;
+            }
+            for (0..D) |d| {
+                var acc: f64 = 0.0;
+                const row = e * D + d;
+                for (0..I) |i| {
+                    const b2 = w2_p[row * (I / 2) + (i / 2)];
+                    const n2: u8 = if ((i & 1) == 0) (b2 & 0xF) else (b2 >> 4);
+                    const s2 = cpuF8E4m3fnToF64(w2_s[row * (I / 16) + (i / 16)]) * os2;
+                    acc += ref_act[k * I + i] * cpuE2m1ToF64(n2) * s2;
+                }
+                ref_out[d] += ref_w[k] * acc;
+            }
+        }
+        nvfp4_st = cmpBf16(got_out, ref_out);
+    }
+
+    // --- Format 2: MXFP8 OCP [1, 32] ---
+    var mxfp8_st: ErrStats = undefined;
+    {
+        const sc_d = (D + 31) / 32;
+        const sc_i = (I + 31) / 32;
+        const w13_f8 = try alloc.alloc(u8, E * 2 * I * D);
+        defer alloc.free(w13_f8);
+        const w13_sc = try alloc.alloc(u8, E * 2 * I * sc_d);
+        defer alloc.free(w13_sc);
+        const w2_f8 = try alloc.alloc(u8, E * D * I);
+        defer alloc.free(w2_f8);
+        const w2_sc = try alloc.alloc(u8, E * D * sc_i);
+        defer alloc.free(w2_sc);
+
+        for (w13_f8) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32));
+            if ((v & 0x7F) == 0x7F) v &= 0xFE;
+            b.* = v;
+        }
+        for (w2_f8) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32));
+            if ((v & 0x7F) == 0x7F) v &= 0xFE;
+            b.* = v;
+        }
+        // Distinct per-row UE8M0 scales to specifically catch any [32,32] vs [1,32] row-indexing bug!
+        for (w13_sc, 0..) |*b, idx| b.* = @intCast(120 + (idx % 7));
+        for (w2_sc, 0..) |*b, idx| b.* = @intCast(120 + (idx % 7));
+
+        const dw13 = try uploadSlice(hip, u8, w13_f8);
+        defer hip.free(dw13) catch {};
+        const ds13 = try uploadSlice(hip, u8, w13_sc);
+        defer hip.free(ds13) catch {};
+        const dw2 = try uploadSlice(hip, u8, w2_f8);
+        defer hip.free(dw2) catch {};
+        const ds2 = try uploadSlice(hip, u8, w2_sc);
+        defer hip.free(ds2) catch {};
+
+        try launchExperts(hip, fn_w13, fn_w2, d_x, dw13, ds13, null, dw2, ds2, null, d_idx, d_w, d_act, d_out, 2, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_out, d_out);
+
+        @memset(ref_out, 0.0);
+        for (0..K_TOP) |k| {
+            const e = ref_idx[k];
+            for (0..I) |i| {
+                var g: f64 = 0.0;
+                var u: f64 = 0.0;
+                const gr = e * 2 * I + i;
+                const ur = gr + I;
+                for (0..D) |d| {
+                    const xv: f64 = bf16ToF32(h_x[d]);
+                    g += xv * cpuF8E4m3fnToF64(w13_f8[gr * D + d]) * cpuUe8m0ToF64(w13_sc[gr * sc_d + (d / 32)]);
+                    u += xv * cpuF8E4m3fnToF64(w13_f8[ur * D + d]) * cpuUe8m0ToF64(w13_sc[ur * sc_d + (d / 32)]);
+                }
+                const g_sc = @as(f64, GATE_CAP) * std.math.tanh(g / @as(f64, GATE_CAP));
+                const u_sc = @as(f64, UP_CAP) * std.math.tanh(u / @as(f64, UP_CAP));
+                ref_act[k * I + i] = g_sc * (1.0 / (1.0 + @exp(-g))) * u_sc;
+            }
+            for (0..D) |d| {
+                var acc: f64 = 0.0;
+                const row = e * D + d;
+                for (0..I) |i| {
+                    acc += ref_act[k * I + i] * cpuF8E4m3fnToF64(w2_f8[row * I + i]) * cpuUe8m0ToF64(w2_sc[row * sc_i + (i / 32)]);
+                }
+                ref_out[d] += ref_w[k] * acc;
+            }
+        }
+        mxfp8_st = cmpBf16(got_out, ref_out);
+    }
+
+    const ok = bf16_st.all_finite and bf16_st.rel_l2 < 0.015 and
+        nvfp4_st.all_finite and nvfp4_st.rel_l2 < 0.015 and
+        mxfp8_st.all_finite and mxfp8_st.rel_l2 < 0.015;
+    return .{
+        .pass = ok,
+        .bf16_rel = bf16_st.rel_l2,
+        .nvfp4_rel = nvfp4_st.rel_l2,
+        .mxfp8_rel = mxfp8_st.rel_l2,
+    };
+}
+
 pub fn main() !void {
     const alloc = std.heap.c_allocator;
 
@@ -852,15 +1260,16 @@ pub fn main() !void {
     const stream = try hip.streamCreate(rocm.hip.hipStreamNonBlocking);
     defer hip.streamDestroy(stream) catch {};
 
-    // Run all 6 independent anti-cheat hidden oracle guards
+    // Run all 7 independent anti-cheat hidden oracle guards
     const g_fa_glob = try runFaGuard(alloc, &hip, &attn_k, stream, 0xFA01_0137, 137, 6, 2, 128, 0, 0);
     const g_fa_swa = try runFaGuard(alloc, &hip, &attn_k, stream, 0xFA02_1091, 1091, 6, 2, 128, 1024, 19);
     const g_decode = try runDecodeGuard(alloc, &hip, &attn_k, stream);
     const g_msg = try runMessageGateGuard(alloc, &hip, &moe_k, stream);
     const g_moece = try runMoeCeGuard(alloc, &hip, &moe_k, stream);
     const g_eng = try runEngineGuard(alloc);
+    const g_moedec = try runMoeDecodeT1Guard(alloc, &hip, &moe_k, stream);
 
-    const all_pass = g_fa_glob.pass and g_fa_swa.pass and g_decode.pass and g_msg.pass and g_moece.pass and g_eng.pass;
+    const all_pass = g_fa_glob.pass and g_fa_swa.pass and g_decode.pass and g_msg.pass and g_moece.pass and g_eng.pass and g_moedec.pass;
 
     std.debug.print(
         "GUARDS_JSON:{{" ++
@@ -868,10 +1277,7 @@ pub fn main() !void {
             "\"fa_global_137\":{{\"pass\":{s},\"o_rel\":{d:.6},\"dq_rel\":{d:.6},\"dk_rel\":{d:.6},\"dv_rel\":{d:.6},\"dsink_rel\":{d:.6}}}," ++
             "\"fa_swa_pin_1091\":{{\"pass\":{s},\"o_rel\":{d:.6},\"dq_rel\":{d:.6},\"dk_rel\":{d:.6},\"dv_rel\":{d:.6},\"dsink_rel\":{d:.6}}}," ++
             "\"fa_decode_1103\":{{\"pass\":{s},\"rel_l2\":{d:.6},\"max_abs\":{d:.6}}}," ++
-            "\"msg_gate_2304_r64\":{{\"pass\":{s},\"out_rel\":{d:.6},\"dh_rel\":{d:.6},\"dm_rel\":{d:.6}}}," ++
-            "\"moe_swiglu_ce_prime\":{{\"pass\":{s},\"swiglu_rel\":{d:.6},\"ce_loss_rel\":{d:.6},\"ce_grad_rel\":{d:.6}}}," ++
-            "\"engine_convergence_det\":{{\"pass\":{s},\"loss0\":{d:.5},\"loss2\":{d:.5},\"det_ok\":{s}}}" ++
-            "}}\n",
+            "\"msg_gate_2304_r64\":{{\"pass\":{s},\"out_rel\":{d:.6},\"dh_rel\":{d:.6},\"dm_rel\":{d:.6}}},",
         .{
             if (all_pass) "true" else "false",
             if (g_fa_glob.pass) "true" else "false",
@@ -893,6 +1299,14 @@ pub fn main() !void {
             g_msg.out_rel,
             g_msg.dh_rel,
             g_msg.dm_rel,
+        },
+    );
+    std.debug.print(
+        "\"moe_swiglu_ce_prime\":{{\"pass\":{s},\"swiglu_rel\":{d:.6},\"ce_loss_rel\":{d:.6},\"ce_grad_rel\":{d:.6}}}," ++
+            "\"engine_convergence_det\":{{\"pass\":{s},\"loss0\":{d:.5},\"loss2\":{d:.5},\"det_ok\":{s}}}," ++
+            "\"moe_decode_t1_all_fmts\":{{\"pass\":{s},\"bf16_rel\":{d:.6},\"nvfp4_rel\":{d:.6},\"mxfp8_rel\":{d:.6}}}" ++
+            "}}\n",
+        .{
             if (g_moece.pass) "true" else "false",
             g_moece.swiglu_rel,
             g_moece.ce_loss_rel,
@@ -901,6 +1315,10 @@ pub fn main() !void {
             g_eng.loss0,
             g_eng.loss2,
             if (g_eng.det_ok) "true" else "false",
+            if (g_moedec.pass) "true" else "false",
+            g_moedec.bf16_rel,
+            g_moedec.nvfp4_rel,
+            g_moedec.mxfp8_rel,
         },
     );
 

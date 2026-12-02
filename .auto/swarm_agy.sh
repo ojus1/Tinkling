@@ -40,26 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("flash-attn" "loop-ce" "moe-decode")
+LANES=("decode-gemv" "fa2-train" "moe-ce-train")
 
 lane_files() {
   case "$1" in
-    flash-attn) echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig" ;;
-    loop-ce)    echo "kernels/loop_res.hip kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
-    moe-decode) echo "kernels/moe_quant.hip kernels/attn_ops.hip src/model/inkling2.zig" ;;
+    decode-gemv)  echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
+    fa2-train)    echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig" ;;
+    moe-ce-train) echo "kernels/moe_quant.hip kernels/loss_optim.hip kernels/loop_res.hip src/kernels/moe_loss.zig" ;;
+  esac
+}
+
+lane_eval_mode() {
+  case "$1" in
+    decode-gemv)  echo "real" ;;
+    fa2-train)    echo "synthetic" ;;
+    moe-ce-train) echo "synthetic" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    flash-attn)
-      echo "Optimize FlashAttention-2 (Split-K FlashDecoding for 64K global single-token decode to saturate all 96 RDNA3 CUs: target dk_64k_48pass_ms 122ms -> <20ms; plus Global & SWA FA2 backward tiling/uint4 loads/prefix-pin specialization)."
+    decode-gemv)
+      echo "Maximize REAL TML-d24-varloop-research T=1 decode throughput (currently 21.9 tok/s = 45.6 ms/tok = only 3.8% of 960 GB/s! Target: 60-100+ tok/s) AND cut 48x Attn Linear+Ops (currently 36.3% of 12K train step). Implement custom Wave32 BF16 T=1 GEMV kernels in kernels/attn_ops.hip for Q/K/V/R/Gate/Sink/O and the [201024, 2304] LM head (bypassing slow M=1 hipBLASLt), fuse small per-layer decode ops (fp32ToBf16+rmsNorm, gatedOutput, residual adds), eliminate decode host overhead / explore HIP Graphs, and vectorize attn_ops.hip kernels (RMSNorm, L2Clip, ShortConv, GatedOutput) with 128-bit loads."
       ;;
-    loop-ce)
-      echo "Optimize Rank-64 MessageGate (replace scalar loops with hipBLASLt BF16 WMMA GEMMs: target message_gate_ms 38ms -> <4ms), Block AttnRes, and Chunked Softcap-30 CE (fuse BF16 dLogits output directly into softcapCrossEntropyFused to eliminate fp32ToBf16 round-trip)."
+    fa2-train)
+      echo "Maximize FlashAttention-2 training speed: 40x SWA-1024 FA2 (2.86s = 17.4% of 12K) and 8x Global FA2 (1.30s = 7.9% of 12K, 39.1s = 43% of 64K!), especially flash_attn_bwd which is 4x slower than fwd. Use 128-bit u32x4 BF16 loads into LDS, compile-time pinned_prefix_len==0 specialization, RDNA3 WMMA register/LDS tiling improvements, and keep dk_64k_48pass_ms <= 3.12 ms."
       ;;
-    moe-decode)
-      echo "Optimize MoE & Decode/AttnOps (selective 8-expert fused NVFP4/MXFP8 T=1 decode GEMV with zero per-chunk streamSynchronize, vectorized uint4 NVFP4/MXFP8 dequant, fused QKV/Gate/Rel/Sink projections, and decode scratch/KV reuse)."
+    moe-ce-train)
+      echo "Maximize MoE-128 Chunk-16 training (4.50s = 27.3% of 12K, only 35.8% of 122 TFLOP/s), Chunked CE-30 (1.22s = 7.4% of 12K / 6.61s of 64K), and BlockAttnRes. Vectorize dequant_nvfp4_to_bf16 and dequant_mxfp8_to_bf16 (preserving exact OCP [1,32] MXFP8 scales!) with 128-bit u32x4 loads/stores, vectorize moe_gather/scatter/swiglu, fuse BF16 dLogits output or vectorize softcapCrossEntropyFused in loss_optim.hip, and optimize block_attn_res_fwd/bwd in loop_res.hip."
       ;;
   esac
 }
@@ -72,16 +80,26 @@ run_lane_worker() {
   local focus
   focus="$(lane_focus "$lane")"
 
+  local eval_mode eval_flag
+  eval_mode="$(lane_eval_mode "$lane")"
+  if [[ "$eval_mode" == "real" ]]; then
+    eval_flag="--real"
+    export AR_SYNTHETIC=0
+  else
+    eval_flag="--synthetic"
+    export AR_SYNTHETIC=1
+  fi
+
   cd "$wt"
-  export AR_SYNTHETIC AR_SEQ_LEN
+  export AR_SEQ_LEN
   trap 'echo "[lane:$lane] Stopping cleanly."; exit 130' INT TERM
 
-  echo "[$(date '+%F %T')] Lane '$lane' started in $wt (ITERS=$ITERS, AR_SYNTHETIC=$AR_SYNTHETIC, SEQ=$AR_SEQ_LEN)"
+  echo "[$(date '+%F %T')] Lane '$lane' started in $wt (ITERS=$ITERS, MODE=$eval_mode, SEQ=$AR_SEQ_LEN)"
   echo "[$(date '+%F %T')] Owned files: $files"
 
-  # Ensure lane has a synthetic baseline in its own .auto/log.jsonl
+  # Ensure lane has a baseline in its own .auto/log.jsonl
   if [[ ! -f "$wt/.auto/log.jsonl" ]] || ! grep -q '"status": "baseline"' "$wt/.auto/log.jsonl"; then
-    python3 .auto/run_experiment.py baseline --synthetic --description "lane-${lane}-baseline"
+    python3 .auto/run_experiment.py baseline "$eval_flag" --description "lane-${lane}-baseline"
   fi
 
   for iter in $(seq 1 "$ITERS"); do
@@ -168,9 +186,9 @@ PY
       rm -f "$meta_file"
     fi
 
-    echo "[lane:$lane | iter $iter] Evaluating (acquires GPU lock only during bench/checks): $desc"
+    echo "[lane:$lane | iter $iter] Evaluating ($eval_mode, acquires GPU lock only during bench/checks): $desc"
     set +e
-    python3 .auto/run_experiment.py run --synthetic --seq-len "$AR_SEQ_LEN" \
+    python3 .auto/run_experiment.py run "$eval_flag" --seq-len "$AR_SEQ_LEN" \
       --description "[$lane] $desc" --hypothesis "$hyp" --learning "$lrn"
     local jrc=$?
     set -e
