@@ -160,6 +160,8 @@ pub const DsparkEngine = struct {
     fn_smallm_kv_ctx_bf16: hip.hipFunction_t,
     fn_smallm_kv_ctx_3layer: hip.hipFunction_t,
     fn_rnn_proj_gemv: hip.hipFunction_t,
+    fn_rnn_static_m3: hip.hipFunction_t,
+    fn_rnn_dyn_gemv: hip.hipFunction_t,
     fn_rnn_gates: hip.hipFunction_t,
     fn_folded_argmax_stage1: hip.hipFunction_t,
     fn_folded_argmax_stage2: hip.hipFunction_t,
@@ -229,6 +231,7 @@ pub const DsparkEngine = struct {
     rnn_state_a_gpu: *anyopaque, // [R] BF16
     rnn_state_b_gpu: *anyopaque, // [R] BF16
     rnn_proj_out_gpu: *anyopaque, // [3*R] FP32
+    rnn_static_gpu: *anyopaque, // [2, 3*R] FP32 precomputed static Markov projections for k=1,2
     rnn_latent_gpu: *anyopaque, // [R] BF16
     draft_toks_gpu: *anyopaque, // [8] u32 (slot 0 = anchor, slots 1..7 = drafts)
     draft_toks_host: *[8]u32, // pinned host mirror
@@ -482,6 +485,8 @@ pub const DsparkEngine = struct {
             .fn_smallm_kv_ctx_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_smallm_kv_ctx_bf16"),
             .fn_smallm_kv_ctx_3layer = try hip_ctx.moduleGetFunction(mod, "dspark_smallm_kv_ctx_3layer"),
             .fn_rnn_proj_gemv = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_proj_gemv"),
+            .fn_rnn_static_m3 = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_static_m3"),
+            .fn_rnn_dyn_gemv = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_dyn_gemv"),
             .fn_rnn_gates = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_gates"),
             .fn_folded_argmax_stage1 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage1"),
             .fn_folded_argmax_stage2 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage2"),
@@ -543,6 +548,7 @@ pub const DsparkEngine = struct {
             .rnn_state_a_gpu = try hip_ctx.malloc(R * @sizeOf(u16)),
             .rnn_state_b_gpu = try hip_ctx.malloc(R * @sizeOf(u16)),
             .rnn_proj_out_gpu = try hip_ctx.malloc(3 * R * @sizeOf(f32)),
+            .rnn_static_gpu = try hip_ctx.malloc(2 * 3 * R * @sizeOf(f32)),
             .rnn_latent_gpu = try hip_ctx.malloc(R * @sizeOf(u16)),
             .draft_toks_gpu = try hip_ctx.malloc(8 * @sizeOf(u32)),
             .draft_toks_host = @ptrCast(@alignCast(draft_toks_raw)),
@@ -556,6 +562,12 @@ pub const DsparkEngine = struct {
             .commit_pos_gpu = commit_pos_gpu,
             .commit_pos_host = @ptrCast(@alignCast(commit_pos_raw)),
         };
+
+        self.commit_pos_host.* = 0;
+        // Pre-allocate taps & ctx scratch (`cap = 512`, ~22.7 MiB) so cold/cached HTTP turns
+        // never incur runtime hipMalloc/hipFree sync stalls or invalidate commit_graphs[0..3]!
+        _ = try self.ensureTapsBuffer(512);
+        try self.ensureCtxScratch(512);
 
         std.log.info("[DSpark] Loaded mtp.safetensors (W8A16 INT8 3-layer draft + exact BF16 Markov RNN + W8A16 draft LM head, block=8, gamma={d})", .{cfg.verify_gamma});
         return self;
@@ -596,7 +608,7 @@ pub const DsparkEngine = struct {
             self.block_gate_gpu,     self.block_up_gpu,     self.block_act_gpu,
             self.draft_hidden_gpu,   self.base_logits_f32_gpu,
             self.rnn_state_a_gpu,    self.rnn_state_b_gpu,  self.rnn_proj_out_gpu,
-            self.rnn_latent_gpu,     self.draft_toks_gpu,   self.argmax_blk_val_gpu,
+            self.rnn_static_gpu,     self.rnn_latent_gpu,   self.draft_toks_gpu,   self.argmax_blk_val_gpu,
             self.argmax_blk_idx_gpu, self.argmax_blk_sum_gpu, self.prune_seed_idx_gpu,
             self.prune_meta_gpu,     self.verify_pairs_gpu,
             self.fuse_alpha_gpu,     self.mask_embed_gpu,   self.norm_w_gpu,
@@ -1036,13 +1048,14 @@ pub const DsparkEngine = struct {
         }
 
         if (use_m3_fast) {
-            // 3. Fused k=0 Markov RNN + Persistent 384-WG u32x4 W8A16 M=3 LM Head (emits k=0 tok + k=1,2 prune seeds!)
+            // 3. Fused M=3 static Markov projection (reads W_hid + W_frnn ONCE for k=0,1,2 -> saves 16.1 MB!)
+            //    + Persistent 384-WG zero-bubble u32x4 W8A16 M=3 LM Head (emits k=0 tok + k=1,2 prune seeds!)
             const dh_row1 = hip.constPtrAdd(self.draft_hidden_gpu, @as(usize, D) * @sizeOf(u16)).?;
             const dh_row2 = hip.constPtrAdd(self.draft_hidden_gpu, 2 * @as(usize, D) * @sizeOf(u16)).?;
             const tok0_ptr = self.draft_toks_gpu;
             const tok1_ptr = hip.ptrAdd(self.draft_toks_gpu, @sizeOf(u32)).?;
 
-            try self.launchRnnProjGemv(null, tok0_ptr, dh_row1, stream);
+            try self.launchRnnStaticM3(tok0_ptr, dh_row1, stream);
             try self.launchRnnGates(self.rnn_state_a_gpu, self.rnn_state_b_gpu, null, null, null, stream);
             // Reuse block_norm_gpu[0..D) as eff_h0 scratch (zero extra VRAM!)
             try self.launchFuseHiddenOut(dh_row1, self.rnn_latent_gpu, self.block_norm_gpu, stream);
@@ -1050,16 +1063,18 @@ pub const DsparkEngine = struct {
             try self.launchArgmaxStage2M3(lm_blocks, tok1_ptr, self.prune_seed_idx_gpu, stream);
 
             // 4. Only 2 remaining exact Cauchy-Schwarz pruned W8A16 folded Markov RNN steps (k = 1, 2!)
+            //    Uses L2-resident 0.78 MB dynamic projection (`[W_state, W_emb] + precomputed static`)!
             var cur_st = self.rnn_state_b_gpu;
             var nxt_st = self.rnn_state_a_gpu;
+            const static_stride_bytes: usize = 3 * @as(usize, self.cfg.markov_rank) * @sizeOf(f32);
             for (1..gamma) |k| {
                 const prev_tok_ptr = hip.constPtrAdd(self.draft_toks_gpu, k * @sizeOf(u32)).?;
                 const out_tok_ptr = hip.ptrAdd(self.draft_toks_gpu, (k + 1) * @sizeOf(u32)).?;
-                const hid_k = hip.constPtrAdd(self.draft_hidden_gpu, (k + 1) * @as(usize, D) * @sizeOf(u16)).?;
+                const static_k = hip.constPtrAdd(self.rnn_static_gpu, (k - 1) * static_stride_bytes).?;
                 const base_k = hip.constPtrAdd(self.base_logits_f32_gpu, (k - 1) * @as(usize, V) * @sizeOf(f32)).?;
                 const seed_k = hip.constPtrAdd(self.prune_seed_idx_gpu, (k - 1) * @sizeOf(u32)).?;
 
-                try self.launchRnnProjGemv(cur_st, prev_tok_ptr, hid_k, stream);
+                try self.launchRnnDynGemv(cur_st, prev_tok_ptr, static_k, stream);
                 try self.launchRnnGates(cur_st, nxt_st, base_k, seed_k, self.prune_meta_gpu, stream);
                 try self.launchFoldedArgmaxI8(base_k, self.fold_norm_gpu, self.prune_meta_gpu, null, out_tok_ptr, stream);
 
@@ -1166,6 +1181,11 @@ pub const DsparkEngine = struct {
         softcap: f32,
         stream: hip.hipStream_t,
     ) ![8]VerifyPick {
+        // Avoid launching idle blocks (for V=201024, V/4=50256 -> only 197 blocks have work;
+        // for B=4, 96 blocks/row = 384 total WGs = exact 4 WGs/CU with 4x smaller stage2!).
+        const max_useful: u32 = @max(@as(u32, 1), ((V >> 2) + 255) / 256);
+        const nb: u32 = if (B >= 4) @min(@as(u32, 96), max_useful) else @min(ARGMAX_BLOCKS, max_useful);
+
         var lg = logits_f32_gpu;
         var bm = self.argmax_blk_val_gpu;
         var bi = self.argmax_blk_idx_gpu;
@@ -1174,10 +1194,10 @@ pub const DsparkEngine = struct {
         var v_v = V;
         var sc_v = softcap;
         var p1 = [_]?*anyopaque{ @ptrCast(&lg), @ptrCast(&bm), @ptrCast(&bi), @ptrCast(&bs), @ptrCast(&b_v), @ptrCast(&v_v), @ptrCast(&sc_v) };
-        try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage1, .{ ARGMAX_BLOCKS, B, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
+        try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage1, .{ nb, B, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
 
         var pairs = self.verify_pairs_gpu;
-        var nb_v: u32 = ARGMAX_BLOCKS;
+        var nb_v: u32 = nb;
         var p2 = [_]?*anyopaque{ @ptrCast(&bm), @ptrCast(&bi), @ptrCast(&bs), @ptrCast(&pairs), @ptrCast(&b_v), @ptrCast(&nb_v) };
         try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage2, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
 
@@ -1521,6 +1541,36 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_rnn_proj_gemv, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
     }
 
+    fn launchRnnStaticM3(self: *const DsparkEngine, tok0_ptr: *const anyopaque, hidden_123: *const anyopaque, stream: hip.hipStream_t) !void {
+        var a0 = tok0_ptr;
+        var a1: *const anyopaque = self.markov_w1_gpu;
+        var a2 = hidden_123;
+        var a3: *const anyopaque = self.f_rnn_gpu;
+        var a4: *const anyopaque = self.rnn_proj_w_gpu;
+        var a5: *const anyopaque = self.rnn_proj_b_gpu;
+        var a6 = self.rnn_proj_out_gpu;
+        var a7 = self.rnn_static_gpu;
+        var a8 = self.cfg.markov_rank;
+        var a9 = self.cfg.hidden_size;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
+        const grid_x = (3 * self.cfg.markov_rank + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_rnn_static_m3, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
+    }
+
+    fn launchRnnDynGemv(self: *const DsparkEngine, state: *const anyopaque, prev_tok_ptr: *const anyopaque, static_in: *const anyopaque, stream: hip.hipStream_t) !void {
+        var a0 = state;
+        var a1 = prev_tok_ptr;
+        var a2: *const anyopaque = self.markov_w1_gpu;
+        var a3: *const anyopaque = self.rnn_proj_w_gpu;
+        var a4 = static_in;
+        var a5 = self.rnn_proj_out_gpu;
+        var a6 = self.cfg.markov_rank;
+        var a7 = self.cfg.hidden_size;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7) };
+        const grid_x = (3 * self.cfg.markov_rank + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_rnn_dyn_gemv, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
+    }
+
     fn launchRnnGates(
         self: *const DsparkEngine,
         state_in: *const anyopaque,
@@ -1680,7 +1730,7 @@ pub const DsparkEngine = struct {
         var a9 = K;
         var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
         const smem_bytes: u32 = 3 * K * @sizeOf(u16);
-        const grid_x = @min((N + 31) / 32, ARGMAX_BLOCKS);
+        const grid_x = @min((N + 15) / 16, ARGMAX_BLOCKS);
         try self.hip_ctx.launchKernel(self.fn_m3_lm_head_fused_k0_i8, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
         return grid_x;
     }

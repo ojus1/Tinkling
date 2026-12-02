@@ -119,15 +119,13 @@ fn handleConnection(ctx: *ConnCtx) void {
     var nodelay: c_int = 1;
     _ = std.c.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, @ptrCast(&nodelay), @sizeOf(c_int));
 
-    const read_buf = allocator.alloc(u8, 64 * 1024) catch return;
-    defer allocator.free(read_buf);
-    const write_buf = allocator.alloc(u8, 64 * 1024) catch return;
-    defer allocator.free(write_buf);
-    const body_buf = allocator.alloc(u8, 16 * 1024) catch return;
-    defer allocator.free(body_buf);
+    // Stack-allocated I/O buffers eliminate 3 heap malloc/free pairs (144 KB) on every incoming connection!
+    var read_buf: [16 * 1024]u8 = undefined;
+    var write_buf: [16 * 1024]u8 = undefined;
+    var body_buf: [8 * 1024]u8 = undefined;
 
-    var net_reader = stream.reader(io, read_buf);
-    var net_writer = stream.writer(io, write_buf);
+    var net_reader = stream.reader(io, &read_buf);
+    var net_writer = stream.writer(io, &write_buf);
     var server = http.Server.init(&net_reader.interface, &net_writer.interface);
 
     while (true) {
@@ -139,14 +137,23 @@ fn handleConnection(ctx: *ConnCtx) void {
         // Copy head metadata before readerExpectContinue invalidates head strings!
         const method = req.head.method;
         const keep_alive = req.head.keep_alive;
-        const target_copy = allocator.dupe(u8, req.head.target) catch return;
-        defer allocator.free(target_copy);
+        var target_stack: [512]u8 = undefined;
+        var target_heap: ?[]u8 = null;
+        defer if (target_heap) |th| allocator.free(th);
+        const target_copy: []const u8 = if (req.head.target.len <= target_stack.len) blk: {
+            @memcpy(target_stack[0..req.head.target.len], req.head.target);
+            break :blk target_stack[0..req.head.target.len];
+        } else blk: {
+            const dup = allocator.dupe(u8, req.head.target) catch return;
+            target_heap = dup;
+            break :blk dup;
+        };
 
         const body_bytes: []u8 = blk: {
             if (method == .GET or method == .HEAD or method == .DELETE) {
                 break :blk allocator.alloc(u8, 0) catch return;
             }
-            const body_reader = req.readerExpectContinue(body_buf) catch return;
+            const body_reader = req.readerExpectContinue(&body_buf) catch return;
             break :blk body_reader.allocRemaining(allocator, .limited(max_body_bytes)) catch |err| {
                 const msg = if (err == error.StreamTooLong)
                     "{\"error\":\"request body too large\",\"type\":\"request_failed\"}"

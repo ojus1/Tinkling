@@ -355,31 +355,31 @@ pub const Tokenizer = struct {
     pub fn encode(self: *const Tokenizer, allocator: Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, text.len / 3 + 16);
 
         var pos: usize = 0;
         var seg_start: usize = 0;
 
-        // First split on special tokens (`<|...|>`), greedy longest-first
+        // First split on special tokens (`<|...|>`), greedy longest-first using SIMD memchr scan
         while (pos < text.len) {
-            if (text[pos] == '<' and pos + 2 < text.len and text[pos + 1] == '|') {
-                var matched: ?SpecialTok = null;
-                for (self.specials) |sp| {
-                    if (pos + sp.text.len <= text.len and std.mem.eql(u8, text[pos .. pos + sp.text.len], sp.text)) {
-                        matched = sp;
-                        break;
-                    }
-                }
-                if (matched) |sp| {
-                    if (pos > seg_start) {
-                        try self.encodePlainSegment(allocator, text[seg_start..pos], &out);
-                    }
-                    try out.append(allocator, sp.id);
-                    pos += sp.text.len;
-                    seg_start = pos;
-                    continue;
+            const tag_pos = std.mem.indexOfPos(u8, text, pos, "<|") orelse break;
+            var matched: ?SpecialTok = null;
+            for (self.specials) |sp| {
+                if (tag_pos + sp.text.len <= text.len and std.mem.eql(u8, text[tag_pos .. tag_pos + sp.text.len], sp.text)) {
+                    matched = sp;
+                    break;
                 }
             }
-            pos += 1;
+            if (matched) |sp| {
+                if (tag_pos > seg_start) {
+                    try self.encodePlainSegment(allocator, text[seg_start..tag_pos], &out);
+                }
+                try out.append(allocator, sp.id);
+                pos = tag_pos + sp.text.len;
+                seg_start = pos;
+            } else {
+                pos = tag_pos + 2;
+            }
         }
         if (seg_start < text.len) {
             try self.encodePlainSegment(allocator, text[seg_start..], &out);
@@ -389,7 +389,8 @@ pub const Tokenizer = struct {
 
     fn encodePlainSegment(self: *const Tokenizer, allocator: Allocator, seg: []const u8, out: *std.ArrayList(u32)) !void {
         if (self.is_synthetic) {
-            for (seg) |b| try out.append(allocator, self.byte_to_id[b]);
+            try out.ensureUnusedCapacity(allocator, seg.len);
+            for (seg) |b| out.appendAssumeCapacity(self.byte_to_id[b]);
             return;
         }
 
@@ -398,6 +399,9 @@ pub const Tokenizer = struct {
         var ids_buf: std.ArrayList(u32) = .empty;
         defer ids_buf.deinit(allocator);
         var stack_ids: [64]u32 = undefined;
+        var stack_ranks: [64]u32 = undefined;
+        var stack_merged: [64]u32 = undefined;
+        const NO_MERGE: u32 = std.math.maxInt(u32);
 
         while (i < seg.len) {
             const chunk_end = nextPretokChunkEnd(seg, i);
@@ -409,21 +413,72 @@ pub const Tokenizer = struct {
                 continue;
             }
 
-            var slice: []u32 = undefined;
             if (chunk.len <= stack_ids.len) {
                 for (chunk, 0..) |b, ci| stack_ids[ci] = self.byte_to_id[b];
-                slice = stack_ids[0..chunk.len];
-            } else {
-                ids_buf.clearRetainingCapacity();
-                try ids_buf.ensureUnusedCapacity(allocator, chunk.len);
-                for (chunk) |b| ids_buf.appendAssumeCapacity(self.byte_to_id[b]);
-                slice = ids_buf.items;
+                var n = chunk.len;
+                // Incremental O(n) exact BPE pair-rank cache (at most 2 hash lookups per merge instead of n-1!)
+                for (0..n - 1) |j| {
+                    const key: u64 = (@as(u64, stack_ids[j]) << 32) | @as(u64, stack_ids[j + 1]);
+                    if (self.merges.get(key)) |mv| {
+                        stack_ranks[j] = mv.rank;
+                        stack_merged[j] = mv.merged_id;
+                    } else {
+                        stack_ranks[j] = NO_MERGE;
+                    }
+                }
+                while (n >= 2) {
+                    var best_rank: u32 = NO_MERGE;
+                    var best_pos: usize = 0;
+                    for (0..n - 1) |j| {
+                        const r = stack_ranks[j];
+                        if (r < best_rank) {
+                            best_rank = r;
+                            best_pos = j;
+                        }
+                    }
+                    if (best_rank == NO_MERGE) break;
+
+                    stack_ids[best_pos] = stack_merged[best_pos];
+                    if (best_pos + 2 < n) {
+                        std.mem.copyForwards(u32, stack_ids[best_pos + 1 .. n - 1], stack_ids[best_pos + 2 .. n]);
+                    }
+                    if (best_pos + 2 < n - 1) {
+                        std.mem.copyForwards(u32, stack_ranks[best_pos + 1 .. n - 2], stack_ranks[best_pos + 2 .. n - 1]);
+                        std.mem.copyForwards(u32, stack_merged[best_pos + 1 .. n - 2], stack_merged[best_pos + 2 .. n - 1]);
+                    }
+                    n -= 1;
+
+                    if (best_pos > 0) {
+                        const k_l: u64 = (@as(u64, stack_ids[best_pos - 1]) << 32) | @as(u64, stack_ids[best_pos]);
+                        if (self.merges.get(k_l)) |mv| {
+                            stack_ranks[best_pos - 1] = mv.rank;
+                            stack_merged[best_pos - 1] = mv.merged_id;
+                        } else {
+                            stack_ranks[best_pos - 1] = NO_MERGE;
+                        }
+                    }
+                    if (best_pos + 1 < n) {
+                        const k_r: u64 = (@as(u64, stack_ids[best_pos]) << 32) | @as(u64, stack_ids[best_pos + 1]);
+                        if (self.merges.get(k_r)) |mv| {
+                            stack_ranks[best_pos] = mv.rank;
+                            stack_merged[best_pos] = mv.merged_id;
+                        } else {
+                            stack_ranks[best_pos] = NO_MERGE;
+                        }
+                    }
+                }
+                try out.appendSlice(allocator, stack_ids[0..n]);
+                continue;
             }
 
-            // Standard BPE merge loop: repeatedly merge lowest-rank adjacent pair
+            ids_buf.clearRetainingCapacity();
+            try ids_buf.ensureUnusedCapacity(allocator, chunk.len);
+            for (chunk) |b| ids_buf.appendAssumeCapacity(self.byte_to_id[b]);
+            const slice = ids_buf.items;
+
             var n = slice.len;
             while (n >= 2) {
-                var best_rank: u32 = std.math.maxInt(u32);
+                var best_rank: u32 = NO_MERGE;
                 var best_pos: usize = 0;
                 var best_merged: u32 = 0;
                 var j: usize = 0;
@@ -437,9 +492,8 @@ pub const Tokenizer = struct {
                         }
                     }
                 }
-                if (best_rank == std.math.maxInt(u32)) break;
+                if (best_rank == NO_MERGE) break;
 
-                // Apply merge at `best_pos` and shift remaining elements left in-place
                 slice[best_pos] = best_merged;
                 if (best_pos + 2 < n) {
                     std.mem.copyForwards(u32, slice[best_pos + 1 .. n - 1], slice[best_pos + 2 .. n]);
@@ -455,6 +509,7 @@ pub const Tokenizer = struct {
     pub fn decode(self: *const Tokenizer, allocator: Allocator, tokens: []const u32, skip_special_tokens: bool) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, tokens.len * 4);
 
         for (tokens) |tid| {
             if (self.special_by_id.get(tid)) |sp_txt| {
