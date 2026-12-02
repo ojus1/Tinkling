@@ -5,6 +5,15 @@ pub const hipStream_t = ?*anyopaque;
 pub const hipEvent_t = ?*anyopaque;
 pub const hipModule_t = ?*anyopaque;
 pub const hipFunction_t = ?*anyopaque;
+pub const hipGraph_t = ?*anyopaque;
+pub const hipGraphExec_t = ?*anyopaque;
+pub const hipGraphNode_t = ?*anyopaque;
+
+pub const hipStreamCaptureMode = enum(c_int) {
+    Global = 0,
+    ThreadLocal = 1,
+    Relaxed = 2,
+};
 
 pub const hipSuccess: hipError_t = 0;
 
@@ -103,6 +112,18 @@ const FnHipModuleLaunchKernel = *const fn (
 ) callconv(.c) hipError_t;
 const FnHipGetErrorName = *const fn (err: hipError_t) callconv(.c) [*:0]const u8;
 const FnHipGetErrorString = *const fn (err: hipError_t) callconv(.c) [*:0]const u8;
+const FnHipStreamBeginCapture = *const fn (stream: hipStream_t, mode: hipStreamCaptureMode) callconv(.c) hipError_t;
+const FnHipStreamEndCapture = *const fn (stream: hipStream_t, p_graph: *hipGraph_t) callconv(.c) hipError_t;
+const FnHipGraphInstantiate = *const fn (
+    p_graph_exec: *hipGraphExec_t,
+    graph: hipGraph_t,
+    p_error_node: ?*hipGraphNode_t,
+    p_log_buffer: ?[*]u8,
+    buffer_size: usize,
+) callconv(.c) hipError_t;
+const FnHipGraphLaunch = *const fn (graph_exec: hipGraphExec_t, stream: hipStream_t) callconv(.c) hipError_t;
+const FnHipGraphDestroy = *const fn (graph: hipGraph_t) callconv(.c) hipError_t;
+const FnHipGraphExecDestroy = *const fn (graph_exec: hipGraphExec_t) callconv(.c) hipError_t;
 
 const LIB_CANDIDATES = [_][]const u8{
     "/opt/rocm/core-10.2/lib/libamdhip64.so",
@@ -150,6 +171,12 @@ pub const Hip = struct {
     hipModuleLaunchKernel: FnHipModuleLaunchKernel,
     hipGetErrorName: FnHipGetErrorName,
     hipGetErrorString: FnHipGetErrorString,
+    hipStreamBeginCapture: FnHipStreamBeginCapture,
+    hipStreamEndCapture: FnHipStreamEndCapture,
+    hipGraphInstantiate: FnHipGraphInstantiate,
+    hipGraphLaunch: FnHipGraphLaunch,
+    hipGraphDestroy: FnHipGraphDestroy,
+    hipGraphExecDestroy: FnHipGraphExecDestroy,
 
     pub fn init() Error!Hip {
         var lib_opt: ?std.DynLib = null;
@@ -192,6 +219,12 @@ pub const Hip = struct {
             .hipModuleLaunchKernel = try loadSym(&lib, FnHipModuleLaunchKernel, "hipModuleLaunchKernel"),
             .hipGetErrorName = try loadSym(&lib, FnHipGetErrorName, "hipGetErrorName"),
             .hipGetErrorString = try loadSym(&lib, FnHipGetErrorString, "hipGetErrorString"),
+            .hipStreamBeginCapture = try loadSym(&lib, FnHipStreamBeginCapture, "hipStreamBeginCapture"),
+            .hipStreamEndCapture = try loadSym(&lib, FnHipStreamEndCapture, "hipStreamEndCapture"),
+            .hipGraphInstantiate = try loadSym(&lib, FnHipGraphInstantiate, "hipGraphInstantiate"),
+            .hipGraphLaunch = try loadSym(&lib, FnHipGraphLaunch, "hipGraphLaunch"),
+            .hipGraphDestroy = try loadSym(&lib, FnHipGraphDestroy, "hipGraphDestroy"),
+            .hipGraphExecDestroy = try loadSym(&lib, FnHipGraphExecDestroy, "hipGraphExecDestroy"),
             .lib = lib,
         };
     }
@@ -391,5 +424,35 @@ pub const Hip = struct {
             ),
             "hipModuleLaunchKernel",
         );
+    }
+
+    pub fn streamBeginCapture(self: *const Hip, stream: hipStream_t, mode: hipStreamCaptureMode) Error!void {
+        try self.check(self.hipStreamBeginCapture(stream, mode), "hipStreamBeginCapture");
+    }
+
+    pub fn streamEndCapture(self: *const Hip, stream: hipStream_t) Error!hipGraph_t {
+        var graph: hipGraph_t = null;
+        try self.check(self.hipStreamEndCapture(stream, &graph), "hipStreamEndCapture");
+        return graph;
+    }
+
+    pub fn graphInstantiate(self: *const Hip, graph: hipGraph_t) Error!hipGraphExec_t {
+        var exec: hipGraphExec_t = null;
+        try self.check(self.hipGraphInstantiate(&exec, graph, null, null, 0), "hipGraphInstantiate");
+        return exec;
+    }
+
+    pub fn graphLaunch(self: *const Hip, graph_exec: hipGraphExec_t, stream: hipStream_t) Error!void {
+        try self.check(self.hipGraphLaunch(graph_exec, stream), "hipGraphLaunch");
+    }
+
+    pub fn graphDestroy(self: *const Hip, graph: hipGraph_t) Error!void {
+        if (graph == null) return;
+        try self.check(self.hipGraphDestroy(graph), "hipGraphDestroy");
+    }
+
+    pub fn graphExecDestroy(self: *const Hip, graph_exec: hipGraphExec_t) Error!void {
+        if (graph_exec == null) return;
+        try self.check(self.hipGraphExecDestroy(graph_exec), "hipGraphExecDestroy");
     }
 };

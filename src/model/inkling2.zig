@@ -216,6 +216,7 @@ const HelperKernels = struct {
     fn_block_attn_res_dual_t1: rocm.hip.hipFunction_t,
     fn_moe_router_gemv_t1: rocm.hip.hipFunction_t,
     fn_moe_router_topk_t1: rocm.hip.hipFunction_t,
+    fn_flash_attn_decode_graph_t1: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -259,6 +260,7 @@ const HelperKernels = struct {
             .fn_block_attn_res_dual_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "block_attn_res_dual_t1"),
             .fn_moe_router_gemv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_gemv_t1"),
             .fn_moe_router_topk_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_topk_t1"),
+            .fn_flash_attn_decode_graph_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_decode_graph_t1"),
         };
     }
 
@@ -759,6 +761,9 @@ const HelperKernels = struct {
         log_alpha: f32,
         log_n_floor: f32,
         eps: f32,
+        pos_ptr: ?*const anyopaque,
+        kv_capacity: u32,
+        pinned_prefix_len: u32,
         stream: rocm.hip.hipStream_t,
     ) !void {
         const total_warps: u32 = 2 * H_q + 2 * H_kv;
@@ -793,6 +798,9 @@ const HelperKernels = struct {
         var a_la = log_alpha;
         var a_lf = log_n_floor;
         var a_eps = eps;
+        var p_pos = pos_ptr;
+        var a_cap = kv_capacity;
+        var a_pin = pinned_prefix_len;
         var params = [_]?*anyopaque{
             @ptrCast(&p_qr),  @ptrCast(&p_qs),  @ptrCast(&p_qc),
             @ptrCast(&p_rr),  @ptrCast(&p_rs),  @ptrCast(&p_rc),
@@ -801,8 +809,58 @@ const HelperKernels = struct {
             @ptrCast(&a_hq),  @ptrCast(&a_hkv), @ptrCast(&a_dh),  @ptrCast(&a_dr), @ptrCast(&a_kc),
             @ptrCast(&a_loc), @ptrCast(&a_upd), @ptrCast(&a_pos),
             @ptrCast(&a_qkt), @ptrCast(&a_rlt), @ptrCast(&a_la),  @ptrCast(&a_lf), @ptrCast(&a_eps),
+            @ptrCast(&p_pos), @ptrCast(&a_cap), @ptrCast(&a_pin),
         };
         try self.hip_ctx.launchKernel(self.fn_attn_prep_kv_t1, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn flashAttnDecodeGraphT1(
+        self: *const HelperKernels,
+        q: ?*const anyopaque,
+        k_cache: ?*const anyopaque,
+        v_cache: ?*const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        sink: ?*const anyopaque,
+        o: ?*anyopaque,
+        pos_ptr: ?*const anyopaque,
+        kv_capacity: u32,
+        H_q: u32,
+        H_kv: u32,
+        D: u32,
+        rel_extent: u32,
+        d_rel: u32,
+        sliding_window: u32,
+        pinned_prefix_len: u32,
+        scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (H_q == 0 or H_kv == 0 or D == 0) return;
+        var p_q = q;
+        var p_k = k_cache;
+        var p_v = v_cache;
+        var p_rs = rel_states;
+        var p_rp = rel_proj;
+        var p_sk = sink;
+        var p_o = o;
+        var p_pos = pos_ptr;
+        var a_cap = kv_capacity;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_d = D;
+        var a_re = rel_extent;
+        var a_dr = d_rel;
+        var a_sw = sliding_window;
+        var a_pp = pinned_prefix_len;
+        var a_sc = scale;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_q),   @ptrCast(&p_k),   @ptrCast(&p_v),   @ptrCast(&p_rs),
+            @ptrCast(&p_rp),  @ptrCast(&p_sk),  @ptrCast(&p_o),   @ptrCast(&p_pos),
+            @ptrCast(&a_cap), @ptrCast(&a_hq),  @ptrCast(&a_hkv), @ptrCast(&a_d),
+            @ptrCast(&a_re),  @ptrCast(&a_dr),  @ptrCast(&a_sw),  @ptrCast(&a_pp),
+            @ptrCast(&a_sc),
+        };
+        try self.hip_ctx.launchKernel(self.fn_flash_attn_decode_graph_t1, .{ H_q, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn sconvStaticResT1(
@@ -1524,6 +1582,16 @@ pub const SampleResult = struct {
     }
 };
 
+/// Cache key identifying a captured T=1 greedy decode HIP Graph.
+const DecodeGraphKey = struct {
+    kv_hash: u64,
+    arena_base: usize,
+    passes: u32,
+    pinned_prefix_len: u32,
+    kv_max_seq_len: u32,
+    loop_share_cache: bool,
+};
+
 /// Full Inkling-2-Mini & TML-d24-varloop-research GPU + Heterogeneous CPU/iGPU Engine.
 pub const Inkling2Engine = struct {
     allocator: std.mem.Allocator,
@@ -1555,6 +1623,12 @@ pub const Inkling2Engine = struct {
     muon_scratch: ?kernels_moe.MuonScratch = null,
     /// Scalar GPU scratch buffer `[1]` float for AdamW grad-norm clipping.
     norm_sq_gpu: ?*anyopaque = null,
+    /// Cached HIP Graph executable for zero-overhead T=1 greedy decode replay.
+    decode_graph_exec: rocm.hip.hipGraphExec_t = null,
+    decode_graph_key: ?DecodeGraphKey = null,
+    decode_graph_embed_gpu: ?*anyopaque = null,
+    /// Persistent 256-byte GPU buffer for HIP Graph T=1 decode: offset 0 = u32 pos, offset 16 = [2]u32 out_pair.
+    decode_graph_io_gpu: ?*anyopaque = null,
 
     pub fn initSynthetic(
         allocator: std.mem.Allocator,
@@ -1733,6 +1807,8 @@ pub const Inkling2Engine = struct {
 
     pub fn deinit(self: *Inkling2Engine) void {
         self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
+        if (self.decode_graph_exec) |ge| self.hip_ctx.graphExecDestroy(ge) catch {};
+        if (self.decode_graph_io_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
         if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.pinned_sample_host) |p| self.hip_ctx.hostFree(p) catch {};
@@ -1769,6 +1845,52 @@ pub const Inkling2Engine = struct {
             self.pinned_sample_host = try self.hip_ctx.hostMalloc(64, rocm.hip.hipHostMallocDefault);
         }
         return @ptrCast(@alignCast(self.pinned_sample_host.?));
+    }
+
+    fn ensurePinnedSamplePos(self: *Inkling2Engine) !*u32 {
+        _ = try self.ensurePinnedSamplePair();
+        const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
+        return @ptrCast(@alignCast(base + 16));
+    }
+
+    fn ensureDecodeGraphIoGpu(self: *Inkling2Engine) !*anyopaque {
+        if (self.decode_graph_io_gpu == null) {
+            self.decode_graph_io_gpu = try self.hip_ctx.malloc(256);
+        }
+        return self.decode_graph_io_gpu.?;
+    }
+
+    fn invalidateDecodeGraph(self: *Inkling2Engine) void {
+        if (self.decode_graph_exec) |ge| {
+            self.hip_ctx.graphExecDestroy(ge) catch {};
+            self.decode_graph_exec = null;
+        }
+        self.decode_graph_key = null;
+        self.decode_graph_embed_gpu = null;
+    }
+
+    fn computeKvCacheHash(kv_cache: *const HybridKvCache) u64 {
+        var h: u64 = 14695981039346656037;
+        const mix = struct {
+            inline fn step(acc: *u64, v: u64) void {
+                acc.* ^= v;
+                acc.* *%= 1099511628211;
+            }
+        }.step;
+        mix(&h, kv_cache.kv_slots.len);
+        mix(&h, kv_cache.conv_slots.len);
+        for (kv_cache.kv_slots) |s| {
+            mix(&h, @intFromPtr(s.k_gpu));
+            mix(&h, @intFromPtr(s.v_gpu));
+            mix(&h, s.capacity);
+        }
+        for (kv_cache.conv_slots) |c| {
+            mix(&h, @intFromPtr(c.k_state));
+            mix(&h, @intFromPtr(c.v_state));
+            mix(&h, @intFromPtr(c.attn_state));
+            mix(&h, @intFromPtr(c.mlp_state));
+        }
+        return h;
     }
 
     pub fn createSoftPrompt(
@@ -1818,6 +1940,7 @@ pub const Inkling2Engine = struct {
         hidden_out_f32: ?*anyopaque, // [T, D] FP32
         kv_cache: ?*HybridKvCache,
         readonly_cache: bool,
+        graph_pos_gpu: ?*const anyopaque,
     ) !void {
         const mark = self.arena.mark();
         defer self.arena.resetTo(mark);
@@ -2068,10 +2191,22 @@ pub const Inkling2Engine = struct {
         if (use_t1_prep) {
             var k_dst: ?*anyopaque = k_clipped;
             var v_dst: ?*anyopaque = v_normed;
+            var prep_pos_ptr: ?*const anyopaque = null;
+            var prep_kv_cap: u32 = 0;
+            var prep_pin_len: u32 = 0;
             if (direct_kv_write) {
-                const ptrs = try kv_cache.?.tokenSlotPtrs(layer_idx, pass_idx, pos_offset);
-                k_dst = ptrs.k;
-                v_dst = ptrs.v;
+                if (graph_pos_gpu) |gp| {
+                    const slot = kv_cache.?.kvSlot(layer_idx, pass_idx);
+                    k_dst = slot.k_gpu;
+                    v_dst = slot.v_gpu;
+                    prep_pos_ptr = gp;
+                    prep_kv_cap = slot.capacity;
+                    prep_pin_len = kv_cache.?.pinned_prefix_len;
+                } else {
+                    const ptrs = try kv_cache.?.tokenSlotPtrs(layer_idx, pass_idx, pos_offset);
+                    k_dst = ptrs.k;
+                    v_dst = ptrs.v;
+                }
             }
             const k_st_io = if (conv_slot) |cs| cs.k_state else null;
             const v_st_io = if (conv_slot) |cs| cs.v_state else null;
@@ -2105,6 +2240,9 @@ pub const Inkling2Engine = struct {
                 self.cfg.log_scaling_alpha,
                 @floatFromInt(self.cfg.log_scaling_n_floor),
                 eps,
+                prep_pos_ptr,
+                prep_kv_cap,
+                prep_pin_len,
                 self.compute_stream,
             );
         } else {
@@ -2172,26 +2310,49 @@ pub const Inkling2Engine = struct {
                     if (!direct_kv_write) {
                         try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, 1, k_clipped, v_normed, false, self.compute_stream);
                     }
-                    const total_kv = @min(pos_offset + 1, slot.capacity);
-                    try self.attn.flashAttnDecode(.{
-                        .q = q_clipped,
-                        .k_cache = slot.k_gpu.?,
-                        .v_cache = slot.v_gpu.?,
-                        .rel_states = rel_clipped,
-                        .rel_proj = lw.rel_proj,
-                        .sink = sink_ht,
-                        .o = attn_out,
-                    }, .{
-                        .kv_len = total_kv,
-                        .q_pos = pos_offset,
-                        .H_q = H_q,
-                        .H_kv = H_kv,
-                        .D = D_h,
-                        .rel_extent = rel_ext,
-                        .d_rel = d_rel,
-                        .sliding_window = swa_win,
-                        .pinned_prefix_len = pin_len,
-                    }, self.compute_stream);
+                    if (graph_pos_gpu) |gp| {
+                        try self.helpers.flashAttnDecodeGraphT1(
+                            q_clipped,
+                            slot.k_gpu,
+                            slot.v_gpu,
+                            rel_clipped,
+                            lw.rel_proj,
+                            sink_ht,
+                            attn_out,
+                            gp,
+                            slot.capacity,
+                            H_q,
+                            H_kv,
+                            D_h,
+                            rel_ext,
+                            d_rel,
+                            swa_win,
+                            pin_len,
+                            1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                            self.compute_stream,
+                        );
+                    } else {
+                        const total_kv = @min(pos_offset + 1, slot.capacity);
+                        try self.attn.flashAttnDecode(.{
+                            .q = q_clipped,
+                            .k_cache = slot.k_gpu.?,
+                            .v_cache = slot.v_gpu.?,
+                            .rel_states = rel_clipped,
+                            .rel_proj = lw.rel_proj,
+                            .sink = sink_ht,
+                            .o = attn_out,
+                        }, .{
+                            .kv_len = total_kv,
+                            .q_pos = pos_offset,
+                            .H_q = H_q,
+                            .H_kv = H_kv,
+                            .D = D_h,
+                            .rel_extent = rel_ext,
+                            .d_rel = d_rel,
+                            .sliding_window = swa_win,
+                            .pinned_prefix_len = pin_len,
+                        }, self.compute_stream);
+                    }
                 } else {
                     // Read-only amateur coda pass (LoopCD-Logits): copy past [0..pos_offset) + current amateur K/V into temp buffer
                     const total_kv = @min(pos_offset + 1, slot.capacity);
@@ -3411,7 +3572,7 @@ pub const Inkling2Engine = struct {
                 .ckpt_h_slot = visit_cursor,
             };
 
-            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false);
+            try self.runLayerForward(l, 0, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false, null);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -3478,7 +3639,7 @@ pub const Inkling2Engine = struct {
                     maybe_msgs = msg_buf;
                 }
 
-                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, null, next_h, null, false);
+                try self.runLayerForward(phys_l, pass_idx, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, null, next_h, null, false, null);
                 if (self.cfg.isBlockBoundary(phys_l)) {
                     try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                     std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -3515,7 +3676,7 @@ pub const Inkling2Engine = struct {
                 .ckpt_h_slot = visit_cursor,
             };
 
-            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false);
+            try self.runLayerForward(l, passes - 1, T_total, 0, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, null, false, null);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T_total, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -4034,8 +4195,75 @@ pub const Inkling2Engine = struct {
             self.embed.gatherToBf16(tokens, pinned_bf16, true, 4);
         }
 
+        const use_loopcd = loopcd.enabled and passes >= 2 and loopcd.contrast_pass >= 1 and loopcd.contrast_pass < passes;
+        const hq_max: u32 = @max(self.cfg.numHeads(0), self.cfg.numHeads(self.cfg.num_hidden_layers - 1));
+        const dh_max: u32 = @max(self.cfg.headDim(0), self.cfg.headDim(self.cfg.num_hidden_layers - 1));
+        const can_use_graph = (T == 1) and (pos_offset > 0) and (pos_offset + 1 <= 512) and
+            (pos_offset + 1 <= kv_cache.max_seq_len) and (soft_prompt == null) and
+            !use_loopcd and (greedy_pick_out != null) and
+            (D <= 4096) and (self.cfg.intermediate_size <= 2048) and
+            (self.cfg.n_routed_experts <= 512) and (self.cfg.num_experts_per_tok <= 16) and
+            (hq_max * dh_max <= 4096) and
+            (self.cfg.sconv_kernel_size <= 8) and (dh_max <= 128) and
+            (self.cfg.d_rel <= 128) and (V > 0) and
+            (D % 16 == 0) and (self.cfg.intermediate_size % 16 == 0);
+
+        var graph_key: DecodeGraphKey = undefined;
+        var graph_pos_gpu: ?*const anyopaque = null;
+        var graph_out_pair_gpu: ?*anyopaque = null;
+        var host_pair_graph: ?*[2]u32 = null;
+
+        if (can_use_graph) {
+            graph_key = .{
+                .kv_hash = computeKvCacheHash(kv_cache),
+                .arena_base = @intFromPtr(self.arena.base),
+                .passes = passes,
+                .pinned_prefix_len = pinned_prefix_len,
+                .kv_max_seq_len = kv_cache.max_seq_len,
+                .loop_share_cache = kv_cache.loop_share_cache,
+            };
+            const io_gpu = try self.ensureDecodeGraphIoGpu();
+            const pos_gpu: *anyopaque = io_gpu;
+            const out_pair_gpu: *anyopaque = rocm.hip.ptrAdd(io_gpu, 16).?;
+            const host_pair = try self.ensurePinnedSamplePair();
+            const host_pos = try self.ensurePinnedSamplePos();
+            host_pos.* = pos_offset;
+
+            // Fast path: HIP Graph replay (1 driver call for all ~650 decode kernels!)
+            if (self.decode_graph_exec != null and self.decode_graph_key != null and std.meta.eql(self.decode_graph_key.?, graph_key)) {
+                try self.hip_ctx.memcpyAsync(self.decode_graph_embed_gpu.?, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(pos_gpu, @ptrCast(host_pos), @sizeOf(u32), .HostToDevice, self.compute_stream);
+                try self.hip_ctx.graphLaunch(self.decode_graph_exec, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair_gpu, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                greedy_pick_out.?.* = .{
+                    .token = host_pair[0],
+                    .logprob = @bitCast(host_pair[1]),
+                };
+                return false;
+            }
+
+            // Cache miss: invalidate previous graph and prepare to capture
+            self.invalidateDecodeGraph();
+            graph_pos_gpu = pos_gpu;
+            graph_out_pair_gpu = out_pair_gpu;
+            host_pair_graph = host_pair;
+        }
+
         const hidden_bf16 = try self.arena.alloc(embed_bytes);
         try self.hip_ctx.memcpyAsync(hidden_bf16, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+        if (can_use_graph) {
+            const host_pos = try self.ensurePinnedSamplePos();
+            try self.hip_ctx.memcpyAsync(self.decode_graph_io_gpu.?, @ptrCast(host_pos), @sizeOf(u32), .HostToDevice, self.compute_stream);
+            try self.hip_ctx.streamBeginCapture(self.compute_stream, .ThreadLocal);
+        }
+        var capturing_graph = can_use_graph;
+        errdefer if (capturing_graph) {
+            if (self.hip_ctx.streamEndCapture(self.compute_stream)) |g| {
+                self.hip_ctx.graphDestroy(g) catch {};
+            } else |_| {}
+        };
+
         var cur_h = try self.arena.alloc(td_f32);
         var next_h = try self.arena.alloc(td_f32);
         try self.moe.bf16ToFp32(hidden_bf16, cur_h, @as(usize, T) * D, self.compute_stream);
@@ -4047,7 +4275,7 @@ pub const Inkling2Engine = struct {
         // 1. Prelude
         var l: u32 = 0;
         while (l < core_start) : (l += 1) {
-            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, false);
+            try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, false, graph_pos_gpu);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -4062,7 +4290,6 @@ pub const Inkling2Engine = struct {
         const pre_loop_n_blocks = cur_n_blocks;
 
         // LoopCD amateur capture buffers
-        const use_loopcd = loopcd.enabled and passes >= 2 and loopcd.contrast_pass >= 1 and loopcd.contrast_pass < passes;
         const amateur_h = if (use_loopcd) try self.arena.alloc(td_f32) else null;
         const amateur_blocks = if (use_loopcd) try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32)) else null;
         var amateur_n_blocks: u32 = 0;
@@ -4137,7 +4364,7 @@ pub const Inkling2Engine = struct {
                     }
                     maybe_msgs = msg_buf;
                 }
-                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, pre_attn_res, step_next_h, kv_cache, false);
+                try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, pre_attn_res, step_next_h, kv_cache, false, graph_pos_gpu);
                 if (self.cfg.isBlockBoundary(phys_l)) {
                     try self.helpers.packBlockStates(cur_blocks, cur_h, step_alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                     if (blocks_is_preloop) {
@@ -4200,14 +4427,32 @@ pub const Inkling2Engine = struct {
         }
 
         // 4. Expert Coda + Final BlockAttnRes + Final Norm + Last-Token LM Head (readonly_cache = false)
-        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out, greedy_pick_out);
+        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out, greedy_pick_out, graph_pos_gpu, graph_out_pair_gpu);
+
+        if (capturing_graph) {
+            const graph = try self.hip_ctx.streamEndCapture(self.compute_stream);
+            capturing_graph = false;
+            defer self.hip_ctx.graphDestroy(graph) catch {};
+            const graph_exec = try self.hip_ctx.graphInstantiate(graph);
+            self.decode_graph_exec = graph_exec;
+            self.decode_graph_key = graph_key;
+            self.decode_graph_embed_gpu = hidden_bf16;
+
+            try self.hip_ctx.graphLaunch(graph_exec, self.compute_stream);
+            try self.hip_ctx.memcpyAsync(@ptrCast(host_pair_graph.?), graph_out_pair_gpu.?, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+            greedy_pick_out.?.* = .{
+                .token = host_pair_graph.?[0],
+                .logprob = @bitCast(host_pair_graph.?[1]),
+            };
+            return false;
+        }
 
         // 5. Branch C: LoopCD-Logits runs amateur Coda + LM Head with `readonly_cache = true` (zero KV/SConv mutation!)
         if (use_loopcd and loopcd.mode == .logits) {
-            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out, null);
+            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out, null, null, null);
         }
 
-        _ = V;
         return use_loopcd;
     }
 
@@ -4224,6 +4469,8 @@ pub const Inkling2Engine = struct {
         readonly_cache: bool,
         last_logits_out: []f32,
         greedy_pick_out: ?*SamplePick,
+        graph_pos_gpu: ?*const anyopaque,
+        graph_out_pair_gpu: ?*anyopaque,
     ) !void {
         const mark = self.arena.mark();
         defer self.arena.resetTo(mark);
@@ -4242,7 +4489,7 @@ pub const Inkling2Engine = struct {
 
         var l: u32 = core_end;
         while (l < self.cfg.num_hidden_layers) : (l += 1) {
-            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, readonly_cache);
+            try self.runLayerForward(l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, readonly_cache, graph_pos_gpu);
             if (self.cfg.isBlockBoundary(l)) {
                 try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, T, cur_n_blocks, D, self.compute_stream);
                 std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
@@ -4283,8 +4530,13 @@ pub const Inkling2Engine = struct {
                 const part_max = try self.arena.alloc(256 * @sizeOf(f32));
                 const part_idx = try self.arena.alloc(256 * @sizeOf(u32));
                 const part_sum = try self.arena.alloc(256 * @sizeOf(f64));
-                const out_pair = try self.arena.alloc(2 * @sizeOf(u32));
+                const out_pair = if (graph_out_pair_gpu) |gop| gop else try self.arena.alloc(2 * @sizeOf(u32));
                 try self.helpers.logitsGreedyArgmaxLse(logits_gpu, part_max, part_idx, part_sum, out_pair, V, self.compute_stream);
+
+                if (graph_out_pair_gpu != null) {
+                    // During HIP Graph capture, D2H readback and sync happen after hipGraphLaunch.
+                    return;
+                }
 
                 const host_pair = try self.ensurePinnedSamplePair();
                 try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
