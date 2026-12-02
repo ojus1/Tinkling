@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("e2e-grpo-r8" "moe-ragged-r8" "fa2-loop-r8")
+LANES=("dspark-http-r9" "verify-grpo-r9" "train-fa2-r9")
 
 lane_files() {
   case "$1" in
-    e2e-grpo-r8)   echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
-    moe-ragged-r8) echo "kernels/moe_quant.hip src/rocm/hipblaslt.zig kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
-    fa2-loop-r8)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip" ;;
+    dspark-http-r9) echo "kernels/dspark.hip src/model/dspark.zig src/model/prefix_kv_cache.zig src/server/chat_api.zig src/server/tokenizer.zig src/server/http.zig" ;;
+    verify-grpo-r9) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
+    train-fa2-r9)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip kernels/moe_quant.hip kernels/loss_optim.hip src/kernels/moe_loss.zig src/rocm/hipblaslt.zig" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    e2e-grpo-r8)   echo "real" ;;
-    moe-ragged-r8) echo "real" ;;
-    fa2-loop-r8)   echo "real" ;;
+    dspark-http-r9) echo "real" ;;
+    verify-grpo-r9) echo "real" ;;
+    train-fa2-r9)   echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    e2e-grpo-r8)
-      echo "SKYRL-TX E2E GRPO/RL ROLLOUT + STOCHASTIC GRAPH ENGINE (35% e2e_rl_step_ms + 25% decode_tok_s!). Right now sampleGroup(G=4, T=0.8, 16 tokens) is MASSIVELY bottlenecked because: (1) temperature > 0 falls OFF HIP Graph and copies 804 KB of FP32 logits D2H + CPU-scans 201,024 floats every token! Implement exact GPU-side stochastic sampling (e.g. Gumbel-Max or CDF with deterministic per-step seed + FP64-accumulated LSE for exact log_softmax(z/T) logprob) inside the HIP Graph (passing pos + seed + inv_temp in decode_graph_io_gpu)! (2) sampleGroup() currently runs 4 separate 128-token prefills AND reads 5.38 GB weights 4x per decode token! Implement shared-prefix prefill (prefill prompt ONCE, clone/snapshot KV+SConv state to G slots, or batched B=4 decode reading weights ONCE per step!). MUST pass ALL e2e_ok guards: greedy sampleGroup(T=0) matches sample(T=0) tokens+logprobs, G=4 stochastic rollouts are diverse, finite, deterministic for same seed, and peak VRAM < 22.5 GiB! Also keep T=1 greedy decode fast or faster!"
+    dspark-http-r9)
+      echo "DSPARK SPECULATOR + LIVE OPENAI/ANTHROPIC HTTP TTFT & TPS (45% of combined_score: 20% HTTP TPS + 15% dspark_tok_s + 10% HTTP cold+cached TTFT!). Right now DSpark proposeBlock takes ~5.2ms (24 tiny M=8 hipBLASLt GEMMs + ungraphed RNN steps) and live HTTP cached TTFT is ~283ms (cold ~389ms). Attack: (1) HIP-Graph DsparkEngine.proposeBlock AND replace its 24 tiny M=8 hipBLASLt GEMMs with fused Wave32 B=8 kernels (using u32x4 + v_dot2_f32_bf16, fused QKV and Gate+Up projections!) so propose drops 5.2ms -> ~1.5-2.0ms! (2) Vectorize dspark_folded_argmax_stage1 (u32x4 loads of fold_w), dspark_rnn_proj_gemv (u32x4), dspark_block_attn (v_dot2_f32_bf16 + u32x4), and dspark_verify_greedy_stage1 (float4). (3) Optimize prefix_kv_cache.zig (avoid synchronous D2H stalling before first token; keep Turn 3 hitting full ~380 tokens via exact assistant JSON rendering in chat_api.zig!) and fast tokenizer/SSE paths. MUST keep dspark_parity_ok=true, cached_tokens_total>=400, Peak VRAM < 22.5 GiB, and all 12/12 HTTP/BFCL/AIME checks green!"
       ;;
-    moe-ragged-r8)
-      echo "SKYRL-TX RAGGED/GROUPED MoE + #1 TRAINING & REAL-MODEL BOTTLENECK (48x MoE-128 = 51% of 12K train AND huge share of real e2e_fwd_only_ms + real_fwdbwd_ms!). Attack BOTH real T=128 forward/backward AND 12K training: (1) For small-T (T<=256, i.e. prefill, e2e_fwd_only_ms, real_fwdbwd_ms), 128*8/128 = ~8 tokens/expert! Currently we dequantize ALL 128 experts + do 8 hipStreamSynchronize D2H stalls + launch 128 tiny hipBLASLt GEMMs per layer (384 host syncs / 6144 tiny GEMMs per forward!). Build a GPU-driven small-batch direct NVFP4/MXFP8 MoE kernel (zero host sync, reads only active experts!) OR eliminate per-chunk hipStreamSynchronize across all T by copying all 129 expert offsets once per layer (or GPU-side grouped GEMM)! (2) Optimize 12K MoE kernels (moe_scatter_add_bwd, moe_gather_bwd_add, moe_chunk_build_map, moe_dequant, T=1 MoE decode). MUST pass all 7/7 FP64 guards-oracle checks!"
+    verify-grpo-r9)
+      echo "DSPARK T=8 TARGET VERIFY (48.6ms -> <20ms!) + E2E GRPO RL STEP + PREFILL (65% combined_score impact: 20% HTTP TPS + 15% dspark_tok_s + 25% e2e_rl_step_ms + 5% decode_tok_s!). THIS IS THE #1 LEVER IN THE ENTIRE SYSTEM: right now DSpark gets 2.4-4.8 tok/step, but ungraphed T=8 verify takes 48.6ms (vs 18ms for B=4 GRPO HIP Graph!). Attack: (1) HIP-Graph T=8 (or T=verify_T) DSpark verify (pass pos_offset via GPU pointer, eliminate ~1,500 eager launches + 192 separate trace memcpys per verify step by writing sconv trace inside fused kernels!). (2) Compact active-expert small-batch MoE in kernels/attn_ops.hip (moe_small_batch_build_map outputs compact active expert list so w13_swiglu and w2_scatter only launch ~40 active experts instead of grid.y=128; add m_tile==1 & m_tile==2 unrolled fast paths for NVFP4 & MXFP8 since 80% of experts at T=8 have 1-2 tokens; use v_dot2_f32_bf16!). (3) Fuse T<=8 rmsnorm_f32_to_bf16, block_attn_res, message_gate, and optimize flash_attn_prefill_kv_cache (also boosts cold/cached HTTP TTFT!). MUST keep dspark_parity_ok=true, T=1-vs-PF max_diff < 0.08, Paris canary > -1.5, Peak VRAM < 22.5 GiB!"
       ;;
-    fa2-loop-r8)
-      echo "FLASHATTENTION-2 (12K/64K + T=128 REAL E2E) + BLOCK ATTNRES / MESSAGEGATE + 64K DECODING! Attack (1) Global & SWA FA2 backward in kernels/flash_attn_inkling.hip (fast exp2f LOG2E softmax recompute, register-cached LSE/D, ILP pipelining — DO NOT use unioned LDS which regressed SWA!); (2) Small-T (T=128) FA2 fwd/bwd & BlockAttnRes/MessageGate in kernels/loop_res.hip to speed up real e2e_fwd_only_ms, real_fwdbwd_ms, and prefill_tok_s (avoid low CU occupancy on T=128!); (3) 64K decode attention (dk_64k_48pass_ms) Split-K / GQA-3 sharing. MUST pass all 7/7 FP64 guards-oracle checks!"
+    train-fa2-r9)
+      echo "12K P=3 TRAINING KERNELS (20% train_p3_tok_s) + E2E FwdOnly/ELM FwdBwd (25% e2e_rl_step_ms) + 64K DECODE ATTN (5% dk_64k_48pass_ms)! Attack: (1) kernels/moe_quant.hip (48x MoE-128 = 51% of 12K train!): optimize NVFP4/MXFP8 dequantization (LDS e4m3 LUT + u32x4), moe_scatter_add_bwd, moe_gather_bwd_add, moe_chunk_build_map; (2) kernels/flash_attn_inkling.hip: v_dot2_f32_bf16 in Global/SWA FA2 fwd & bwd, small-T (T=128) occupancy for real prefill/FwdOnly/ELM FwdBwd, and 64K decode attention Split-K; (3) kernels/loop_res.hip & kernels/loss_optim.hip: vectorized BlockAttnRes / MessageGate / Softcap CE. MUST pass all 7/7 FP64 guards-oracle checks and Peak VRAM < 22.5 GiB!"
       ;;
   esac
 }
@@ -123,9 +123,9 @@ STRICT LANE OWNERSHIP (NEVER edit files outside your lane!):
 Instructions:
 1. Read \`.auto/prompt.md\`, \`.auto/ideas.md\`, \`.auto/leaderboard.md\`, and \`.auto/dead_ends.md\` (if present).
 2. Inspect your owned files and implement ONE focused, clean optimization inside your owned files ONLY.
-3. Verify it compiles cleanly with \`~/.local/bin/zig build ar-bins -Doptimize=ReleaseFast\`.
+3. Verify it compiles cleanly with \`~/.local/bin/zig build -Doptimize=ReleaseFast && ~/.local/bin/zig build ar-bins -Doptimize=ReleaseFast\`.
 4. DO NOT run \`.auto/run_experiment.py\`, DO NOT run GPU tests/benchmarks (\`test-model\`, \`guards-oracle\`, \`bench-*\`), DO NOT write ad-hoc Python hipRTC compile scripts or \`glob('/usr/lib/**')\`, DO NOT run \`git commit\`, and NEVER touch \`tests/\`, \`.auto/checks.sh\`, or files owned by other lanes. The harness runs all GPU benchmarks and full FP64/Zig checks automatically right after you exit!
-5. As soon as \`zig build ar-bins -Doptimize=ReleaseFast\` succeeds, immediately write \`.auto/next_experiment.json\` and EXIT:
+5. As soon as \`zig build -Doptimize=ReleaseFast && zig build ar-bins -Doptimize=ReleaseFast\` succeeds, immediately write \`.auto/next_experiment.json\` and EXIT:
    {"description": "<short 3-8 word summary>", "hypothesis": "<why this improves your target metric>", "learning": "<takeaway from prior runs>"}
 EOF
 )"
