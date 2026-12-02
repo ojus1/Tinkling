@@ -96,6 +96,12 @@ __device__ __forceinline__ f32x8 wmma_bf16(bf16x16 a, bf16x16 b, f32x8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
 
+__device__ __forceinline__ float dot2_f32_bf16(u32 a, u32 b, float c) {
+    float out;
+    asm("v_dot2_f32_bf16 %0, %1, %2, %3" : "=v"(out) : "v"(a), "v"(b), "v"(c));
+    return out;
+}
+
 __device__ __forceinline__ float dot_bf16x16_u32x4(
     u32x4 a0,
     u32x4 a1,
@@ -104,20 +110,14 @@ __device__ __forceinline__ float dot_bf16x16_u32x4(
 ) {
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    #pragma unroll
-    for (u32 w = 0u; w < 4u; ++w) {
-        u32 av = a0[w];
-        u32 bv = b0[w];
-        acc0 = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc0);
-        acc1 = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc1);
-    }
-    #pragma unroll
-    for (u32 w = 0u; w < 4u; ++w) {
-        u32 av = a1[w];
-        u32 bv = b1[w];
-        acc0 = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc0);
-        acc1 = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc1);
-    }
+    acc0 = dot2_f32_bf16(a0[0], b0[0], acc0);
+    acc1 = dot2_f32_bf16(a0[1], b0[1], acc1);
+    acc0 = dot2_f32_bf16(a0[2], b0[2], acc0);
+    acc1 = dot2_f32_bf16(a0[3], b0[3], acc1);
+    acc0 = dot2_f32_bf16(a1[0], b1[0], acc0);
+    acc1 = dot2_f32_bf16(a1[1], b1[1], acc1);
+    acc0 = dot2_f32_bf16(a1[2], b1[2], acc0);
+    acc1 = dot2_f32_bf16(a1[3], b1[3], acc1);
     return acc0 + acc1;
 }
 
@@ -1761,18 +1761,13 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
         phase2_start = (win_min / FA_FWD_BC) * FA_FWD_BC;
     }
 
-    // Load & pre-unpack thread's rel_states[i, 0..15] * LOG2E into 16 FP32 VGPRs for Rel-Active Phase 2 / SWA
-    float rs_f[16];
+    // Keep thread's raw BF16 rel_states[i, 0..15] in 8 VGPRs for native v_dot2_f32_bf16
+    u32x4 rs0 = {0u, 0u, 0u, 0u};
+    u32x4 rs1 = {0u, 0u, 0u, 0u};
     if (q_valid) {
         const u16* rsp = rel_states + ((u64)i * H_q + h_q) * 16u;
-        u32x4 rs0 = *reinterpret_cast<const u32x4*>(rsp);
-        u32x4 rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
-        unpack_bf16x16_u32x4(rs0, rs1, rs_f);
-        #pragma unroll
-        for (u32 u = 0u; u < 16u; ++u) rs_f[u] *= FA_LOG2E;
-    } else {
-        #pragma unroll
-        for (u32 u = 0u; u < 16u; ++u) rs_f[u] = 0.0f;
+        rs0 = *reinterpret_cast<const u32x4*>(rsp);
+        rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
     }
 
     // Phase 2 (Global rel/boundary) or full SWA loop
@@ -1857,7 +1852,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
                     u32 dd = dist_base - kj;
                     u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
                     u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                    float v = s_sub[ks][r] * scale_log2 + dot_f32x16_bf16x16_u32x4(rs_f, rp0, rp1);
+                    float v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
                     s_sub[ks][r] = v;
                     m_local = fmaxf(m_local, v);
                 }
@@ -1878,7 +1873,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
                                 u32 dd = dist - dist_lo;
                                 u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
                                 u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                                v += dot_f32x16_bf16x16_u32x4(rs_f, rp0, rp1);
+                                v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, v);
                             }
                         }
                         s_sub[ks][r] = v;
@@ -2685,18 +2680,13 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
         phase2_start = (win_min / FA_BWD_TILE_K) * FA_BWD_TILE_K;
     }
 
-    // Load & pre-unpack rel_states[i, 0..15] * LOG2E and zero drs_reg[16] only for Phase 2 / SWA
-    float rs_f[16];
+    // Keep thread's raw BF16 rel_states[i, 0..15] in 8 VGPRs for native v_dot2_f32_bf16
+    u32x4 rs0 = {0u, 0u, 0u, 0u};
+    u32x4 rs1 = {0u, 0u, 0u, 0u};
     if (q_valid) {
         const u16* rsp = rel_states + ((u64)i * H_q + h_q) * 16u;
-        u32x4 rs0 = *reinterpret_cast<const u32x4*>(rsp);
-        u32x4 rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
-        unpack_bf16x16_u32x4(rs0, rs1, rs_f);
-        #pragma unroll
-        for (u32 u = 0u; u < 16u; ++u) rs_f[u] *= FA_LOG2E;
-    } else {
-        #pragma unroll
-        for (u32 u = 0u; u < 16u; ++u) rs_f[u] = 0.0f;
+        rs0 = *reinterpret_cast<const u32x4*>(rsp);
+        rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
     }
 
     float drs_reg[16];
@@ -2809,17 +2799,12 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
                     u32 dd = dist_base - kj;
                     u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
                     u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                    float rp_f[16];
-                    unpack_bf16x16_u32x4(rp0, rp1, rp_f);
-                    float sc = fmaf(s_sub[ks][r], scale_log2, neg_lse_log2) + dot_f32x16(rs_f, rp_f);
+                    float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, fmaf(s_sub[ks][r], scale_log2, neg_lse_log2));
                     float p_ij = exp2f(sc);
                     float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
                     s_sub[ks][r] = ds_ij;
                     if (accum_drs) {
-                        #pragma unroll
-                        for (u32 u = 0u; u < 16u; ++u) {
-                            drs_reg[u] = fmaf(ds_ij, rp_f[u], drs_reg[u]);
-                        }
+                        accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
                     }
                 }
             }
@@ -2835,26 +2820,23 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
                     if (att) {
                         float sc = fmaf(s_sub[ks][r], scale_log2, neg_lse_log2);
                         bool in_rel = false;
-                        float rp_f[16];
+                        u32x4 rp0 = {0u, 0u, 0u, 0u};
+                        u32x4 rp1 = {0u, 0u, 0u, 0u};
                         if (tile_has_rel) {
                             u32 dist = i - j;
                             if (dist < rel_extent) {
                                 in_rel = true;
                                 u32 dd = dist - dist_lo;
-                                u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
-                                u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                                unpack_bf16x16_u32x4(rp0, rp1, rp_f);
-                                sc += dot_f32x16(rs_f, rp_f);
+                                rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                                rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                                sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, sc);
                             }
                         }
                         float p_ij = exp2f(sc);
                         float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
                         s_sub[ks][r] = ds_ij;
                         if (in_rel && accum_drs) {
-                            #pragma unroll
-                            for (u32 u = 0u; u < 16u; ++u) {
-                                drs_reg[u] = fmaf(ds_ij, rp_f[u], drs_reg[u]);
-                            }
+                            accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
                         }
                     } else {
                         s_sub[ks][r] = 0.0f;
