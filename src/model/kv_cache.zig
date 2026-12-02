@@ -426,3 +426,177 @@ pub const HybridKvCache = struct {
         return total;
     }
 };
+
+
+/// Lightweight per-sequence suffix KV + SConv state for lockstep batched GRPO decoding (`B <= 4`),
+/// sharing the prompt prefix KV `[0..prefix_len)` directly from `HybridKvCache` (~46 MiB for B=4, suffix_cap=32).
+pub const BatchDecodeState = struct {
+    pub const BatchKvSlot = struct {
+        k_suffix: ?*anyopaque = null,
+        v_suffix: ?*anyopaque = null,
+        bytes_per_side: usize = 0,
+    };
+
+    pub const BatchConvSlot = struct {
+        k_state: ?*anyopaque = null,
+        v_state: ?*anyopaque = null,
+        attn_state: ?*anyopaque = null,
+        mlp_state: ?*anyopaque = null,
+        kv_state_bytes_per_seq: usize = 0,
+        hidden_state_bytes_per_seq: usize = 0,
+    };
+
+    allocator: std.mem.Allocator,
+    hip_ctx: *const rocm.Hip,
+    cfg: config.ModelConfig,
+    batch_cap: u32,
+    suffix_cap: u32,
+    active_passes: u32,
+    loop_share_cache: bool,
+    kv_slots: []BatchKvSlot,
+    conv_slots: []BatchConvSlot,
+    total_vram_bytes: usize = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        hip_ctx: *const rocm.Hip,
+        cfg: config.ModelConfig,
+        batch_cap: u32,
+        suffix_cap: u32,
+        active_passes: u32,
+        loop_share_cache: bool,
+    ) !BatchDecodeState {
+        const n_visits = cfg.numLayerVisits(active_passes);
+        const n_kv_slots = cfg.kvCacheLayerCount(active_passes, loop_share_cache);
+
+        const kv_slots = try allocator.alloc(BatchKvSlot, n_kv_slots);
+        errdefer allocator.free(kv_slots);
+        @memset(kv_slots, .{});
+
+        const conv_slots = try allocator.alloc(BatchConvSlot, n_visits);
+        errdefer allocator.free(conv_slots);
+        @memset(conv_slots, .{});
+
+        var self = BatchDecodeState{
+            .allocator = allocator,
+            .hip_ctx = hip_ctx,
+            .cfg = cfg,
+            .batch_cap = batch_cap,
+            .suffix_cap = suffix_cap,
+            .active_passes = active_passes,
+            .loop_share_cache = loop_share_cache,
+            .kv_slots = kv_slots,
+            .conv_slots = conv_slots,
+        };
+        errdefer self.deinit();
+
+        var slot_idx: u32 = 0;
+        while (slot_idx < n_kv_slots) : (slot_idx += 1) {
+            const phys_layer = HybridKvCache.physicalLayerForVisit(cfg, slot_idx);
+            const n_kv = cfg.numKvHeads(phys_layer);
+            const hd = cfg.headDim(phys_layer);
+            const bytes = @as(usize, batch_cap) * @as(usize, suffix_cap) * @as(usize, n_kv) * @as(usize, hd) * @sizeOf(u16);
+            const k_ptr = try hip_ctx.malloc(@max(bytes, 256));
+            errdefer hip_ctx.free(k_ptr) catch {};
+            const v_ptr = try hip_ctx.malloc(@max(bytes, 256));
+            errdefer hip_ctx.free(v_ptr) catch {};
+            self.kv_slots[slot_idx] = .{
+                .k_suffix = k_ptr,
+                .v_suffix = v_ptr,
+                .bytes_per_side = bytes,
+            };
+            self.total_vram_bytes += 2 * @max(bytes, 256);
+        }
+
+        const hist_taps: usize = if (cfg.sconv_kernel_size > 1) cfg.sconv_kernel_size - 1 else 1;
+        var visit_idx: u32 = 0;
+        while (visit_idx < n_visits) : (visit_idx += 1) {
+            const phys_layer = HybridKvCache.physicalLayerForVisit(cfg, visit_idx);
+            const kv_dim = @as(usize, cfg.numKvHeads(phys_layer)) * @as(usize, cfg.headDim(phys_layer));
+            const kv_bytes_1 = kv_dim * hist_taps * @sizeOf(f32);
+            const h_bytes_1 = @as(usize, cfg.hidden_size) * hist_taps * @sizeOf(f32);
+            const kv_bytes = @as(usize, batch_cap) * kv_bytes_1;
+            const h_bytes = @as(usize, batch_cap) * h_bytes_1;
+
+            const ks = try hip_ctx.malloc(@max(kv_bytes, 256));
+            const vs = try hip_ctx.malloc(@max(kv_bytes, 256));
+            const as = try hip_ctx.malloc(@max(h_bytes, 256));
+            const ms = try hip_ctx.malloc(@max(h_bytes, 256));
+
+            self.conv_slots[visit_idx] = .{
+                .k_state = ks,
+                .v_state = vs,
+                .attn_state = as,
+                .mlp_state = ms,
+                .kv_state_bytes_per_seq = kv_bytes_1,
+                .hidden_state_bytes_per_seq = h_bytes_1,
+            };
+            self.total_vram_bytes += 2 * @max(kv_bytes, 256) + 2 * @max(h_bytes, 256);
+        }
+
+        return self;
+    }
+
+    pub fn deinit(self: *BatchDecodeState) void {
+        for (self.kv_slots) |s| {
+            if (s.k_suffix) |p| self.hip_ctx.free(p) catch {};
+            if (s.v_suffix) |p| self.hip_ctx.free(p) catch {};
+        }
+        for (self.conv_slots) |c| {
+            if (c.k_state) |p| self.hip_ctx.free(p) catch {};
+            if (c.v_state) |p| self.hip_ctx.free(p) catch {};
+            if (c.attn_state) |p| self.hip_ctx.free(p) catch {};
+            if (c.mlp_state) |p| self.hip_ctx.free(p) catch {};
+        }
+        self.allocator.free(self.kv_slots);
+        self.allocator.free(self.conv_slots);
+    }
+
+    pub fn kvSlot(self: *const BatchDecodeState, physical_layer: u32, pass_idx: u32) *const BatchKvSlot {
+        const id = self.cfg.kvCacheLayerId(physical_layer, pass_idx, self.loop_share_cache);
+        return &self.kv_slots[id];
+    }
+
+    pub fn convSlot(self: *const BatchDecodeState, physical_layer: u32, pass_idx: u32) *const BatchConvSlot {
+        const id = self.cfg.convLayerId(physical_layer, pass_idx);
+        return &self.conv_slots[id];
+    }
+
+    /// Replicate the prefix SConv states from `kv` to sequences `0..B-1` on GPU (zero host sync).
+    pub fn copyPrefixConvFrom(self: *const BatchDecodeState, kv: *const HybridKvCache, B: u32, stream: rocm.hip.hipStream_t) !void {
+        for (self.conv_slots, 0..) |dst, v| {
+            const src = kv.conv_slots[v];
+            var b: u32 = 0;
+            while (b < B) : (b += 1) {
+                const kv_off = @as(usize, b) * dst.kv_state_bytes_per_seq;
+                const h_off = @as(usize, b) * dst.hidden_state_bytes_per_seq;
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst.k_state, kv_off), src.k_state, dst.kv_state_bytes_per_seq, .DeviceToDevice, stream);
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst.v_state, kv_off), src.v_state, dst.kv_state_bytes_per_seq, .DeviceToDevice, stream);
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst.attn_state, h_off), src.attn_state, dst.hidden_state_bytes_per_seq, .DeviceToDevice, stream);
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst.mlp_state, h_off), src.mlp_state, dst.hidden_state_bytes_per_seq, .DeviceToDevice, stream);
+            }
+        }
+    }
+
+    pub fn computeHash(self: *const BatchDecodeState) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        const mix = struct {
+            inline fn f(acc: u64, val: u64) u64 {
+                return (acc ^ val) *% 0x100000001b3;
+            }
+        }.f;
+        h = mix(h, self.batch_cap);
+        h = mix(h, self.suffix_cap);
+        for (self.kv_slots) |s| {
+            h = mix(h, @intFromPtr(s.k_suffix));
+            h = mix(h, @intFromPtr(s.v_suffix));
+        }
+        for (self.conv_slots) |c| {
+            h = mix(h, @intFromPtr(c.k_state));
+            h = mix(h, @intFromPtr(c.v_state));
+            h = mix(h, @intFromPtr(c.attn_state));
+            h = mix(h, @intFromPtr(c.mlp_state));
+        }
+        return h;
+    }
+};

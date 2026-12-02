@@ -220,6 +220,18 @@ const HelperKernels = struct {
     fn_moe_router_gemv_t1: rocm.hip.hipFunction_t,
     fn_moe_router_topk_t1: rocm.hip.hipFunction_t,
     fn_flash_attn_decode_graph_t1: rocm.hip.hipFunction_t,
+    // Batched B <= 4 shared-prefix GRPO decode kernels loaded from `attn.ops_mod`
+    fn_gemv_attn_in_b: rocm.hip.hipFunction_t,
+    fn_gemv_gated_wo_b: rocm.hip.hipFunction_t,
+    fn_gemv_lm_head_b: rocm.hip.hipFunction_t,
+    fn_moe_router_gemv_b: rocm.hip.hipFunction_t,
+    fn_moe_batch_dedup_experts: rocm.hip.hipFunction_t,
+    fn_moe_decode_w13_swiglu_dedup_b: rocm.hip.hipFunction_t,
+    fn_moe_decode_w2_reduce_dedup_b: rocm.hip.hipFunction_t,
+    fn_attn_prep_kv_b: rocm.hip.hipFunction_t,
+    fn_flash_attn_decode_graph_b: rocm.hip.hipFunction_t,
+    fn_logits_sample_stage1_b: rocm.hip.hipFunction_t,
+    fn_logits_sample_stage2_b: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -266,6 +278,17 @@ const HelperKernels = struct {
             .fn_moe_router_gemv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_gemv_t1"),
             .fn_moe_router_topk_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_topk_t1"),
             .fn_flash_attn_decode_graph_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_decode_graph_t1"),
+            .fn_gemv_attn_in_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_attn_in_b"),
+            .fn_gemv_gated_wo_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_gated_wo_b"),
+            .fn_gemv_lm_head_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_lm_head_b"),
+            .fn_moe_router_gemv_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_gemv_b"),
+            .fn_moe_batch_dedup_experts = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_batch_dedup_experts"),
+            .fn_moe_decode_w13_swiglu_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w13_swiglu_dedup_b"),
+            .fn_moe_decode_w2_reduce_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w2_reduce_dedup_b"),
+            .fn_attn_prep_kv_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_b"),
+            .fn_flash_attn_decode_graph_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_decode_graph_b"),
+            .fn_logits_sample_stage1_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_sample_stage1_b"),
+            .fn_logits_sample_stage2_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_sample_stage2_b"),
         };
     }
 
@@ -1167,6 +1190,754 @@ const HelperKernels = struct {
         };
         try self.hip_ctx.launchKernel(self.fn_moe_router_topk_t1, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params2);
     }
+
+    // ---- Batched B <= 4 shared-prefix decode launch wrappers ----
+
+    fn rmsnormF32ToBf16B(
+        self: *const HelperKernels,
+        B: u32,
+        n_vecs: u32,
+        x0: ?*const anyopaque,
+        w0: ?*const anyopaque,
+        y0: ?*anyopaque,
+        x1: ?*const anyopaque,
+        w1: ?*const anyopaque,
+        y1: ?*anyopaque,
+        x2: ?*const anyopaque,
+        w2: ?*const anyopaque,
+        y2: ?*anyopaque,
+        D: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or n_vecs == 0 or D == 0) return;
+        var p_x0 = x0;
+        var p_w0 = w0;
+        var p_y0 = y0;
+        var p_x1 = x1;
+        var p_w1 = w1;
+        var p_y1 = y1;
+        var p_x2 = x2;
+        var p_w2 = w2;
+        var p_y2 = y2;
+        var a_d = D;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x0), @ptrCast(&p_w0), @ptrCast(&p_y0),
+            @ptrCast(&p_x1), @ptrCast(&p_w1), @ptrCast(&p_y1),
+            @ptrCast(&p_x2), @ptrCast(&p_w2), @ptrCast(&p_y2),
+            @ptrCast(&a_d),  @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_rmsnorm_f32_to_bf16_t1, .{ n_vecs, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn sconvStaticResB(
+        self: *const HelperKernels,
+        B: u32,
+        x: ?*const anyopaque,
+        w_bf16: ?*const anyopaque,
+        state_io: ?*anyopaque,
+        res_in: ?*const anyopaque,
+        res_out: ?*anyopaque,
+        C: u32,
+        K: u32,
+        update_state: bool,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or C == 0) return;
+        var p_x = x;
+        var p_w = w_bf16;
+        var p_s = state_io;
+        var p_ri = res_in;
+        var p_ro = res_out;
+        var a_c = C;
+        var a_k = K;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_w), @ptrCast(&p_s), @ptrCast(&p_ri), @ptrCast(&p_ro),
+            @ptrCast(&a_c), @ptrCast(&a_k), @ptrCast(&a_upd),
+        };
+        try self.hip_ctx.launchKernel(self.fn_sconv_static_res_t1, .{ grid1d(C), B, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn msgGateDownB(
+        self: *const HelperKernels,
+        B: u32,
+        n_gates: u32,
+        h0: ?*const anyopaque,
+        m0: ?*const anyopaque,
+        dw0: ?*const anyopaque,
+        gl0: ?*anyopaque,
+        h1: ?*const anyopaque,
+        m1: ?*const anyopaque,
+        dw1: ?*const anyopaque,
+        gl1: ?*anyopaque,
+        h2: ?*const anyopaque,
+        m2: ?*const anyopaque,
+        dw2: ?*const anyopaque,
+        gl2: ?*anyopaque,
+        D: u32,
+        R: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or n_gates == 0 or D == 0 or R == 0) return;
+        var p_h0 = h0;
+        var p_m0 = m0;
+        var p_dw0 = dw0;
+        var p_gl0 = gl0;
+        var p_h1 = h1;
+        var p_m1 = m1;
+        var p_dw1 = dw1;
+        var p_gl1 = gl1;
+        var p_h2 = h2;
+        var p_m2 = m2;
+        var p_dw2 = dw2;
+        var p_gl2 = gl2;
+        var a_d = D;
+        var a_r = R;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_h0),  @ptrCast(&p_m0),  @ptrCast(&p_dw0), @ptrCast(&p_gl0),
+            @ptrCast(&p_h1),  @ptrCast(&p_m1),  @ptrCast(&p_dw1), @ptrCast(&p_gl1),
+            @ptrCast(&p_h2),  @ptrCast(&p_m2),  @ptrCast(&p_dw2), @ptrCast(&p_gl2),
+            @ptrCast(&a_d),   @ptrCast(&a_r),   @ptrCast(&a_eps),
+        };
+        const gx: u32 = (R + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_msg_gate_down_t1, .{ gx, n_gates, B }, .{ 64, 1, 1 }, 0, stream, &params);
+    }
+
+    fn msgGateMixB(
+        self: *const HelperKernels,
+        B: u32,
+        n_gates: u32,
+        h0: ?*const anyopaque,
+        m0: ?*const anyopaque,
+        gl0: ?*const anyopaque,
+        fw0: ?*const anyopaque,
+        gw0: ?*const anyopaque,
+        out0: ?*anyopaque,
+        h1: ?*const anyopaque,
+        m1: ?*const anyopaque,
+        gl1: ?*const anyopaque,
+        fw1: ?*const anyopaque,
+        gw1: ?*const anyopaque,
+        out1: ?*anyopaque,
+        h2: ?*const anyopaque,
+        m2: ?*const anyopaque,
+        gl2: ?*const anyopaque,
+        fw2: ?*const anyopaque,
+        gw2: ?*const anyopaque,
+        out2: ?*anyopaque,
+        D: u32,
+        R: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or n_gates == 0 or D == 0 or R == 0) return;
+        var p_h0 = h0;
+        var p_m0 = m0;
+        var p_gl0 = gl0;
+        var p_fw0 = fw0;
+        var p_gw0 = gw0;
+        var p_o0 = out0;
+        var p_h1 = h1;
+        var p_m1 = m1;
+        var p_gl1 = gl1;
+        var p_fw1 = fw1;
+        var p_gw1 = gw1;
+        var p_o1 = out1;
+        var p_h2 = h2;
+        var p_m2 = m2;
+        var p_gl2 = gl2;
+        var p_fw2 = fw2;
+        var p_gw2 = gw2;
+        var p_o2 = out2;
+        var a_d = D;
+        var a_r = R;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_h0), @ptrCast(&p_m0), @ptrCast(&p_gl0), @ptrCast(&p_fw0), @ptrCast(&p_gw0), @ptrCast(&p_o0),
+            @ptrCast(&p_h1), @ptrCast(&p_m1), @ptrCast(&p_gl1), @ptrCast(&p_fw1), @ptrCast(&p_gw1), @ptrCast(&p_o1),
+            @ptrCast(&p_h2), @ptrCast(&p_m2), @ptrCast(&p_gl2), @ptrCast(&p_fw2), @ptrCast(&p_gw2), @ptrCast(&p_o2),
+            @ptrCast(&a_d),  @ptrCast(&a_r),
+        };
+        const gx: u32 = (D + 15) / 16;
+        try self.hip_ctx.launchKernel(self.fn_msg_gate_mix_t1, .{ gx, n_gates, B }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn blockAttnResB(
+        self: *const HelperKernels,
+        B: u32,
+        block_states: ?*const anyopaque,
+        partial_state: ?*const anyopaque,
+        queries: ?*const anyopaque,
+        out_f32: ?*anyopaque,
+        w_bf16_0: ?*const anyopaque,
+        w_bf16_1: ?*const anyopaque,
+        w_bf16_2: ?*const anyopaque,
+        y_bf16_0: ?*anyopaque,
+        y_bf16_1: ?*anyopaque,
+        y_bf16_2: ?*anyopaque,
+        N_blocks: u32,
+        Q: u32,
+        D: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or Q == 0 or D == 0) return;
+        var p_blk = block_states;
+        var p_part = partial_state;
+        var p_q = queries;
+        var p_of = out_f32;
+        var p_w0 = w_bf16_0;
+        var p_w1 = w_bf16_1;
+        var p_w2 = w_bf16_2;
+        var p_y0 = y_bf16_0;
+        var p_y1 = y_bf16_1;
+        var p_y2 = y_bf16_2;
+        var a_nb = N_blocks;
+        var a_q = Q;
+        var a_d = D;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_blk), @ptrCast(&p_part), @ptrCast(&p_q),  @ptrCast(&p_of),
+            @ptrCast(&p_w0),  @ptrCast(&p_w1),   @ptrCast(&p_w2),
+            @ptrCast(&p_y0),  @ptrCast(&p_y1),   @ptrCast(&p_y2),
+            @ptrCast(&a_nb),  @ptrCast(&a_q),    @ptrCast(&a_d),  @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_block_attn_res_t1, .{ 1, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn blockAttnResDualB(
+        self: *const HelperKernels,
+        B: u32,
+        blocks0: ?*const anyopaque,
+        partial0: ?*const anyopaque,
+        queries0: ?*const anyopaque,
+        out0: ?*anyopaque,
+        N_blocks0: u32,
+        Q0: u32,
+        blocks1: ?*const anyopaque,
+        partial1: ?*const anyopaque,
+        queries1: ?*const anyopaque,
+        out1: ?*anyopaque,
+        N_blocks1: u32,
+        Q1: u32,
+        D: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or D == 0) return;
+        var p_b0 = blocks0;
+        var p_p0 = partial0;
+        var p_q0 = queries0;
+        var p_o0 = out0;
+        var a_nb0 = N_blocks0;
+        var a_q0 = Q0;
+        var p_b1 = blocks1;
+        var p_p1 = partial1;
+        var p_q1 = queries1;
+        var p_o1 = out1;
+        var a_nb1 = N_blocks1;
+        var a_q1 = Q1;
+        var a_d = D;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_b0), @ptrCast(&p_p0), @ptrCast(&p_q0), @ptrCast(&p_o0), @ptrCast(&a_nb0), @ptrCast(&a_q0),
+            @ptrCast(&p_b1), @ptrCast(&p_p1), @ptrCast(&p_q1), @ptrCast(&p_o1), @ptrCast(&a_nb1), @ptrCast(&a_q1),
+            @ptrCast(&a_d),  @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_block_attn_res_dual_t1, .{ 2, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn gemvAttnInB(
+        self: *const HelperKernels,
+        B: u32,
+        x_q: ?*const anyopaque,
+        x_k: ?*const anyopaque,
+        x_v: ?*const anyopaque,
+        wq: ?*const anyopaque,
+        wgate: ?*const anyopaque,
+        wr: ?*const anyopaque,
+        wsink: ?*const anyopaque,
+        wk: ?*const anyopaque,
+        wv: ?*const anyopaque,
+        wk_dyn: ?*const anyopaque,
+        wv_dyn: ?*const anyopaque,
+        out_q: ?*anyopaque,
+        out_gate: ?*anyopaque,
+        out_r: ?*anyopaque,
+        out_sink: ?*anyopaque,
+        out_k: ?*anyopaque,
+        out_v: ?*anyopaque,
+        out_kdyn: ?*anyopaque,
+        out_vdyn: ?*anyopaque,
+        D: u32,
+        M_q: u32,
+        M_gate: u32,
+        M_r: u32,
+        M_sink: u32,
+        M_k: u32,
+        M_v: u32,
+        M_kdyn: u32,
+        M_vdyn: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        const gx: u32 = ((M_q + 7) / 8) + ((M_gate + 7) / 8) + ((M_r + 7) / 8) + ((M_sink + 7) / 8) +
+            ((M_k + 7) / 8) + ((M_v + 7) / 8) + ((M_kdyn + 7) / 8) + ((M_vdyn + 7) / 8);
+        if (B == 0 or gx == 0) return;
+        var p_xq = x_q;
+        var p_xk = x_k;
+        var p_xv = x_v;
+        var p_wq = wq;
+        var p_wg = wgate;
+        var p_wr = wr;
+        var p_ws = wsink;
+        var p_wk = wk;
+        var p_wv = wv;
+        var p_wkd = wk_dyn;
+        var p_wvd = wv_dyn;
+        var p_oq = out_q;
+        var p_og = out_gate;
+        var p_or = out_r;
+        var p_os = out_sink;
+        var p_ok = out_k;
+        var p_ov = out_v;
+        var p_okd = out_kdyn;
+        var p_ovd = out_vdyn;
+        var a_b = B;
+        var a_d = D;
+        var a_mq = M_q;
+        var a_mg = M_gate;
+        var a_mr = M_r;
+        var a_ms = M_sink;
+        var a_mk = M_k;
+        var a_mv = M_v;
+        var a_mkd = M_kdyn;
+        var a_mvd = M_vdyn;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_xq),  @ptrCast(&p_xk),  @ptrCast(&p_xv),  @ptrCast(&p_wq),  @ptrCast(&p_wg),
+            @ptrCast(&p_wr),  @ptrCast(&p_ws),  @ptrCast(&p_wk),  @ptrCast(&p_wv),  @ptrCast(&p_wkd),
+            @ptrCast(&p_wvd), @ptrCast(&p_oq),  @ptrCast(&p_og),  @ptrCast(&p_or),  @ptrCast(&p_os),
+            @ptrCast(&p_ok),  @ptrCast(&p_ov),  @ptrCast(&p_okd), @ptrCast(&p_ovd), @ptrCast(&a_b),
+            @ptrCast(&a_d),   @ptrCast(&a_mq),  @ptrCast(&a_mg),  @ptrCast(&a_mr),  @ptrCast(&a_ms),
+            @ptrCast(&a_mk),  @ptrCast(&a_mv),  @ptrCast(&a_mkd), @ptrCast(&a_mvd),
+        };
+        const smem: u32 = B * D * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_gemv_attn_in_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn gemvGatedWoB(
+        self: *const HelperKernels,
+        B: u32,
+        attn_out: ?*const anyopaque,
+        gate_pre: ?*const anyopaque,
+        wo: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+        sconv_w: ?*const anyopaque,
+        state_io: ?*anyopaque,
+        res_in: ?*const anyopaque,
+        res_out: ?*anyopaque,
+        D: u32,
+        K: u32,
+        K_conv: u32,
+        update_state: bool,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or D == 0) return;
+        var p_a = attn_out;
+        var p_g = gate_pre;
+        var p_w = wo;
+        var p_o = out_bf16;
+        var p_sw = sconv_w;
+        var p_st = state_io;
+        var p_ri = res_in;
+        var p_ro = res_out;
+        var a_b = B;
+        var a_d = D;
+        var a_k = K;
+        var a_kc = K_conv;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_a),  @ptrCast(&p_g),  @ptrCast(&p_w),  @ptrCast(&p_o),
+            @ptrCast(&p_sw), @ptrCast(&p_st), @ptrCast(&p_ri), @ptrCast(&p_ro),
+            @ptrCast(&a_b),  @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kc), @ptrCast(&a_upd),
+        };
+        const gx: u32 = (D + 7) / 8;
+        const smem: u32 = B * K * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn gemvLmHeadB(
+        self: *const HelperKernels,
+        B: u32,
+        x: ?*const anyopaque,
+        w: ?*const anyopaque,
+        out_f32: ?*anyopaque,
+        V: u32,
+        D: u32,
+        softcap: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or V == 0) return;
+        var p_x = x;
+        var p_w = w;
+        var p_o = out_f32;
+        var a_b = B;
+        var a_v = V;
+        var a_d = D;
+        var a_sc = softcap;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_w), @ptrCast(&p_o), @ptrCast(&a_b),
+            @ptrCast(&a_v), @ptrCast(&a_d), @ptrCast(&a_sc),
+        };
+        const gx: u32 = (V + 7) / 8;
+        const smem: u32 = B * D * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn moeRouterGemvTopkB(
+        self: *const HelperKernels,
+        B: u32,
+        x_bf16: ?*const anyopaque,
+        router_w: ?*const anyopaque,
+        gate_bias: ?*const anyopaque,
+        sig_buf: ?*anyopaque,
+        sel_buf: ?*anyopaque,
+        topk_indices: ?*anyopaque,
+        topk_weights: ?*anyopaque,
+        D: u32,
+        E: u32,
+        K: u32,
+        route_scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or E == 0 or K == 0) return;
+        var p_x = x_bf16;
+        var p_rw = router_w;
+        var p_gb = gate_bias;
+        var p_sig = sig_buf;
+        var p_sel = sel_buf;
+        var a_b = B;
+        var a_d = D;
+        var a_e = E;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_rw), @ptrCast(&p_gb), @ptrCast(&p_sig), @ptrCast(&p_sel),
+            @ptrCast(&a_b), @ptrCast(&a_d),  @ptrCast(&a_e),
+        };
+        const gx: u32 = (E + 1) / 2;
+        const smem: u32 = B * D * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_moe_router_gemv_b, .{ gx, 1, 1 }, .{ 64, 1, 1 }, smem, stream, &params1);
+
+        var p_sig2: ?*const anyopaque = sig_buf;
+        var p_sel2: ?*const anyopaque = sel_buf;
+        var p_idx = topk_indices;
+        var p_w = topk_weights;
+        var a_ei: i32 = @intCast(E);
+        var a_ki: i32 = @intCast(K);
+        var a_rs = route_scale;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_sig2), @ptrCast(&p_sel2), @ptrCast(&p_idx), @ptrCast(&p_w),
+            @ptrCast(&a_ei),   @ptrCast(&a_ki),   @ptrCast(&a_rs),
+        };
+        try self.hip_ctx.launchKernel(self.fn_moe_router_topk_t1, .{ B, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params2);
+    }
+
+    fn moeBatchDedupExperts(
+        self: *const HelperKernels,
+        topk_indices: ?*const anyopaque,
+        uniq_exp: ?*anyopaque,
+        uniq_bmask: ?*anyopaque,
+        uniq_kslot: ?*anyopaque,
+        n_uniq_out: ?*anyopaque,
+        B: u32,
+        K_top: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_ti = topk_indices;
+        var p_ue = uniq_exp;
+        var p_um = uniq_bmask;
+        var p_uk = uniq_kslot;
+        var p_nu = n_uniq_out;
+        var a_b = B;
+        var a_k = K_top;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_ti), @ptrCast(&p_ue), @ptrCast(&p_um), @ptrCast(&p_uk),
+            @ptrCast(&p_nu), @ptrCast(&a_b),  @ptrCast(&a_k),
+        };
+        try self.hip_ctx.launchKernel(self.fn_moe_batch_dedup_experts, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, stream, &params);
+    }
+
+    fn moeDecodeW13SwigluDedupB(
+        self: *const HelperKernels,
+        B: u32,
+        x_bf16: ?*const anyopaque,
+        w13_data: ?*const anyopaque,
+        w13_scales: ?*const anyopaque,
+        w13_amax: ?*const anyopaque,
+        uniq_exp: ?*const anyopaque,
+        uniq_bmask: ?*const anyopaque,
+        uniq_kslot: ?*const anyopaque,
+        act_bf16: ?*anyopaque,
+        D: i32,
+        I: i32,
+        K_top: i32,
+        expert_format: i32,
+        outer_scale_denominator: f32,
+        gate_cap: f32,
+        up_cap: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_x = x_bf16;
+        var p_d = w13_data;
+        var p_s = w13_scales;
+        var p_a = w13_amax;
+        var p_ue = uniq_exp;
+        var p_um = uniq_bmask;
+        var p_uk = uniq_kslot;
+        var p_act = act_bf16;
+        var a_b = B;
+        var a_d = D;
+        var a_i = I;
+        var a_k = K_top;
+        var a_fmt = expert_format;
+        var a_den = outer_scale_denominator;
+        var a_gc = gate_cap;
+        var a_uc = up_cap;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x),   @ptrCast(&p_d),   @ptrCast(&p_s),   @ptrCast(&p_a),
+            @ptrCast(&p_ue),  @ptrCast(&p_um),  @ptrCast(&p_uk),  @ptrCast(&p_act),
+            @ptrCast(&a_b),   @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_k),
+            @ptrCast(&a_fmt), @ptrCast(&a_den), @ptrCast(&a_gc),  @ptrCast(&a_uc),
+        };
+        const gx: u32 = @intCast((@as(usize, @intCast(I)) + 7) / 8);
+        const gy: u32 = B * @as(u32, @intCast(K_top));
+        const smem: u32 = B * @as(u32, @intCast(D)) * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w13_swiglu_dedup_b, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn moeDecodeW2ReduceDedupB(
+        self: *const HelperKernels,
+        B: u32,
+        act_bf16: ?*const anyopaque,
+        w2_data: ?*const anyopaque,
+        w2_scales: ?*const anyopaque,
+        w2_amax: ?*const anyopaque,
+        topk_weights: ?*const anyopaque,
+        uniq_exp: ?*const anyopaque,
+        uniq_bmask: ?*const anyopaque,
+        uniq_kslot: ?*const anyopaque,
+        n_uniq_ptr: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+        D: i32,
+        I: i32,
+        K_top: i32,
+        expert_format: i32,
+        outer_scale_denominator: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        var p_act = act_bf16;
+        var p_d = w2_data;
+        var p_s = w2_scales;
+        var p_a = w2_amax;
+        var p_tw = topk_weights;
+        var p_ue = uniq_exp;
+        var p_um = uniq_bmask;
+        var p_uk = uniq_kslot;
+        var p_nu = n_uniq_ptr;
+        var p_out = out_bf16;
+        var a_b = B;
+        var a_d = D;
+        var a_i = I;
+        var a_k = K_top;
+        var a_fmt = expert_format;
+        var a_den = outer_scale_denominator;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_act), @ptrCast(&p_d),   @ptrCast(&p_s),   @ptrCast(&p_a),
+            @ptrCast(&p_tw),  @ptrCast(&p_ue),  @ptrCast(&p_um),  @ptrCast(&p_uk),
+            @ptrCast(&p_nu),  @ptrCast(&p_out), @ptrCast(&a_b),   @ptrCast(&a_d),
+            @ptrCast(&a_i),   @ptrCast(&a_k),   @ptrCast(&a_fmt), @ptrCast(&a_den),
+        };
+        const gx: u32 = @intCast((@as(usize, @intCast(D)) + 7) / 8);
+        const smem: u32 = B * @as(u32, @intCast(I)) * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_dedup_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn attnPrepKvB(
+        self: *const HelperKernels,
+        B: u32,
+        q_raw: ?*const anyopaque,
+        q_l2_scale: ?*const anyopaque,
+        q_clipped: ?*anyopaque,
+        rel_raw: ?*const anyopaque,
+        rel_l2_scale: ?*const anyopaque,
+        rel_clipped: ?*anyopaque,
+        k_raw: ?*const anyopaque,
+        k_sconv_w: ?*const anyopaque,
+        k_dyn: ?*const anyopaque,
+        k_state: ?*anyopaque,
+        k_suffix: ?*anyopaque,
+        v_raw: ?*const anyopaque,
+        v_sconv_w: ?*const anyopaque,
+        v_dyn: ?*const anyopaque,
+        v_state: ?*anyopaque,
+        v_suffix: ?*anyopaque,
+        H_q: u32,
+        H_kv: u32,
+        D_h: u32,
+        d_rel: u32,
+        K_conv: u32,
+        is_local: bool,
+        qk_thresh: f32,
+        rel_thresh: f32,
+        log_alpha: f32,
+        log_n_floor: f32,
+        eps: f32,
+        io_ptr: ?*const anyopaque,
+        suffix_cap: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        const total_warps: u32 = 2 * H_q + 2 * H_kv;
+        if (B == 0 or total_warps == 0) return;
+        const gx: u32 = (total_warps + 3) / 4;
+        var p_qr = q_raw;
+        var p_qs = q_l2_scale;
+        var p_qc = q_clipped;
+        var p_rr = rel_raw;
+        var p_rs = rel_l2_scale;
+        var p_rc = rel_clipped;
+        var p_kr = k_raw;
+        var p_kw = k_sconv_w;
+        var p_kd = k_dyn;
+        var p_ks = k_state;
+        var p_ko = k_suffix;
+        var p_vr = v_raw;
+        var p_vw = v_sconv_w;
+        var p_vd = v_dyn;
+        var p_vs = v_state;
+        var p_vo = v_suffix;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_dh = D_h;
+        var a_dr = d_rel;
+        var a_kc = K_conv;
+        var a_loc: u32 = if (is_local) 1 else 0;
+        var a_qkt = qk_thresh;
+        var a_rlt = rel_thresh;
+        var a_la = log_alpha;
+        var a_lf = log_n_floor;
+        var a_eps = eps;
+        var p_io = io_ptr;
+        var a_sc = suffix_cap;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_qr),  @ptrCast(&p_qs),  @ptrCast(&p_qc),
+            @ptrCast(&p_rr),  @ptrCast(&p_rs),  @ptrCast(&p_rc),
+            @ptrCast(&p_kr),  @ptrCast(&p_kw),  @ptrCast(&p_kd),  @ptrCast(&p_ks), @ptrCast(&p_ko),
+            @ptrCast(&p_vr),  @ptrCast(&p_vw),  @ptrCast(&p_vd),  @ptrCast(&p_vs), @ptrCast(&p_vo),
+            @ptrCast(&a_hq),  @ptrCast(&a_hkv), @ptrCast(&a_dh),  @ptrCast(&a_dr), @ptrCast(&a_kc),
+            @ptrCast(&a_loc), @ptrCast(&a_qkt), @ptrCast(&a_rlt), @ptrCast(&a_la), @ptrCast(&a_lf),
+            @ptrCast(&a_eps), @ptrCast(&p_io),  @ptrCast(&a_sc),
+        };
+        try self.hip_ctx.launchKernel(self.fn_attn_prep_kv_b, .{ gx, B, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn flashAttnDecodeGraphB(
+        self: *const HelperKernels,
+        B: u32,
+        q: ?*const anyopaque,
+        k_prefix: ?*const anyopaque,
+        v_prefix: ?*const anyopaque,
+        k_suffix: ?*const anyopaque,
+        v_suffix: ?*const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        sink: ?*const anyopaque,
+        o: ?*anyopaque,
+        io_ptr: ?*const anyopaque,
+        kv_capacity: u32,
+        suffix_cap: u32,
+        H_q: u32,
+        H_kv: u32,
+        D: u32,
+        rel_extent: u32,
+        d_rel: u32,
+        sliding_window: u32,
+        pinned_prefix_len: u32,
+        scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or H_q == 0 or H_kv == 0 or D == 0) return;
+        var p_q = q;
+        var p_kp = k_prefix;
+        var p_vp = v_prefix;
+        var p_ks = k_suffix;
+        var p_vs = v_suffix;
+        var p_rs = rel_states;
+        var p_rp = rel_proj;
+        var p_sk = sink;
+        var p_o = o;
+        var p_io = io_ptr;
+        var a_cap = kv_capacity;
+        var a_sc = suffix_cap;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_d = D;
+        var a_re = rel_extent;
+        var a_dr = d_rel;
+        var a_sw = sliding_window;
+        var a_pp = pinned_prefix_len;
+        var a_scl = scale;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_q),   @ptrCast(&p_kp),  @ptrCast(&p_vp),  @ptrCast(&p_ks),  @ptrCast(&p_vs),
+            @ptrCast(&p_rs),  @ptrCast(&p_rp),  @ptrCast(&p_sk),  @ptrCast(&p_o),   @ptrCast(&p_io),
+            @ptrCast(&a_cap), @ptrCast(&a_sc),  @ptrCast(&a_hq),  @ptrCast(&a_hkv), @ptrCast(&a_d),
+            @ptrCast(&a_re),  @ptrCast(&a_dr),  @ptrCast(&a_sw),  @ptrCast(&a_pp),  @ptrCast(&a_scl),
+        };
+        try self.hip_ctx.launchKernel(self.fn_flash_attn_decode_graph_b, .{ H_q, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn logitsSampleLseB(
+        self: *const HelperKernels,
+        B: u32,
+        logits: ?*const anyopaque,
+        io_params: ?*const anyopaque,
+        part_max: ?*anyopaque,
+        part_key: ?*anyopaque,
+        part_idx: ?*anyopaque,
+        part_pick_s: ?*anyopaque,
+        part_sum: ?*anyopaque,
+        out_pairs: ?*anyopaque,
+        V: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or V == 0) return;
+        const n_parts: u32 = @min(@as(u32, 256), (V + 255) / 256);
+        var p_l = logits;
+        var p_io = io_params;
+        var p_pm = part_max;
+        var p_pk = part_key;
+        var p_pi = part_idx;
+        var p_ps_s = part_pick_s;
+        var p_ps = part_sum;
+        var a_v = V;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_l),    @ptrCast(&p_io),   @ptrCast(&p_pm), @ptrCast(&p_pk),
+            @ptrCast(&p_pi),   @ptrCast(&p_ps_s), @ptrCast(&p_ps), @ptrCast(&a_v),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_sample_stage1_b, .{ n_parts, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params1);
+
+        var p_pm2: ?*const anyopaque = part_max;
+        var p_pk2: ?*const anyopaque = part_key;
+        var p_pi2: ?*const anyopaque = part_idx;
+        var p_ps_s2: ?*const anyopaque = part_pick_s;
+        var p_ps2: ?*const anyopaque = part_sum;
+        var p_op = out_pairs;
+        var a_np = n_parts;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_pm2), @ptrCast(&p_pk2), @ptrCast(&p_pi2), @ptrCast(&p_ps_s2),
+            @ptrCast(&p_ps2), @ptrCast(&p_op),  @ptrCast(&a_np),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_sample_stage2_b, .{ 1, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
+    }
 };
 
 pub const ExpertFormat = enum {
@@ -1687,6 +2458,23 @@ const DecodeGraphEntry = struct {
     embed_gpu: ?*anyopaque = null,
 };
 
+const BatchDecodeGraphKey = struct {
+    kv_hash: u64,
+    batch_state_hash: u64,
+    arena_base: usize,
+    batch_size: u32,
+    passes: u32,
+    pinned_prefix_len: u32,
+    kv_max_seq_len: u32,
+    loop_share_cache: bool,
+};
+
+const BatchDecodeGraphEntry = struct {
+    exec: rocm.hip.hipGraphExec_t = null,
+    key: ?BatchDecodeGraphKey = null,
+    embed_gpu: ?*anyopaque = null,
+};
+
 /// Full Inkling-2-Mini & TML-d24-varloop-research GPU + Heterogeneous CPU/iGPU Engine.
 pub const Inkling2Engine = struct {
     allocator: std.mem.Allocator,
@@ -1721,8 +2509,12 @@ pub const Inkling2Engine = struct {
     /// Cached HIP Graph executables (2-slot cache so base + pinned-prefix graphs don't evict each other).
     decode_graphs: [2]DecodeGraphEntry = .{ .{}, .{} },
     decode_graph_next_slot: u8 = 0,
-    /// Persistent 256-byte GPU buffer for HIP Graph T=1 decode:
-    /// offset 0 = [pos, inv_temp_bits, seed_lo, seed_hi] (16B), offset 16 = [2]u32 out_pair (8B).
+    /// Cached HIP Graph executables for batched B <= 4 shared-prefix GRPO decode.
+    batch_decode_graphs: [2]BatchDecodeGraphEntry = .{ .{}, .{} },
+    batch_decode_graph_next_slot: u8 = 0,
+    /// Persistent 256-byte GPU buffer for HIP Graph T=1 & batched decode:
+    /// offset 0 = T=1 io[4] (16B), offset 16 = T=1 out_pair[2] (8B),
+    /// offset 64 = Batch io[12] (48B), offset 128 = Batch out_pairs[8] (32B).
     decode_graph_io_gpu: ?*anyopaque = null,
     /// Persistent GPU buffer caching shared-prefix prefill logits `[V]` FP32 for `sampleGroup()`.
     prefill_logits_gpu: ?*anyopaque = null,
@@ -1730,6 +2522,8 @@ pub const Inkling2Engine = struct {
     /// Reusable internal KV cache for `sample(..., external_kv = null)` (avoids 288 hipMalloc/hipFree per call
     /// and preserves stable KV GPU pointers so captured HIP Graphs hit 100% across `sample()` calls).
     cached_kv: ?HybridKvCache = null,
+    /// Reusable lightweight suffix KV + SConv state for lockstep batched GRPO decoding (`B <= 4`).
+    batch_decode_state: ?kv_cache_mod.BatchDecodeState = null,
 
     pub fn initSynthetic(
         allocator: std.mem.Allocator,
@@ -1911,6 +2705,7 @@ pub const Inkling2Engine = struct {
         self.invalidateDecodeGraph();
         if (self.decode_graph_io_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.prefill_logits_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.batch_decode_state) |*bds| bds.deinit();
         if (self.cached_kv) |*kvc| kvc.deinit();
         if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
         if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
@@ -1945,7 +2740,7 @@ pub const Inkling2Engine = struct {
 
     fn ensurePinnedSamplePair(self: *Inkling2Engine) !*[2]u32 {
         if (self.pinned_sample_host == null) {
-            self.pinned_sample_host = try self.hip_ctx.hostMalloc(64, rocm.hip.hipHostMallocDefault);
+            self.pinned_sample_host = try self.hip_ctx.hostMalloc(256, rocm.hip.hipHostMallocDefault);
         }
         return @ptrCast(@alignCast(self.pinned_sample_host.?));
     }
@@ -1954,6 +2749,51 @@ pub const Inkling2Engine = struct {
         _ = try self.ensurePinnedSamplePair();
         const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
         return @ptrCast(@alignCast(base + 16));
+    }
+
+    fn ensurePinnedBatchIo(self: *Inkling2Engine) !*[12]u32 {
+        _ = try self.ensurePinnedSamplePair();
+        const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
+        return @ptrCast(@alignCast(base + 64));
+    }
+
+    fn ensurePinnedBatchPairs(self: *Inkling2Engine) !*[8]u32 {
+        _ = try self.ensurePinnedSamplePair();
+        const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
+        return @ptrCast(@alignCast(base + 128));
+    }
+
+    fn ensureBatchDecodeState(
+        self: *Inkling2Engine,
+        batch_cap: u32,
+        suffix_cap: u32,
+        passes: u32,
+        share_kv: bool,
+    ) !*kv_cache_mod.BatchDecodeState {
+        const need_alloc = if (self.batch_decode_state) |*bds|
+            !(bds.batch_cap >= batch_cap and bds.suffix_cap >= suffix_cap and bds.active_passes == passes and bds.loop_share_cache == share_kv)
+        else
+            true;
+        if (need_alloc) {
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+            self.invalidateBatchDecodeGraph();
+            if (self.batch_decode_state) |*old| {
+                old.deinit();
+                self.batch_decode_state = null;
+            }
+            const alloc_b: u32 = @max(batch_cap, 4);
+            const alloc_suf: u32 = @max(suffix_cap, 32);
+            self.batch_decode_state = try kv_cache_mod.BatchDecodeState.init(
+                self.allocator,
+                &self.hip_ctx,
+                self.cfg,
+                alloc_b,
+                alloc_suf,
+                passes,
+                share_kv,
+            );
+        }
+        return &self.batch_decode_state.?;
     }
 
     fn ensureDecodeGraphIoGpu(self: *Inkling2Engine) !*anyopaque {
@@ -2017,6 +2857,41 @@ pub const Inkling2Engine = struct {
             entry.* = .{};
         }
         self.decode_graph_next_slot = 0;
+        self.invalidateBatchDecodeGraph();
+    }
+
+    fn invalidateBatchDecodeGraph(self: *Inkling2Engine) void {
+        for (&self.batch_decode_graphs) |*entry| {
+            if (entry.exec) |ge| {
+                self.hip_ctx.graphExecDestroy(ge) catch {};
+            }
+            entry.* = .{};
+        }
+        self.batch_decode_graph_next_slot = 0;
+    }
+
+    fn findBatchDecodeGraph(self: *const Inkling2Engine, key: BatchDecodeGraphKey) ?BatchDecodeGraphEntry {
+        for (self.batch_decode_graphs) |entry| {
+            if (entry.exec != null and entry.key != null and std.meta.eql(entry.key.?, key)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    fn storeBatchDecodeGraph(self: *Inkling2Engine, key: BatchDecodeGraphKey, exec: rocm.hip.hipGraphExec_t, embed_gpu: *anyopaque) void {
+        for (&self.batch_decode_graphs) |*entry| {
+            if (entry.exec == null) {
+                entry.* = .{ .exec = exec, .key = key, .embed_gpu = embed_gpu };
+                return;
+            }
+        }
+        const slot = self.batch_decode_graph_next_slot & 1;
+        if (self.batch_decode_graphs[slot].exec) |old| {
+            self.hip_ctx.graphExecDestroy(old) catch {};
+        }
+        self.batch_decode_graphs[slot] = .{ .exec = exec, .key = key, .embed_gpu = embed_gpu };
+        self.batch_decode_graph_next_slot ^= 1;
     }
 
     fn findDecodeGraph(self: *const Inkling2Engine, key: DecodeGraphKey) ?DecodeGraphEntry {
@@ -4444,6 +5319,18 @@ pub const Inkling2Engine = struct {
             ((params.temperature <= 1e-6) or (params.top_p >= 1.0 - 1e-6 and params.top_k == 0));
         const no_swa_wrap = (self.cfg.sliding_window_size == 0) or (prefill_len + params.max_tokens <= self.cfg.sliding_window_size);
         const can_share_prefix = (n > 1) and use_gpu_sample and no_swa_wrap and (params.max_tokens > 0);
+        const use_loopcd = params.loopcd.enabled and passes >= 2 and params.loopcd.contrast_pass >= 1 and params.loopcd.contrast_pass < passes;
+        const hq_max: u32 = @max(self.cfg.numHeads(0), self.cfg.numHeads(self.cfg.num_hidden_layers - 1));
+        const dh_max: u32 = @max(self.cfg.headDim(0), self.cfg.headDim(self.cfg.num_hidden_layers - 1));
+        const D_cfg: u32 = self.cfg.hidden_size;
+        const can_batch_decode = can_share_prefix and !use_loopcd and (params.max_tokens <= 64) and
+            (D_cfg <= 4096) and (self.cfg.intermediate_size <= 2048) and
+            (self.cfg.n_routed_experts <= 512) and (self.cfg.num_experts_per_tok <= 16) and
+            (hq_max * dh_max <= 4096) and (self.cfg.sconv_kernel_size <= 8) and
+            (dh_max <= 128) and (self.cfg.d_rel <= 128) and (self.cfg.unpadded_vocab_size > 0) and
+            (D_cfg % 16 == 0) and (self.cfg.intermediate_size % 16 == 0) and
+            (4 * D_cfg <= 16384) and (4 * hq_max * dh_max <= 16384) and
+            (4 * self.cfg.intermediate_size <= 16384);
 
         if (!can_share_prefix) {
             for (0..n) |i| {
@@ -4456,8 +5343,8 @@ pub const Inkling2Engine = struct {
         }
 
         // Fast shared-prefix GRPO rollout path:
-        // 1. Prefill `[soft_prompt, prompt_tokens]` ONCE into `kv_cache`, saving prefill logits & GPU SConv snapshot.
-        // 2. For each rollout `i = 0..G-1`, rewind SConv on GPU (~6 us D2D) and decode with the captured HIP Graph!
+        // 1. Prefill `[soft_prompt, prompt_tokens]` ONCE into `kv_cache`, saving prefill logits.
+        // 2. Decode in lockstep batches (`B <= 4`) reading weights ONCE per step inside a captured HIP Graph!
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| kvc.deinit();
 
@@ -4508,6 +5395,111 @@ pub const Inkling2Engine = struct {
             saved_logits_gpu,
         );
         kv_cache.seq_len = prefill_len;
+
+        if (can_batch_decode) {
+            const batch_state = try self.ensureBatchDecodeState(4, params.max_tokens, passes, share_kv);
+            var base_i: usize = 0;
+            while (base_i < n) {
+                const B_usize: usize = @min(@as(usize, 4), n - base_i);
+                const B: u32 = @intCast(B_usize);
+
+                try batch_state.copyPrefixConvFrom(kv_cache, B, self.compute_stream);
+
+                var seq_seeds: [4]u64 = @splat(0);
+                var cur_picks: [4]SamplePick = @splat(.{ .token = 0, .logprob = 0.0 });
+                var active: [4]bool = @splat(false);
+                var out_tokens: [4]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
+                var out_logprobs: [4]std.ArrayList(f32) = .{ .empty, .empty, .empty, .empty };
+                errdefer {
+                    for (0..B_usize) |b| {
+                        out_tokens[b].deinit(self.allocator);
+                        out_logprobs[b].deinit(self.allocator);
+                    }
+                }
+
+                for (0..B_usize) |b| {
+                    const gi = base_i + b;
+                    seq_seeds[b] = params.seed +% @as(u64, @intCast(gi)) *% 1009;
+                    active[b] = true;
+                    try out_tokens[b].ensureTotalCapacity(self.allocator, params.max_tokens);
+                    try out_logprobs[b].ensureTotalCapacity(self.allocator, params.max_tokens);
+                    cur_picks[b] = if (gi == 0 or inv_temp_bits == 0 or saved_logits_gpu == null)
+                        first_pick
+                    else
+                        try self.sampleFromSavedLogitsGpu(saved_logits_gpu.?, inv_temp_bits, splitmix64Host(seq_seeds[b]));
+                }
+
+                var gen: u32 = 0;
+                while (gen < params.max_tokens) : (gen += 1) {
+                    var any_active = false;
+                    for (0..B_usize) |b| {
+                        if (!active[b]) continue;
+                        try out_tokens[b].append(self.allocator, cur_picks[b].token);
+                        try out_logprobs[b].append(self.allocator, cur_picks[b].logprob);
+
+                        var stopped = (cur_picks[b].token == self.cfg.eos_token_id);
+                        if (!stopped) {
+                            if (params.stop_token_id) |st| {
+                                if (cur_picks[b].token == st) stopped = true;
+                            }
+                        }
+                        if (!stopped) {
+                            for (params.extra_stop_tokens) |est| {
+                                if (cur_picks[b].token == est) {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (stopped) {
+                            active[b] = false;
+                        } else {
+                            any_active = true;
+                        }
+                    }
+
+                    if (!any_active or gen + 1 >= params.max_tokens) break;
+
+                    var batch_tokens: [4]u32 = @splat(0);
+                    var step_seeds: [4]u64 = @splat(0);
+                    for (0..B_usize) |b| {
+                        batch_tokens[b] = if (active[b]) cur_picks[b].token else 0;
+                        step_seeds[b] = if (inv_temp_bits != 0)
+                            splitmix64Host(seq_seeds[b] ^ (@as(u64, gen + 1) *% 0x9E3779B97F4A7C15))
+                        else
+                            0;
+                    }
+
+                    try self.runBatchDecodeStep(
+                        batch_tokens[0..B_usize],
+                        prefill_len + gen,
+                        prefill_len,
+                        passes,
+                        pin_len,
+                        kv_cache,
+                        batch_state,
+                        inv_temp_bits,
+                        step_seeds[0..B_usize],
+                        cur_picks[0..B_usize],
+                    );
+                }
+
+                for (0..B_usize) |b| {
+                    results[base_i + b] = .{
+                        .allocator = self.allocator,
+                        .tokens = try out_tokens[b].toOwnedSlice(self.allocator),
+                        .logprobs = try out_logprobs[b].toOwnedSlice(self.allocator),
+                        .active_passes = passes,
+                        .loop_share_cache = share_kv,
+                        .loopcd_applied = loopcd_applied,
+                    };
+                    built += 1;
+                }
+                base_i += B_usize;
+            }
+            return results;
+        }
+
         try kv_cache.savePrefixSnapshotGpu(self.compute_stream);
 
         for (0..n) |i| {
@@ -5014,6 +6006,638 @@ pub const Inkling2Engine = struct {
                 z.* = std.math.tanh(z.* * inv_cap) * cap;
             }
         }
+    }
+
+    /// Lockstep batched shared-prefix decode step for `B <= 4` GRPO sequences inside a captured HIP Graph.
+    /// Reads all dense, LM-head, router, and deduplicated MoE expert weights ONCE per step!
+    fn runBatchDecodeStep(
+        self: *Inkling2Engine,
+        tokens: []const u32,
+        pos_offset: u32,
+        prefix_len: u32,
+        passes: u32,
+        pinned_prefix_len: u32,
+        kv_cache: *const HybridKvCache,
+        batch_state: *const kv_cache_mod.BatchDecodeState,
+        inv_temp_bits: u32,
+        step_seeds: []const u64,
+        picks_out: []SamplePick,
+    ) !void {
+        self.arena.reset();
+
+        const B: u32 = @intCast(tokens.len);
+        const D: u32 = self.cfg.hidden_size;
+        const core_start = self.cfg.loop_config.core_start;
+        const core_len = self.cfg.loop_config.coreLayerCount();
+        const max_blocks: u32 = 12;
+        const bd_f32: usize = @as(usize, B) * D * @sizeOf(f32);
+        const embed_bytes: usize = @as(usize, B) * D * @sizeOf(u16);
+
+        const pinned_bf16 = try self.ensurePinnedEmbedBuffer(embed_bytes);
+        self.embed.gatherToBf16(tokens, pinned_bf16, true, 4);
+
+        const io_base = try self.ensureDecodeGraphIoGpu();
+        const batch_io_gpu: *anyopaque = rocm.hip.ptrAdd(io_base, 64).?;
+        const batch_out_pairs_gpu: *anyopaque = rocm.hip.ptrAdd(io_base, 128).?;
+        const host_io = try self.ensurePinnedBatchIo();
+        const host_pairs = try self.ensurePinnedBatchPairs();
+        host_io[0] = pos_offset;
+        host_io[1] = prefix_len;
+        host_io[2] = inv_temp_bits;
+        host_io[3] = 0;
+        for (0..4) |b| {
+            const s: u64 = if (b < step_seeds.len) step_seeds[b] else 0;
+            host_io[4 + 2 * b] = @truncate(s);
+            host_io[5 + 2 * b] = @truncate(s >> 32);
+        }
+
+        const graph_key = BatchDecodeGraphKey{
+            .kv_hash = computeKvCacheHash(kv_cache),
+            .batch_state_hash = batch_state.computeHash(),
+            .arena_base = @intFromPtr(self.arena.base),
+            .batch_size = B,
+            .passes = passes,
+            .pinned_prefix_len = pinned_prefix_len,
+            .kv_max_seq_len = kv_cache.max_seq_len,
+            .loop_share_cache = kv_cache.loop_share_cache,
+        };
+
+        // Fast path: 1 HIP Graph launch for all ~650 batched kernels across all B sequences!
+        if (self.findBatchDecodeGraph(graph_key)) |entry| {
+            try self.hip_ctx.memcpyAsync(entry.embed_gpu.?, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+            try self.hip_ctx.memcpyAsync(batch_io_gpu, @ptrCast(host_io), 12 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+            try self.hip_ctx.graphLaunch(entry.exec, self.compute_stream);
+            try self.hip_ctx.memcpyAsync(@ptrCast(host_pairs), batch_out_pairs_gpu, 2 * @as(usize, B) * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+            for (0..tokens.len) |b| {
+                picks_out[b] = .{
+                    .token = host_pairs[2 * b],
+                    .logprob = @bitCast(host_pairs[2 * b + 1]),
+                };
+            }
+            return;
+        }
+
+        // Cache miss: capture B-sequence HIP Graph
+        const hidden_bf16 = try self.arena.alloc(embed_bytes);
+        try self.hip_ctx.memcpyAsync(hidden_bf16, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+        try self.hip_ctx.memcpyAsync(batch_io_gpu, @ptrCast(host_io), 12 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+        try self.hip_ctx.streamBeginCapture(self.compute_stream, .ThreadLocal);
+        var capturing_graph = true;
+        errdefer if (capturing_graph) {
+            if (self.hip_ctx.streamEndCapture(self.compute_stream)) |g| {
+                self.hip_ctx.graphDestroy(g) catch {};
+            } else |_| {}
+        };
+
+        var cur_h = try self.arena.alloc(bd_f32);
+        var next_h = try self.arena.alloc(bd_f32);
+        try self.moe.bf16ToFp32(hidden_bf16, cur_h, @as(usize, B) * D, self.compute_stream);
+
+        var cur_blocks = try self.arena.alloc(@as(usize, B) * max_blocks * D * @sizeOf(f32));
+        var alt_blocks = try self.arena.alloc(@as(usize, B) * max_blocks * D * @sizeOf(f32));
+        var cur_n_blocks: u32 = 0;
+
+        // 1. Prelude
+        var l: u32 = 0;
+        while (l < core_start) : (l += 1) {
+            try self.runLayerForwardBatch(l, 0, B, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, batch_state, batch_io_gpu);
+            if (self.cfg.isBlockBoundary(l)) {
+                try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, B, cur_n_blocks, D, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                cur_n_blocks += 1;
+            }
+            std.mem.swap(*anyopaque, &cur_h, &next_h);
+        }
+
+        const pre_loop_h: *anyopaque = cur_h;
+        const pre_loop_blocks: *anyopaque = cur_blocks;
+        const pre_loop_n_blocks = cur_n_blocks;
+
+        // 2. Loop Core (passes 0 .. P-1)
+        var work_h_0: *anyopaque = next_h;
+        var work_h_1: *anyopaque = try self.arena.alloc(bd_f32);
+        var prev_h_buf: *anyopaque = try self.arena.alloc(bd_f32);
+        var prev_h: *anyopaque = pre_loop_h;
+
+        var work_blocks_0: *anyopaque = alt_blocks;
+        var work_blocks_1: *anyopaque = try self.arena.alloc(@as(usize, B) * max_blocks * D * @sizeOf(f32));
+        var prev_blocks_buf: *anyopaque = try self.arena.alloc(@as(usize, B) * max_blocks * D * @sizeOf(f32));
+        var prev_blocks: *anyopaque = pre_loop_blocks;
+        var prev_n_blocks: u32 = 0;
+
+        const msg_buf = try self.arena.alloc(@as(usize, B) * 4 * D * @sizeOf(f32));
+        const attn_res_dual_buf = try self.arena.alloc(@as(usize, B) * 3 * D * @sizeOf(f32));
+
+        var pass_idx: u32 = 0;
+        while (pass_idx < passes) : (pass_idx += 1) {
+            var prev_loop_slice: ?*anyopaque = null;
+            var prev_loop_slice_n: u32 = 0;
+            if (pass_idx > 0) {
+                const start_b = @min(pre_loop_n_blocks + 1, prev_n_blocks);
+                prev_loop_slice_n = prev_n_blocks - start_b;
+                if (prev_loop_slice_n > 0) {
+                    prev_loop_slice = try self.arena.alloc(@as(usize, B) * prev_loop_slice_n * D * @sizeOf(f32));
+                    try self.helpers.sliceBlockStates(prev_blocks, prev_loop_slice, B, prev_n_blocks, start_b, prev_loop_slice_n, D, self.compute_stream);
+                }
+            }
+
+            cur_h = pre_loop_h;
+            var h_is_preloop = true;
+            var step_next_h: *anyopaque = work_h_0;
+            const step_spare_h: *anyopaque = work_h_1;
+
+            cur_blocks = pre_loop_blocks;
+            cur_n_blocks = pre_loop_n_blocks;
+            var blocks_is_preloop = true;
+            var step_alt_blocks: *anyopaque = work_blocks_0;
+            const step_spare_blocks: *anyopaque = work_blocks_1;
+
+            var cl: u32 = 0;
+            while (cl < core_len) : (cl += 1) {
+                const phys_l = core_start + cl;
+                var maybe_msgs: ?*const anyopaque = null;
+                var pre_attn_res: ?*const anyopaque = null;
+                if (pass_idx > 0) {
+                    const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
+                    const lw = &self.weights.layers[phys_l];
+                    if (prev_loop_slice_n + 1 <= 16 and cur_n_blocks + 1 <= 16 and lw.attn_query_f32 != null) {
+                        const nq_attn: u32 = if (lw.is_local) 1 else 3;
+                        try self.helpers.blockAttnResDualB(
+                            B,
+                            prev_loop_slice, prev_h, q_ptr, msg_buf, prev_loop_slice_n, 4,
+                            cur_blocks, cur_h, lw.attn_query_f32.?, attn_res_dual_buf, cur_n_blocks, nq_attn,
+                            D, self.cfg.rms_norm_eps, self.compute_stream,
+                        );
+                        pre_attn_res = attn_res_dual_buf;
+                    } else if (prev_loop_slice_n + 1 <= 16) {
+                        try self.helpers.blockAttnResB(
+                            B,
+                            prev_loop_slice, prev_h, q_ptr, msg_buf,
+                            null, null, null, null, null, null,
+                            prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream,
+                        );
+                    } else {
+                        try self.moe.blockAttnResFwd(prev_loop_slice, prev_h, q_ptr, msg_buf, B, prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream);
+                    }
+                    maybe_msgs = msg_buf;
+                }
+                try self.runLayerForwardBatch(phys_l, pass_idx, B, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, pre_attn_res, step_next_h, kv_cache, batch_state, batch_io_gpu);
+                if (self.cfg.isBlockBoundary(phys_l)) {
+                    try self.helpers.packBlockStates(cur_blocks, cur_h, step_alt_blocks, B, cur_n_blocks, D, self.compute_stream);
+                    if (blocks_is_preloop) {
+                        cur_blocks = step_alt_blocks;
+                        step_alt_blocks = step_spare_blocks;
+                        blocks_is_preloop = false;
+                    } else {
+                        std.mem.swap(*anyopaque, &cur_blocks, &step_alt_blocks);
+                    }
+                    cur_n_blocks += 1;
+                }
+                if (h_is_preloop) {
+                    cur_h = step_next_h;
+                    step_next_h = step_spare_h;
+                    h_is_preloop = false;
+                } else {
+                    std.mem.swap(*anyopaque, &cur_h, &step_next_h);
+                }
+            }
+
+            if (pass_idx + 1 < passes) {
+                prev_n_blocks = cur_n_blocks;
+                if (h_is_preloop) {
+                    prev_h = pre_loop_h;
+                } else {
+                    const old_prev_h = prev_h_buf;
+                    prev_h_buf = cur_h;
+                    prev_h = cur_h;
+                    work_h_0 = step_next_h;
+                    work_h_1 = old_prev_h;
+                }
+                if (blocks_is_preloop) {
+                    prev_blocks = pre_loop_blocks;
+                } else {
+                    const old_prev_b = prev_blocks_buf;
+                    prev_blocks_buf = cur_blocks;
+                    prev_blocks = cur_blocks;
+                    work_blocks_0 = step_alt_blocks;
+                    work_blocks_1 = old_prev_b;
+                }
+            }
+        }
+
+        // 3. Coda + Final Norm + Batched LM Head + Batched GPU Sampler
+        try self.runCodaAndHeadBatch(cur_h, cur_blocks, cur_n_blocks, B, passes - 1, pinned_prefix_len, kv_cache, batch_state, batch_io_gpu, batch_out_pairs_gpu);
+
+        const graph = try self.hip_ctx.streamEndCapture(self.compute_stream);
+        capturing_graph = false;
+        defer self.hip_ctx.graphDestroy(graph) catch {};
+        const graph_exec = try self.hip_ctx.graphInstantiate(graph);
+        self.storeBatchDecodeGraph(graph_key, graph_exec, hidden_bf16);
+
+        try self.hip_ctx.graphLaunch(graph_exec, self.compute_stream);
+        try self.hip_ctx.memcpyAsync(@ptrCast(host_pairs), batch_out_pairs_gpu, 2 * @as(usize, B) * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+        try self.hip_ctx.streamSynchronize(self.compute_stream);
+        for (0..tokens.len) |b| {
+            picks_out[b] = .{
+                .token = host_pairs[2 * b],
+                .logprob = @bitCast(host_pairs[2 * b + 1]),
+            };
+        }
+    }
+
+    fn runLayerForwardBatch(
+        self: *Inkling2Engine,
+        layer_idx: u32,
+        pass_idx: u32,
+        B: u32,
+        pinned_prefix_len: u32,
+        hidden_in_f32: ?*const anyopaque,
+        block_states_f32: ?*const anyopaque,
+        n_blocks: u32,
+        messages_f32: ?*const anyopaque,
+        precomputed_attn_res: ?*const anyopaque,
+        hidden_out_f32: ?*anyopaque,
+        kv_cache: *const HybridKvCache,
+        batch_state: *const kv_cache_mod.BatchDecodeState,
+        batch_io_gpu: ?*const anyopaque,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const lw = &self.weights.layers[layer_idx];
+        const D: u32 = self.cfg.hidden_size;
+        const H_q: u32 = self.cfg.numHeads(layer_idx);
+        const H_kv: u32 = self.cfg.numKvHeads(layer_idx);
+        const D_h: u32 = self.cfg.headDim(layer_idx);
+        const d_rel: u32 = self.cfg.d_rel;
+        const rel_ext: u32 = self.cfg.relExtentForLayer(layer_idx);
+        const K_conv: u32 = self.cfg.sconv_kernel_size;
+        const R: u32 = self.cfg.loop_config.gate_rank;
+        const eps: f32 = self.cfg.rms_norm_eps;
+        const is_boundary = self.cfg.isBlockBoundary(layer_idx);
+
+        const bd_f32: usize = @as(usize, B) * D * @sizeOf(f32);
+        const bd_bf16: usize = @as(usize, B) * D * @sizeOf(u16);
+
+        const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
+        const q_norm_bf16 = try self.arena.alloc(bd_bf16);
+        var k_norm_bf16: *anyopaque = q_norm_bf16;
+        var v_norm_bf16: *anyopaque = q_norm_bf16;
+        const separate_kv = (!lw.is_local or messages_f32 != null);
+        var mlp_msg_f32: ?*const anyopaque = null;
+
+        if (n_blocks + 1 <= 16 and lw.attn_query_f32 != null and messages_f32 == null) {
+            const aq = lw.attn_query_f32.?;
+            if (lw.is_local) {
+                try self.helpers.blockAttnResB(
+                    B, block_states_f32, hidden_in_f32, aq, null,
+                    q_nw, null, null,
+                    q_norm_bf16, null, null,
+                    n_blocks, 1, D, eps, self.compute_stream,
+                );
+            } else {
+                k_norm_bf16 = try self.arena.alloc(bd_bf16);
+                v_norm_bf16 = try self.arena.alloc(bd_bf16);
+                try self.helpers.blockAttnResB(
+                    B, block_states_f32, hidden_in_f32, aq, null,
+                    q_nw, lw.k_input_norm_w, lw.v_input_norm_w,
+                    q_norm_bf16, k_norm_bf16, v_norm_bf16,
+                    n_blocks, 3, D, eps, self.compute_stream,
+                );
+            }
+        } else {
+            var q_in_f32: ?*const anyopaque = hidden_in_f32;
+            var k_in_f32: ?*const anyopaque = hidden_in_f32;
+            var v_in_f32: ?*const anyopaque = hidden_in_f32;
+            if (lw.attn_query_f32) |aq| {
+                const nq: u32 = if (lw.is_local) 1 else 3;
+                const res_out: ?*const anyopaque = if (precomputed_attn_res) |pre| pre else blk: {
+                    const buf = try self.arena.alloc(@as(usize, B) * nq * D * @sizeOf(f32));
+                    if (n_blocks + 1 <= 16) {
+                        try self.helpers.blockAttnResB(
+                            B, block_states_f32, hidden_in_f32, aq, buf,
+                            null, null, null, null, null, null,
+                            n_blocks, nq, D, eps, self.compute_stream,
+                        );
+                    } else {
+                        try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, buf, B, n_blocks, nq, D, eps, self.compute_stream);
+                    }
+                    break :blk buf;
+                };
+                if (lw.is_local) {
+                    q_in_f32 = res_out;
+                    k_in_f32 = res_out;
+                    v_in_f32 = res_out;
+                } else {
+                    const qb = try self.arena.alloc(bd_f32);
+                    const kb = try self.arena.alloc(bd_f32);
+                    const vb = try self.arena.alloc(bd_f32);
+                    try self.helpers.extractQSlice(res_out, qb, B, 3, 0, D, self.compute_stream);
+                    try self.helpers.extractQSlice(res_out, kb, B, 3, 1, D, self.compute_stream);
+                    try self.helpers.extractQSlice(res_out, vb, B, 3, 2, D, self.compute_stream);
+                    q_in_f32 = qb;
+                    k_in_f32 = kb;
+                    v_in_f32 = vb;
+                }
+            }
+
+            if (messages_f32) |msgs| {
+                const mq = try self.arena.alloc(bd_f32);
+                const mk = try self.arena.alloc(bd_f32);
+                const mv = try self.arena.alloc(bd_f32);
+                const mm = try self.arena.alloc(bd_f32);
+                try self.helpers.extractQSlice(msgs, mq, B, 4, 0, D, self.compute_stream);
+                try self.helpers.extractQSlice(msgs, mk, B, 4, 1, D, self.compute_stream);
+                try self.helpers.extractQSlice(msgs, mv, B, 4, 2, D, self.compute_stream);
+                try self.helpers.extractQSlice(msgs, mm, B, 4, 3, D, self.compute_stream);
+                mlp_msg_f32 = mm;
+
+                const q_mg = try self.arena.alloc(bd_f32);
+                const k_mg = try self.arena.alloc(bd_f32);
+                const v_mg = try self.arena.alloc(bd_f32);
+                const gl0 = try self.arena.alloc(@as(usize, B) * R * @sizeOf(f32));
+                const gl1 = try self.arena.alloc(@as(usize, B) * R * @sizeOf(f32));
+                const gl2 = try self.arena.alloc(@as(usize, B) * R * @sizeOf(f32));
+                try self.helpers.msgGateDownB(
+                    B, 3,
+                    q_in_f32, mq, lw.controllers[0].down_w, gl0,
+                    k_in_f32, mk, lw.controllers[1].down_w, gl1,
+                    v_in_f32, mv, lw.controllers[2].down_w, gl2,
+                    D, R, eps, self.compute_stream,
+                );
+                try self.helpers.msgGateMixB(
+                    B, 3,
+                    q_in_f32, mq, gl0, lw.controllers[0].forget_w, lw.controllers[0].gain_w, q_mg,
+                    k_in_f32, mk, gl1, lw.controllers[1].forget_w, lw.controllers[1].gain_w, k_mg,
+                    v_in_f32, mv, gl2, lw.controllers[2].forget_w, lw.controllers[2].gain_w, v_mg,
+                    D, R, self.compute_stream,
+                );
+                q_in_f32 = q_mg;
+                k_in_f32 = k_mg;
+                v_in_f32 = v_mg;
+            }
+
+            if (separate_kv) {
+                k_norm_bf16 = try self.arena.alloc(bd_bf16);
+                v_norm_bf16 = try self.arena.alloc(bd_bf16);
+                const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+                const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+                try self.helpers.rmsnormF32ToBf16B(B, 3, q_in_f32, q_nw, q_norm_bf16, k_in_f32, k_nw, k_norm_bf16, v_in_f32, v_nw, v_norm_bf16, D, eps, self.compute_stream);
+            } else {
+                try self.helpers.rmsnormF32ToBf16B(B, 1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+            }
+        }
+
+        // Batched Q/Gate/Rel/Sink/K/V(+Kdyn+Vdyn) GEMM reading weights ONCE for all B sequences!
+        const q_raw = try self.arena.alloc(@as(usize, B) * H_q * D_h * @sizeOf(u16));
+        const q_clipped = try self.arena.alloc(@as(usize, B) * H_q * D_h * @sizeOf(u16));
+        const k_raw = try self.arena.alloc(@as(usize, B) * H_kv * D_h * @sizeOf(u16));
+        const v_raw = try self.arena.alloc(@as(usize, B) * H_kv * D_h * @sizeOf(u16));
+        const rel_raw = try self.arena.alloc(@as(usize, B) * H_q * d_rel * @sizeOf(u16));
+        const rel_clipped = try self.arena.alloc(@as(usize, B) * H_q * d_rel * @sizeOf(u16));
+        const gate_pre = try self.arena.alloc(@as(usize, B) * H_q * D_h * @sizeOf(u16));
+        const sink_bh = try self.arena.alloc(@as(usize, B) * H_q * @sizeOf(f32));
+        const k_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, B) * H_kv * K_conv * @sizeOf(u16)) else null;
+        const v_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, B) * H_kv * K_conv * @sizeOf(u16)) else null;
+        const m_dyn: u32 = if (!lw.is_local) H_kv * K_conv else 0;
+
+        try self.helpers.gemvAttnInB(
+            B,
+            q_norm_bf16, k_norm_bf16, v_norm_bf16,
+            lw.wq, lw.gate_attn, lw.wr, lw.sink_proj, lw.wk, lw.wv, lw.k_sconv_dyn_proj, lw.v_sconv_dyn_proj,
+            q_raw, gate_pre, rel_raw, sink_bh, k_raw, v_raw, k_dyn, v_dyn,
+            D, H_q * D_h, H_q * D_h, H_q * d_rel, H_q, H_kv * D_h, H_kv * D_h, m_dyn, m_dyn,
+            self.compute_stream,
+        );
+
+        const kv_slot = kv_cache.kvSlot(layer_idx, pass_idx);
+        const b_kv = batch_state.kvSlot(layer_idx, pass_idx);
+        const b_conv = batch_state.convSlot(layer_idx, pass_idx);
+
+        try self.helpers.attnPrepKvB(
+            B,
+            q_raw, lw.q_l2_scale, q_clipped,
+            rel_raw, lw.rel_l2_scale, rel_clipped,
+            k_raw, lw.k_sconv_w, k_dyn, b_conv.k_state, b_kv.k_suffix,
+            v_raw, lw.v_sconv_w, v_dyn, b_conv.v_state, b_kv.v_suffix,
+            H_q, H_kv, D_h, d_rel, K_conv, lw.is_local,
+            self.cfg.qk_l2_clip_threshold, self.cfg.rel_l2_clip_threshold,
+            self.cfg.log_scaling_alpha, @floatFromInt(self.cfg.log_scaling_n_floor), eps,
+            batch_io_gpu, batch_state.suffix_cap,
+            self.compute_stream,
+        );
+
+        const attn_out = try self.arena.alloc(@as(usize, B) * H_q * D_h * @sizeOf(u16));
+        const swa_win: u32 = if (lw.is_local) self.cfg.sliding_window_size else 0;
+        const pin_len: u32 = if (lw.is_local) pinned_prefix_len else 0;
+        try self.helpers.flashAttnDecodeGraphB(
+            B,
+            q_clipped,
+            kv_slot.k_gpu, kv_slot.v_gpu,
+            b_kv.k_suffix, b_kv.v_suffix,
+            rel_clipped, lw.rel_proj, sink_bh, attn_out,
+            batch_io_gpu, kv_slot.capacity, batch_state.suffix_cap,
+            H_q, H_kv, D_h, rel_ext, d_rel, swa_win, pin_len,
+            1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+            self.compute_stream,
+        );
+
+        // Batched Fused GatedOutput + Wo GEMM + Post-Attn ShortConv + FP32 Residual
+        const residual_f32 = try self.arena.alloc(bd_f32);
+        var mlp_blocks_f32: ?*const anyopaque = block_states_f32;
+        var mlp_n_blocks: u32 = n_blocks;
+        try self.helpers.gemvGatedWoB(
+            B,
+            attn_out, gate_pre, lw.wo, null,
+            lw.attn_sconv_w, b_conv.attn_state,
+            if (is_boundary) null else hidden_in_f32,
+            residual_f32,
+            D, H_q * D_h, K_conv, true,
+            self.compute_stream,
+        );
+        if (is_boundary) {
+            const packed_blocks = try self.arena.alloc(@as(usize, B) * (n_blocks + 1) * D * @sizeOf(f32));
+            try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, B, n_blocks, D, self.compute_stream);
+            mlp_blocks_f32 = packed_blocks;
+            mlp_n_blocks = n_blocks + 1;
+        }
+
+        // MLP Input BlockAttnRes + optional MessageGate + RMSNorm -> BF16
+        const mlp_norm_bf16 = try self.arena.alloc(bd_bf16);
+        if (mlp_n_blocks + 1 <= 16 and mlp_msg_f32 == null) {
+            try self.helpers.blockAttnResB(
+                B, mlp_blocks_f32, residual_f32, lw.mlp_query_f32, null,
+                lw.mlp_norm_w, null, null,
+                mlp_norm_bf16, null, null,
+                mlp_n_blocks, 1, D, eps, self.compute_stream,
+            );
+        } else {
+            var mlp_in_f32 = try self.arena.alloc(bd_f32);
+            if (mlp_n_blocks + 1 <= 16) {
+                try self.helpers.blockAttnResB(
+                    B, mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32,
+                    null, null, null, null, null, null,
+                    mlp_n_blocks, 1, D, eps, self.compute_stream,
+                );
+            } else {
+                try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32, B, mlp_n_blocks, 1, D, eps, self.compute_stream);
+            }
+            if (mlp_msg_f32) |mm| {
+                const g_lat = try self.arena.alloc(@as(usize, B) * R * @sizeOf(f32));
+                const mlp_mg = try self.arena.alloc(bd_f32);
+                try self.helpers.msgGateDownB(
+                    B, 1,
+                    mlp_in_f32, mm, lw.controllers[3].down_w, g_lat,
+                    null, null, null, null,
+                    null, null, null, null,
+                    D, R, eps, self.compute_stream,
+                );
+                try self.helpers.msgGateMixB(
+                    B, 1,
+                    mlp_in_f32, mm, g_lat, lw.controllers[3].forget_w, lw.controllers[3].gain_w, mlp_mg,
+                    null, null, null, null, null, null,
+                    null, null, null, null, null, null,
+                    D, R, self.compute_stream,
+                );
+                mlp_in_f32 = mlp_mg;
+            }
+            try self.helpers.rmsnormF32ToBf16B(B, 1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+        }
+
+        // Batched Expert-Deduplicated MoE (reads each unique active expert ONCE!)
+        const moe_out_bf16 = try self.arena.alloc(bd_bf16);
+        try self.runSparseMoeForwardBatch(B, lw, mlp_norm_bf16, moe_out_bf16);
+
+        // Batched Post-MoE ShortConv + in-place mlp_state update + FP32 residual add
+        try self.helpers.sconvStaticResB(
+            B, moe_out_bf16, lw.mlp_sconv_w, b_conv.mlp_state,
+            residual_f32, hidden_out_f32, D, K_conv, true, self.compute_stream,
+        );
+    }
+
+    fn runSparseMoeForwardBatch(
+        self: *Inkling2Engine,
+        B: u32,
+        lw: *const LayerWeights,
+        x_bf16: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const D: usize = self.cfg.hidden_size;
+        const I: usize = self.cfg.intermediate_size;
+        const E: usize = self.cfg.n_routed_experts;
+        const K_top: usize = self.cfg.num_experts_per_tok;
+        const max_slots: usize = @as(usize, B) * K_top;
+
+        const sig_buf = try self.arena.alloc(@as(usize, B) * E * @sizeOf(f32));
+        const sel_buf = try self.arena.alloc(@as(usize, B) * E * @sizeOf(f32));
+        const topk_idx = try self.arena.alloc(max_slots * @sizeOf(i32));
+        const topk_w = try self.arena.alloc(max_slots * @sizeOf(f32));
+        const uniq_exp = try self.arena.alloc(max_slots * @sizeOf(i32));
+        const uniq_bmask = try self.arena.alloc(max_slots * @sizeOf(u32));
+        const uniq_kslot = try self.arena.alloc(max_slots * 4 * @sizeOf(i32));
+        const n_uniq_buf = try self.arena.alloc(@sizeOf(u32));
+        const act_bf16 = try self.arena.alloc(max_slots * I * @sizeOf(u16));
+
+        try self.helpers.moeRouterGemvTopkB(
+            B, x_bf16, lw.router_w, lw.router_bias_f32,
+            sig_buf, sel_buf, topk_idx, topk_w,
+            @intCast(D), @intCast(E), @intCast(K_top),
+            self.cfg.route_scale, self.compute_stream,
+        );
+
+        try self.helpers.moeBatchDedupExperts(
+            topk_idx, uniq_exp, uniq_bmask, uniq_kslot, n_uniq_buf,
+            B, @intCast(K_top), self.compute_stream,
+        );
+
+        const fmt_i: i32 = switch (lw.expert_format) {
+            .bf16 => 0,
+            .nvfp4 => 1,
+            .mxfp8 => 2,
+        };
+
+        try self.helpers.moeDecodeW13SwigluDedupB(
+            B, x_bf16, lw.w13_data, lw.w13_scales, lw.w13_amax,
+            uniq_exp, uniq_bmask, uniq_kslot, act_bf16,
+            @intCast(D), @intCast(I), @intCast(K_top), fmt_i,
+            2688.0, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap,
+            self.compute_stream,
+        );
+
+        try self.helpers.moeDecodeW2ReduceDedupB(
+            B, act_bf16, lw.w2_data, lw.w2_scales, lw.w2_amax,
+            topk_w, uniq_exp, uniq_bmask, uniq_kslot, n_uniq_buf, out_bf16,
+            @intCast(D), @intCast(I), @intCast(K_top), fmt_i, 2688.0,
+            self.compute_stream,
+        );
+    }
+
+    fn runCodaAndHeadBatch(
+        self: *Inkling2Engine,
+        in_h_f32: ?*anyopaque,
+        in_blocks_f32: ?*anyopaque,
+        in_n_blocks: u32,
+        B: u32,
+        pass_idx: u32,
+        pinned_prefix_len: u32,
+        kv_cache: *const HybridKvCache,
+        batch_state: *const kv_cache_mod.BatchDecodeState,
+        batch_io_gpu: ?*const anyopaque,
+        batch_out_pairs_gpu: ?*anyopaque,
+    ) !void {
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const D: u32 = self.cfg.hidden_size;
+        const V: u32 = self.cfg.unpadded_vocab_size;
+        const core_end = self.cfg.loop_config.core_end;
+        const max_blocks: u32 = 12;
+        const bd_f32: usize = @as(usize, B) * D * @sizeOf(f32);
+
+        var cur_h: *anyopaque = in_h_f32.?;
+        var next_h = try self.arena.alloc(bd_f32);
+        var cur_blocks: *anyopaque = in_blocks_f32.?;
+        var alt_blocks = try self.arena.alloc(@as(usize, B) * max_blocks * D * @sizeOf(f32));
+        var cur_n_blocks = in_n_blocks;
+
+        var l: u32 = core_end;
+        while (l < self.cfg.num_hidden_layers) : (l += 1) {
+            try self.runLayerForwardBatch(l, pass_idx, B, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, batch_state, batch_io_gpu);
+            if (self.cfg.isBlockBoundary(l)) {
+                try self.helpers.packBlockStates(cur_blocks, cur_h, alt_blocks, B, cur_n_blocks, D, self.compute_stream);
+                std.mem.swap(*anyopaque, &cur_blocks, &alt_blocks);
+                cur_n_blocks += 1;
+            }
+            std.mem.swap(*anyopaque, &cur_h, &next_h);
+        }
+
+        const last_norm_bf16 = try self.arena.alloc(@as(usize, B) * D * @sizeOf(u16));
+        const logits_gpu = try self.arena.alloc(@as(usize, B) * V * @sizeOf(f32));
+        if (cur_n_blocks + 1 <= 16) {
+            try self.helpers.blockAttnResB(
+                B, cur_blocks, cur_h, self.weights.final_query_f32, null,
+                self.weights.final_norm_w, null, null,
+                last_norm_bf16, null, null,
+                cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream,
+            );
+        } else {
+            const final_res_f32 = try self.arena.alloc(bd_f32);
+            try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, B, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+            try self.helpers.rmsnormF32ToBf16B(B, 1, final_res_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
+        }
+
+        try self.helpers.gemvLmHeadB(B, last_norm_bf16, self.weights.lm_head_w, logits_gpu, V, D, self.cfg.final_logit_softcapping, self.compute_stream);
+
+        const part_max = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f32));
+        const part_key = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f32));
+        const part_idx = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(u32));
+        const part_pick_s = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f32));
+        const part_sum = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f64));
+        try self.helpers.logitsSampleLseB(B, logits_gpu, batch_io_gpu, part_max, part_key, part_idx, part_pick_s, part_sum, batch_out_pairs_gpu, V, self.compute_stream);
     }
 };
 
