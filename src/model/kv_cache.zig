@@ -157,6 +157,10 @@ pub const HybridKvCache = struct {
             self.total_vram_bytes += 2 * @max(kv_bytes, 256) + 2 * @max(h_bytes, 256);
         }
 
+        // `hipMemset` above runs on legacy stream 0, which does NOT synchronize with
+        // `hipStreamNonBlocking` streams like `compute_stream`. Sync stream 0 before returning.
+        try hip_ctx.streamSynchronize(null);
+
         return self;
     }
 

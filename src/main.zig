@@ -360,7 +360,7 @@ const GpuEngineAdapter = struct {
             }
 
             const passes_opt: ?u32 = if (spec.is_varloop) spec.num_passes else null;
-            var fb_res = try self.engine.forwardBackward(
+            var fb_res = try self.engine.forwardBackwardEx(
                 toks,
                 tgts,
                 wts,
@@ -368,6 +368,7 @@ const GpuEngineAdapter = struct {
                 rl_inputs,
                 sp_ptr,
                 passes_opt,
+                req.forward_only,
             );
             defer fb_res.deinit();
 
@@ -601,7 +602,7 @@ const GpuEngineAdapter = struct {
                         saved_g = buf;
                     }
                 }
-                var fb_res = try self.engine.forwardBackward(
+                var fb_res = try self.engine.forwardBackwardEx(
                     prompt_toks[0..n_pred],
                     tgts,
                     wts,
@@ -609,6 +610,7 @@ const GpuEngineAdapter = struct {
                     null,
                     mut_sp,
                     req_passes,
+                    true,
                 );
                 defer fb_res.deinit();
                 for (0..n_pred) |t| {

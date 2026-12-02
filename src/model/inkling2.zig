@@ -1357,6 +1357,44 @@ pub const ModelWeights = struct {
         return ptr;
     }
 
+    /// De-interleave `mlp.experts.w13_weight` / `w13_weight_scale` from Thinking Machines'
+    /// checkpoint layout `[E, 2*I, row_bytes]` where rows alternate `(gate[0], up[0], gate[1], up[1], ...)`
+    /// into contiguous split layout `[E, (gate[0..I], up[0..I]), row_bytes]` expected by all
+    /// BF16/NVFP4/MXFP8 SwiGLU forward/backward and fused T=1 decode kernels.
+    fn uploadDeinterleavedW13(self: *ModelWeights, view: safetensors.TensorView) !?*anyopaque {
+        const shape = view.meta.shapeSlice();
+        if (shape.len != 3 or shape[0] == 0 or shape[1] == 0 or (shape[1] & 1) != 0) {
+            return self.uploadRawBytes(view.bytes);
+        }
+        const E = shape[0];
+        const two_I = shape[1];
+        const I = two_I / 2;
+        const expert_bytes = view.bytes.len / E;
+        const row_bytes = expert_bytes / two_I;
+        if (E * two_I * row_bytes != view.bytes.len) {
+            return self.uploadRawBytes(view.bytes);
+        }
+
+        const ptr = try self.allocGpu(view.bytes.len);
+        const host = try self.allocator.alloc(u8, view.bytes.len);
+        defer self.allocator.free(host);
+
+        for (0..E) |e| {
+            const src_e = view.bytes[e * expert_bytes .. (e + 1) * expert_bytes];
+            const dst_e = host[e * expert_bytes .. (e + 1) * expert_bytes];
+            for (0..I) |i| {
+                const src_g = src_e[(2 * i) * row_bytes .. (2 * i + 1) * row_bytes];
+                const src_u = src_e[(2 * i + 1) * row_bytes .. (2 * i + 2) * row_bytes];
+                @memcpy(dst_e[i * row_bytes .. (i + 1) * row_bytes], src_g);
+                @memcpy(dst_e[(I + i) * row_bytes .. (I + i + 1) * row_bytes], src_u);
+            }
+        }
+        if (host.len > 0) {
+            try self.hip_ctx.memcpyHtoD(ptr, host);
+        }
+        return ptr;
+    }
+
     /// Stream model weights from a zero-copy `SafetensorsCollection` into RX 7900 XTX VRAM,
     /// leaving `model.llm.embed.weight` in CPU RAM and skipping vision/MTP tensors.
     pub fn loadFromSafetensors(
@@ -1475,14 +1513,14 @@ pub const ModelWeights = struct {
                     } else if (std.mem.eql(u8, sub, "mlp.gate.bias")) {
                         lw.router_bias_f32 = try ctx.mw.uploadRawBytes(view.bytes);
                     } else if (std.mem.eql(u8, sub, "mlp.experts.w13_weight")) {
-                        lw.w13_data = try ctx.mw.uploadRawBytes(view.bytes);
+                        lw.w13_data = try ctx.mw.uploadDeinterleavedW13(view);
                         lw.expert_format = switch (view.meta.dtype) {
                             .U8 => .nvfp4,
                             .F8_E4M3 => .mxfp8,
                             else => .bf16,
                         };
                     } else if (std.mem.eql(u8, sub, "mlp.experts.w13_weight_scale")) {
-                        lw.w13_scales = try ctx.mw.uploadRawBytes(view.bytes);
+                        lw.w13_scales = try ctx.mw.uploadDeinterleavedW13(view);
                     } else if (std.mem.eql(u8, sub, "mlp.experts.w13_weight_scale_2") or std.mem.eql(u8, sub, "mlp.experts.w13_weight_amax")) {
                         lw.w13_amax = try ctx.mw.uploadRawBytes(view.bytes);
                     } else if (std.mem.eql(u8, sub, "mlp.experts.w2_weight")) {
@@ -1776,7 +1814,7 @@ pub const Inkling2Engine = struct {
         var igpu = hetero.IgpuVulkan.init(enable_igpu);
         errdefer igpu.deinit();
 
-        var arena = try rocm.VramArena.init(&hip_ctx, 1024 * 1024 * 1024);
+        var arena = try rocm.VramArena.init(&hip_ctx, 2048 * 1024 * 1024);
         errdefer arena.deinit();
 
         const norm_sq_gpu = try hip_ctx.malloc(256);
@@ -3495,6 +3533,20 @@ pub const Inkling2Engine = struct {
         soft_prompt: ?*SoftPromptState,
         active_passes_opt: ?u32,
     ) !ForwardBackwardResult {
+        return self.forwardBackwardEx(tokens, targets, weights_opt, loss_type, rl_inputs, soft_prompt, active_passes_opt, false);
+    }
+
+    pub fn forwardBackwardEx(
+        self: *Inkling2Engine,
+        tokens: []const u32,
+        targets: []const i32,
+        weights_opt: ?[]const f32,
+        loss_type: LossFnType,
+        rl_inputs: ?RlLossInputs,
+        soft_prompt: ?*SoftPromptState,
+        active_passes_opt: ?u32,
+        skip_backward: bool,
+    ) !ForwardBackwardResult {
         if (tokens.len == 0 or targets.len != tokens.len) return error.InvalidInputLength;
         const passes = self.cfg.loop_config.clampPasses(active_passes_opt);
         const D: u32 = self.cfg.hidden_size;
@@ -3734,6 +3786,7 @@ pub const Inkling2Engine = struct {
 
         // --- Chunked Softcap-30 LM Head + Loss + d_final_norm ---
         const d_final_norm_bf16 = try self.arena.allocZeroed(@as(usize, T_total) * D * @sizeOf(u16), self.compute_stream);
+        const head_mark = self.arena.mark();
 
         // Upload targets & weights for token slice `[K_sp .. K_sp + T_tok)`
         const tgt_gpu = try self.arena.alloc(@as(usize, T_tok) * @sizeOf(i32));
@@ -3849,10 +3902,25 @@ pub const Inkling2Engine = struct {
             }
         }
 
-        // Download per-token logprobs
+        // Download per-token logprobs, then reclaim LM-head scratch before backward
         const host_logprobs = try self.allocator.alloc(f32, T_tok);
         errdefer self.allocator.free(host_logprobs);
         try self.hip_ctx.memcpyAsync(@ptrCast(host_logprobs.ptr), logp_gpu, @as(usize, T_tok) * @sizeOf(f32), .DeviceToHost, self.compute_stream);
+        try self.hip_ctx.streamSynchronize(self.compute_stream);
+        self.arena.resetTo(head_mark);
+
+        if (skip_backward) {
+            return .{
+                .allocator = self.allocator,
+                .loss = total_loss,
+                .logprobs = host_logprobs,
+                .grad_norm = 0.0,
+                .num_tokens = T_tok,
+                .active_passes = passes,
+                .tier_cache_bytes_offloaded = tier_cache.stats.bytes_offloaded,
+                .tier_cache_bytes_prefetched = tier_cache.stats.bytes_prefetched,
+            };
+        }
 
         // --- REVERSE-MODE BACKWARD THROUGH LAYERS ---
         const d_final_in_bf16 = try self.arena.alloc(@as(usize, T_total) * D * @sizeOf(u16));
@@ -3877,6 +3945,8 @@ pub const Inkling2Engine = struct {
         var vi: usize = n_visits;
         while (vi > 0) {
             vi -= 1;
+            const step_mark = self.arena.mark();
+            defer self.arena.resetTo(step_mark);
             const vm = visit_metas[vi];
             const phys_l = vm.phys_layer;
             const is_boundary = self.cfg.isBlockBoundary(phys_l);
