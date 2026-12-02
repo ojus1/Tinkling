@@ -653,7 +653,15 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_gemm_bf16_to_f32
 
         if (w_row4 != nullptr) {
             const u32x4 w = w_row4[k + lane];
-            if (M == 7u) {
+            if (M == 4u) {
+                #pragma unroll
+                for (u32 b = 0u; b < 4u; ++b) {
+                    acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[1], s_x[b][1][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[2], s_x[b][2][lane], acc[b]);
+                    acc[b] = dot2_f32_bf16(w[3], s_x[b][3][lane], acc[b]);
+                }
+            } else if (M == 7u) {
                 #pragma unroll
                 for (u32 b = 0u; b < 7u; ++b) {
                     acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
@@ -674,10 +682,88 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_gemm_bf16_to_f32
     }
 
     if (row < N) {
+        if (M == 4u) {
+            #pragma unroll
+            for (u32 b = 0u; b < 4u; ++b) {
+                float v = warp_reduce_sum(acc[b]);
+                if (lane == 0u) {
+                    y_f32[(u64)b * N + row] = v;
+                }
+            }
+        } else {
+            for (u32 b = 0u; b < M; ++b) {
+                float v = warp_reduce_sum(acc[b]);
+                if (lane == 0u) {
+                    y_f32[(u64)b * N + row] = v;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void dspark_smallm_kv_ctx_bf16(
+    const u16* __restrict__ x_bf16,     // [M, K] (1 <= M <= 8)
+    const u16* __restrict__ wk_bf16,    // [N_kv, K]
+    const u16* __restrict__ wv_bf16,    // [N_kv, K]
+    u16* __restrict__ k_bf16,           // [M, N_kv]
+    u16* __restrict__ v_bf16,           // [M, N_kv]
+    u32 M,
+    u32 N_kv,
+    u32 K
+) {
+    __shared__ u32 s_x[8][4][32];
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5;
+    const u32 lane = tid & 31u;
+    const u32 row = blockIdx.x * 8u + wid;
+    const u32 K4 = K >> 3;
+
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const u32x4* w_row4 = nullptr;
+    u16* y_dst = nullptr;
+    u32 y_col = 0u;
+
+    if (row < N_kv) {
+        w_row4 = reinterpret_cast<const u32x4*>(wk_bf16 + (u64)row * K);
+        y_dst = k_bf16;
+        y_col = row;
+    } else if (row < 2u * N_kv) {
+        const u32 r = row - N_kv;
+        w_row4 = reinterpret_cast<const u32x4*>(wv_bf16 + (u64)r * K);
+        y_dst = v_bf16;
+        y_col = r;
+    }
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (u32 k = 0u; k < K4; k += 32u) {
+        const bool in_k = (k + lane) < K4;
+        if (wid < M && in_k) {
+            const u32x4 xv = x4[(u64)wid * K4 + k + lane];
+            s_x[wid][0][lane] = xv[0];
+            s_x[wid][1][lane] = xv[1];
+            s_x[wid][2][lane] = xv[2];
+            s_x[wid][3][lane] = xv[3];
+        }
+        __syncthreads();
+
+        if (w_row4 != nullptr && in_k) {
+            const u32x4 w = w_row4[k + lane];
+            for (u32 b = 0u; b < M; ++b) {
+                acc[b] = dot2_f32_bf16(w[0], s_x[b][0][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[1], s_x[b][1][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[2], s_x[b][2][lane], acc[b]);
+                acc[b] = dot2_f32_bf16(w[3], s_x[b][3][lane], acc[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (y_dst != nullptr) {
         for (u32 b = 0u; b < M; ++b) {
             float v = warp_reduce_sum(acc[b]);
             if (lane == 0u) {
-                y_f32[(u64)b * N + row] = v;
+                y_dst[(u64)b * N_kv + y_col] = f32_to_bf16(v);
             }
         }
     }
