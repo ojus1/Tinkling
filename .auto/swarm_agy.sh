@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("ce-blas-r5" "decode-bw-r5" "fa2-moe-r5")
+LANES=("moe-r6" "decode-r6" "fa2-r6")
 
 lane_files() {
   case "$1" in
-    ce-blas-r5)   echo "src/rocm/hipblaslt.zig kernels/loss_optim.hip kernels/loop_res.hip src/kernels/moe_loss.zig" ;;
-    decode-bw-r5) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
-    fa2-moe-r5)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/moe_quant.hip" ;;
+    moe-r6)    echo "kernels/moe_quant.hip src/rocm/hipblaslt.zig kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
+    decode-r6) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
+    fa2-r6)    echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    ce-blas-r5)   echo "real" ;;
-    decode-bw-r5) echo "real" ;;
-    fa2-moe-r5)   echo "real" ;;
+    moe-r6)    echo "real" ;;
+    decode-r6) echo "real" ;;
+    fa2-r6)    echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    ce-blas-r5)
-      echo "HUGE PROVEN TARGET: In Round 3, hipBLASLt top-24 heuristic autotuning cut Chunked CE-30 from 1.23s -> 0.32s (3.8x faster! -0.91s at 12K, -4.7s at 64K!), and ONLY failed because it ran on small m=64/128 prefill shapes! Implement targeted top-24 heuristic autotuning in src/rocm/hipblaslt.zig STRICTLY for large training shapes (key.m >= 256 and (key.n >= 65536 or key.k >= 65536 or key.m * key.n * key.k >= 500_000_000), NEVER m < 256 prefill!) so Chunked CE-30 (1.23s -> 0.32s) and MoE-128 Chunk-16 (3.60s -> <2.8s!) unlock optimal hipBLASLt Tensile algos with ZERO prefill stall! Also try fusing direct BF16 dLogits output in kernels/loss_optim.hip."
+    moe-r6)
+      echo "REAL CHECKPOINT MODE! Attack the #1 training bottleneck (48x MoE-128 Chunk-16 = 3.55s = 51.0% of 12K train!) AND build on Round 5's +14% NVFP4 T=1 MoE decode breakthrough (83.2 -> 95-115+ tok/s!). Top levers: (1) push NVFP4 & MXFP8 T=1 decode MoE in kernels/moe_quant.hip even further (128-bit u32x4 packed nibble loads = 32 elements/load, 2-row/warp sharing s_x/s_act in registers, dual-acc MXFP8 for L20-23, keeping exact OCP [1,32] MXFP8 scales!); (2) speed up 48x MoE-128 Chunk-16 training (51% of 12K!): check if hipBLASLt autotune in src/rocm/hipblaslt.zig misses MoE shapes (e.g. beta!=0 or m<256 or M-bucketed experts) or optimize moe_scatter_add_fwd/bwd, moe_gather_bwd_add, moe_swiglu_softcap_fwd/bwd; (3) optimize CE-30 (0.32s @ 12K / 1.76s @ 64K)."
       ;;
-    decode-bw-r5)
-      echo "Real TML-d24-varloop-research T=1 decode reads 5.38 GB/tok at 14.34 ms/tok = 375 GB/s (~47% of achievable 800 GB/s GDDR6). Push 69.7 -> 90-120+ tok/s! Key unexploited bottlenecks: (1) gemv_gated_wo_t1 launches only 2304/32 = 72 blocks on a 96-CU GPU (25% CUs idle across 48 layers!) -> switch to 16 rows/block (144 blocks) or 2-way Split-K; (2) flash_attn_decode_graph_t1 launches only H_q=24 blocks on 96 CUs -> use GQA=3 grouped multi-warp or Split-K inside the HIP Graph; (3) check if HIP Graph still captures all 48 layers cleanly and eliminate any remaining non-fused ops/barriers in kernels/attn_ops.hip + src/model/inkling2.zig."
+    decode-r6)
+      echo "REAL CHECKPOINT MODE! Real TML-d24-varloop-research T=1 decode is now 83.19 tok/s (12.02 ms/tok, 447.6 GB/s = 46.6% of 960 GB/s). Push 83.2 -> 95-120+ tok/s! Build on ecb4be5 (2x-pipelined dense GEMVs): (1) push gemv_attn_in_t1, gemv_gated_wo_t1, gemv_lm_head_t1 closer to 700+ GB/s GDDR6 (e.g. 2-way Split-K on wo/attn_in, fused gemv_lm_head_t1 + logits_greedy_stage1 avoiding 804KB FP32 logits VRAM write+read, wider K-unroll, __builtin_amdgcn_fdot2 / v_fma_f32 dual-issue); (2) optimize flash_attn_decode_graph_t1 (currently 24 blocks -> GQA=3 grouped or multi-block inside HIP Graph) and T=1 msg_gate / block_attn_res / sconv kernels."
       ;;
-    fa2-moe-r5)
-      echo "Attack the two biggest remaining kernel blocks on REAL checkpoint + 12K train: (1) 48x MoE-128 Chunk-16 is 3.60s (45.4% of 12K train!): optimize moe_scatter_add_fwd/bwd, moe_gather_bwd_add, moe_chunk_build_map in kernels/moe_quant.hip AND check T=1 NVFP4/MXFP8 moe_decode_w13_swiglu_t1 / moe_decode_w2_reduce_t1 (keeping exact OCP [1,32] MXFP8 scales!); (2) push FlashAttention-2 backward even further beyond afdabd8 (40x SWA: 0.96s, 8x Global: 0.71s @ 12K / ~20s @ 64K) and dk_64k_48pass_ms <= 3.00ms."
+    fa2-r6)
+      echo "REAL CHECKPOINT MODE! FlashAttention-2 is 23.9% of 12K (40x SWA: 0.96s + 8x Global: 0.71s) and 37.3% of 64K (global_bwd = 1740ms vs global_fwd = 484ms = 3.6x slower!). Build on afdabd8: push flash_attn_bwd (bwd_dkdv & bwd_dq) and flash_attn_fwd further (fast exp2f softmax recompute, register/LDS pipelining, occupancy tuning), optimize kernels/loop_res.hip (BlockAttnRes & MessageGate), and push dk_64k_48pass_ms below 3.00ms!"
       ;;
   esac
 }
