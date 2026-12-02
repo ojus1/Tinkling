@@ -72,6 +72,17 @@ pub const PrefixKvCache = struct {
         copy_bytes: usize, // bytes per K (and same per V)
     };
 
+    const PinnedAlloc = struct {
+        ptr: [*]u8,
+        from_slab: bool,
+        slab_off: usize,
+    };
+
+    const FreeSpan = struct {
+        off: usize,
+        len: usize,
+    };
+
     const Entry = struct {
         id: u64,
         key: MatchKey,
@@ -80,23 +91,21 @@ pub const PrefixKvCache = struct {
         payload_bytes: usize,
         kv_spans: []KvSlotSpan,
         location: EntryLocation,
-        /// Pinned host buffer (`hipHostMalloc`) when `location == .tier1_pinned`, else null.
+        /// Pinned host buffer (`hipHostMalloc` or slab slice) when `location == .tier1_pinned`, else null.
         pinned_ptr: ?[*]u8 = null,
+        from_slab: bool = false,
+        slab_off: usize = 0,
+        /// HIP event tracking in-flight async D2H/H2D DMA touching `pinned_ptr`.
+        sync_event: hip.hipEvent_t = null,
+        io_pending: bool = false,
         /// Spill file path (NUL-terminated) when `location == .tier2_disk`, else null.
         spill_path: ?[:0]u8 = null,
         last_touch: u64,
 
-        fn deinit(self: *Entry, allocator: Allocator, hip_ctx: *const hip.Hip) void {
-            allocator.free(self.tokens);
-            allocator.free(self.kv_spans);
-            if (self.pinned_ptr) |p| {
-                hip_ctx.hostFree(@ptrCast(p)) catch {};
-                self.pinned_ptr = null;
-            }
-            if (self.spill_path) |sp| {
-                _ = unlink(sp.ptr);
-                allocator.free(sp);
-                self.spill_path = null;
+        fn waitPending(self: *Entry, hip_ctx: *const hip.Hip) void {
+            if (self.io_pending and self.sync_event != null) {
+                hip_ctx.eventSynchronize(self.sync_event) catch {};
+                self.io_pending = false;
             }
         }
     };
@@ -118,14 +127,46 @@ pub const PrefixKvCache = struct {
     clock: u64 = 1,
     stats: Stats = .{},
 
+    // Pre-allocated pinned DDR4 slab (eliminates 10-40ms `hipHostMalloc` stalls on hot path)
+    slab_ptr: ?[*]u8 = null,
+    slab_bytes: usize = 0,
+    slab_free: std.ArrayList(FreeSpan) = .empty,
+
+    // Dedicated SDMA async copy stream & synchronization events (overlaps KV D2H with decode!)
+    copy_stream: hip.hipStream_t = null,
+    handoff_events: [8]hip.hipEvent_t = @splat(null),
+    handoff_cursor: u32 = 0,
+    last_copy_event: hip.hipEvent_t = null,
+
     pub fn init(allocator: Allocator, hip_ctx: *const hip.Hip, cfg: Config) !PrefixKvCache {
         const sd = if (cfg.spill_dir) |d| try allocator.dupe(u8, d) else null;
-        return .{
+        errdefer if (sd) |s| allocator.free(s);
+
+        var cache = PrefixKvCache{
             .allocator = allocator,
             .hip_ctx = hip_ctx,
             .cfg = cfg,
             .spill_dir_owned = sd,
         };
+        errdefer cache.deinit();
+
+        cache.copy_stream = hip_ctx.streamCreate(hip.hipStreamNonBlocking) catch null;
+        cache.last_copy_event = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
+        for (&cache.handoff_events) |*ev| {
+            ev.* = hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
+        }
+
+        // Pre-allocate a single pinned DDR4 slab for real-checkpoint configs (>= 64 MiB)
+        if (cfg.max_tier1_bytes >= 64 * 1024 * 1024) {
+            if (hip_ctx.hostMalloc(cfg.max_tier1_bytes, hip.hipHostMallocDefault)) |raw| {
+                cache.slab_ptr = @ptrCast(raw);
+                cache.slab_bytes = cfg.max_tier1_bytes;
+                try cache.slab_free.ensureTotalCapacity(allocator, @max(cfg.max_entries * 2 + 8, 128));
+                cache.slab_free.appendAssumeCapacity(.{ .off = 0, .len = cfg.max_tier1_bytes });
+            } else |_| {}
+        }
+
+        return cache;
     }
 
     pub fn setSpillDir(self: *PrefixKvCache, spill_dir: []const u8) !void {
@@ -137,14 +178,42 @@ pub const PrefixKvCache = struct {
     }
 
     pub fn deinit(self: *PrefixKvCache) void {
-        for (self.entries.items) |*e| e.deinit(self.allocator, self.hip_ctx);
+        if (self.last_copy_event != null) {
+            self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
+        }
+        for (self.entries.items) |*e| {
+            self.deinitEntry(e, false);
+        }
         self.entries.deinit(self.allocator);
         self.tier0_tokens.deinit(self.allocator);
         if (self.spill_dir_owned) |sd| self.allocator.free(sd);
+
+        for (&self.handoff_events) |*ev| {
+            if (ev.* != null) {
+                self.hip_ctx.eventDestroy(ev.*) catch {};
+                ev.* = null;
+            }
+        }
+        if (self.last_copy_event != null) {
+            self.hip_ctx.eventDestroy(self.last_copy_event) catch {};
+            self.last_copy_event = null;
+        }
+        if (self.copy_stream != null) {
+            self.hip_ctx.streamDestroy(self.copy_stream) catch {};
+            self.copy_stream = null;
+        }
+        self.slab_free.deinit(self.allocator);
+        if (self.slab_ptr) |sp| {
+            self.hip_ctx.hostFree(@ptrCast(sp)) catch {};
+            self.slab_ptr = null;
+        }
     }
 
     /// Invalidate Tier-0 VRAM tracking (e.g. when `cached_kv` is reallocated or reset externally).
     pub fn invalidateTier0(self: *PrefixKvCache) void {
+        if (self.last_copy_event != null) {
+            self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
+        }
         self.tier0_valid = false;
         self.tier0_tokens.clearRetainingCapacity();
     }
@@ -165,6 +234,11 @@ pub const PrefixKvCache = struct {
         prompt_tokens: []const u32,
         kv_max_seq_len: u32,
     ) LookupResult {
+        // Ensure any prior turn's background SDMA snapshot from `kv_cache` has completed before
+        // this turn resets or overwrites `kv_cache` (typically already done -> ~1us no-op!).
+        if (self.last_copy_event != null) {
+            self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
+        }
         if (prompt_tokens.len <= 1) return .{};
         const max_usable: usize = @min(prompt_tokens.len - 1, @as(usize, kv_max_seq_len));
 
@@ -234,6 +308,11 @@ pub const PrefixKvCache = struct {
                 entry.last_touch = self.clock;
                 const base = entry.pinned_ptr orelse return 0;
 
+                // GPU-side ordering if prior async D2H into `entry.pinned_ptr` is still in flight
+                if (entry.io_pending and entry.sync_event != null) {
+                    try self.hip_ctx.streamWaitEvent(stream, entry.sync_event, 0);
+                }
+
                 var off: usize = 0;
                 for (entry.kv_spans) |span| {
                     const slot = &kv_cache.kv_slots[span.slot_idx];
@@ -254,7 +333,16 @@ pub const PrefixKvCache = struct {
                     try self.hip_ctx.memcpyAsync(c.mlp_state, @ptrCast(base + off), c.hidden_state_bytes, .HostToDevice, stream);
                     off += c.hidden_state_bytes;
                 }
-                try self.hip_ctx.streamSynchronize(stream);
+                // Non-blocking: record event so eviction/demotion waits for H2D completion without stalling CPU!
+                if (entry.sync_event == null) {
+                    entry.sync_event = self.hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
+                }
+                if (entry.sync_event != null) {
+                    try self.hip_ctx.eventRecord(entry.sync_event, stream);
+                    entry.io_pending = true;
+                } else {
+                    try self.hip_ctx.streamSynchronize(stream);
+                }
 
                 kv_cache.seq_len = entry.seq_len;
                 self.stats.bytes_restored_tier1 += entry.payload_bytes;
@@ -289,18 +377,20 @@ pub const PrefixKvCache = struct {
         const kv_spans = try self.allocator.alloc(KvSlotSpan, kv_cache.kv_slots.len);
         errdefer self.allocator.free(kv_spans);
 
-        var total_bytes: usize = 0;
+        var kv_total_bytes: usize = 0;
         for (kv_cache.kv_slots, 0..) |slot, si| {
             const tok_bytes: usize = @as(usize, slot.num_kv_heads) * @as(usize, slot.head_dim) * @sizeOf(u16);
             // Global layers store exact [0..seq_len); SWA layers store [0..min(seq_len, capacity)) ring
             const rows: usize = @min(@as(usize, kv_cache.seq_len), @as(usize, slot.capacity));
             const cb = rows * tok_bytes;
             kv_spans[si] = .{ .slot_idx = @intCast(si), .copy_bytes = cb };
-            total_bytes += 2 * cb;
+            kv_total_bytes += 2 * cb;
         }
+        var conv_total_bytes: usize = 0;
         for (kv_cache.conv_slots) |c| {
-            total_bytes += 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes;
+            conv_total_bytes += 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes;
         }
+        const total_bytes = kv_total_bytes + conv_total_bytes;
 
         if (total_bytes == 0 or total_bytes > self.cfg.max_tier1_bytes) {
             self.allocator.free(kv_spans);
@@ -313,43 +403,85 @@ pub const PrefixKvCache = struct {
             self.evictOldestEntry();
         }
 
-        const raw_ptr = self.hip_ctx.hostMalloc(total_bytes, hip.hipHostMallocDefault) catch {
+        const tok_dup = try self.allocator.dupe(u32, tokens);
+        errdefer self.allocator.free(tok_dup);
+
+        const p_alloc = self.allocPinned(total_bytes) catch {
+            self.allocator.free(tok_dup);
             self.allocator.free(kv_spans);
             return;
         };
-        const base: [*]u8 = @ptrCast(raw_ptr);
-        errdefer self.hip_ctx.hostFree(raw_ptr) catch {};
+        const base: [*]u8 = p_alloc.ptr;
+        errdefer self.freePinned(base, total_bytes, p_alloc.from_slab, p_alloc.slab_off);
 
-        var off: usize = 0;
+        const sync_ev: hip.hipEvent_t = self.hip_ctx.eventCreate(hip.hipEventDisableTiming) catch null;
+        errdefer if (sync_ev != null) self.hip_ctx.eventDestroy(sync_ev) catch {};
+
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+
+        // Use dedicated SDMA copy_stream for bulk KV rows (90%+ of bytes) whenever SWA ring
+        // has ample headroom before wrapping, while copying small ShortConv states (~4 MiB)
+        // in-order on `stream` so decode/verify can immediately start without waiting on KV D2H!
+        var use_async_kv_stream = (self.copy_stream != null and self.last_copy_event != null and sync_ev != null);
+        if (use_async_kv_stream) {
+            for (kv_cache.kv_slots) |slot| {
+                if (slot.is_local and kv_cache.seq_len + 64 > slot.capacity) {
+                    use_async_kv_stream = false;
+                    break;
+                }
+            }
+        }
+        const hev = self.handoff_events[self.handoff_cursor & 7];
+        if (hev == null) use_async_kv_stream = false;
+
+        // 1. Copy ShortConv states in-order on `stream` (placed after `kv_total_bytes` to match `restorePrefix`)
+        var conv_off: usize = kv_total_bytes;
+        for (kv_cache.conv_slots) |c| {
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.k_state, c.kv_state_bytes, .DeviceToHost, stream);
+            conv_off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.v_state, c.kv_state_bytes, .DeviceToHost, stream);
+            conv_off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.attn_state, c.hidden_state_bytes, .DeviceToHost, stream);
+            conv_off += c.hidden_state_bytes;
+            try self.hip_ctx.memcpyAsync(@ptrCast(base + conv_off), c.mlp_state, c.hidden_state_bytes, .DeviceToHost, stream);
+            conv_off += c.hidden_state_bytes;
+        }
+
+        // 2. Copy KV spans (either overlapped on `copy_stream` or async on `stream` — ZERO `streamSynchronize`!)
+        const kv_stream = if (use_async_kv_stream) blk: {
+            self.handoff_cursor +%= 1;
+            try self.hip_ctx.eventRecord(hev, stream);
+            try self.hip_ctx.streamWaitEvent(self.copy_stream, hev, 0);
+            break :blk self.copy_stream;
+        } else stream;
+
+        var kv_off: usize = 0;
         for (kv_spans) |span| {
             const slot = &kv_cache.kv_slots[span.slot_idx];
             if (span.copy_bytes > 0) {
-                try self.hip_ctx.memcpyAsync(@ptrCast(base + off), slot.k_gpu, span.copy_bytes, .DeviceToHost, stream);
-                off += span.copy_bytes;
-                try self.hip_ctx.memcpyAsync(@ptrCast(base + off), slot.v_gpu, span.copy_bytes, .DeviceToHost, stream);
-                off += span.copy_bytes;
+                try self.hip_ctx.memcpyAsync(@ptrCast(base + kv_off), slot.k_gpu, span.copy_bytes, .DeviceToHost, kv_stream);
+                kv_off += span.copy_bytes;
+                try self.hip_ctx.memcpyAsync(@ptrCast(base + kv_off), slot.v_gpu, span.copy_bytes, .DeviceToHost, kv_stream);
+                kv_off += span.copy_bytes;
             }
         }
-        for (kv_cache.conv_slots) |c| {
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + off), c.k_state, c.kv_state_bytes, .DeviceToHost, stream);
-            off += c.kv_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + off), c.v_state, c.kv_state_bytes, .DeviceToHost, stream);
-            off += c.kv_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + off), c.attn_state, c.hidden_state_bytes, .DeviceToHost, stream);
-            off += c.hidden_state_bytes;
-            try self.hip_ctx.memcpyAsync(@ptrCast(base + off), c.mlp_state, c.hidden_state_bytes, .DeviceToHost, stream);
-            off += c.hidden_state_bytes;
-        }
-        try self.hip_ctx.streamSynchronize(stream);
 
-        const tok_dup = try self.allocator.dupe(u32, tokens);
-        errdefer self.allocator.free(tok_dup);
+        var io_pending = false;
+        if (sync_ev != null) {
+            try self.hip_ctx.eventRecord(sync_ev, kv_stream);
+            io_pending = true;
+            if (use_async_kv_stream and self.last_copy_event != null) {
+                try self.hip_ctx.eventRecord(self.last_copy_event, kv_stream);
+            }
+        } else {
+            try self.hip_ctx.streamSynchronize(stream);
+        }
 
         self.clock += 1;
         const id = self.next_entry_id;
         self.next_entry_id += 1;
 
-        try self.entries.append(self.allocator, .{
+        self.entries.appendAssumeCapacity(.{
             .id = id,
             .key = key,
             .tokens = tok_dup,
@@ -358,6 +490,10 @@ pub const PrefixKvCache = struct {
             .kv_spans = kv_spans,
             .location = .tier1_pinned,
             .pinned_ptr = base,
+            .from_slab = p_alloc.from_slab,
+            .slab_off = p_alloc.slab_off,
+            .sync_event = sync_ev,
+            .io_pending = io_pending,
             .last_touch = self.clock,
         });
         self.tier1_bytes_used += total_bytes;
@@ -391,6 +527,9 @@ pub const PrefixKvCache = struct {
         var e = &self.entries.items[idx];
         if (e.location != .tier1_pinned or e.pinned_ptr == null) return;
 
+        // Wait for any in-flight async D2H/H2D DMA before reading/freeing `pinned_ptr`
+        e.waitPending(self.hip_ctx);
+
         const sp = try std.fmt.allocPrintSentinel(self.allocator, "{s}/kv_prefix_{d}.bin", .{ dir, e.id }, 0);
         errdefer self.allocator.free(sp);
 
@@ -409,8 +548,10 @@ pub const PrefixKvCache = struct {
             written += @intCast(n);
         }
 
-        self.hip_ctx.hostFree(@ptrCast(src)) catch {};
+        self.freePinned(src, e.payload_bytes, e.from_slab, e.slab_off);
         e.pinned_ptr = null;
+        e.from_slab = false;
+        e.slab_off = 0;
         e.spill_path = sp;
         e.location = .tier2_disk;
         self.tier1_bytes_used -= e.payload_bytes;
@@ -423,9 +564,9 @@ pub const PrefixKvCache = struct {
         var e = &self.entries.items[idx];
         const sp = e.spill_path orelse return error.Tier2IoError;
 
-        const raw_ptr = try self.hip_ctx.hostMalloc(needed, hip.hipHostMallocDefault);
-        const dst: [*]u8 = @ptrCast(raw_ptr);
-        errdefer self.hip_ctx.hostFree(raw_ptr) catch {};
+        const p_alloc = try self.allocPinned(needed);
+        const dst: [*]u8 = p_alloc.ptr;
+        errdefer self.freePinned(dst, needed, p_alloc.from_slab, p_alloc.slab_off);
 
         const fd = std.c.open(sp.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) return error.Tier2IoError;
@@ -442,6 +583,9 @@ pub const PrefixKvCache = struct {
         self.allocator.free(sp);
         e.spill_path = null;
         e.pinned_ptr = dst;
+        e.from_slab = p_alloc.from_slab;
+        e.slab_off = p_alloc.slab_off;
+        e.io_pending = false;
         e.location = .tier1_pinned;
         self.tier1_bytes_used += needed;
         self.stats.tier2_reloads += 1;
@@ -465,7 +609,80 @@ pub const PrefixKvCache = struct {
         if (e.location == .tier1_pinned) {
             self.tier1_bytes_used -= e.payload_bytes;
         }
-        e.deinit(self.allocator, self.hip_ctx);
+        self.deinitEntry(&e, true);
+    }
+
+    fn deinitEntry(self: *PrefixKvCache, e: *Entry, recycle_slab: bool) void {
+        e.waitPending(self.hip_ctx);
+        if (e.sync_event != null) {
+            self.hip_ctx.eventDestroy(e.sync_event) catch {};
+            e.sync_event = null;
+        }
+        self.allocator.free(e.tokens);
+        self.allocator.free(e.kv_spans);
+        if (e.pinned_ptr) |p| {
+            if (recycle_slab) {
+                self.freePinned(p, e.payload_bytes, e.from_slab, e.slab_off);
+            } else if (!e.from_slab) {
+                self.hip_ctx.hostFree(@ptrCast(p)) catch {};
+            }
+            e.pinned_ptr = null;
+        }
+        if (e.spill_path) |sp| {
+            _ = unlink(sp.ptr);
+            self.allocator.free(sp);
+            e.spill_path = null;
+        }
+    }
+
+    fn allocPinned(self: *PrefixKvCache, bytes: usize) !PinnedAlloc {
+        const aligned = std.mem.alignForward(usize, bytes, 4096);
+        if (self.slab_ptr) |sp| {
+            for (self.slab_free.items, 0..) |*span, i| {
+                if (span.len >= aligned) {
+                    const off = span.off;
+                    if (span.len == aligned) {
+                        _ = self.slab_free.orderedRemove(i);
+                    } else {
+                        span.off += aligned;
+                        span.len -= aligned;
+                    }
+                    return .{ .ptr = sp + off, .from_slab = true, .slab_off = off };
+                }
+            }
+        }
+        const raw = try self.hip_ctx.hostMalloc(bytes, hip.hipHostMallocDefault);
+        return .{ .ptr = @ptrCast(raw), .from_slab = false, .slab_off = 0 };
+    }
+
+    fn freePinned(self: *PrefixKvCache, ptr: [*]u8, bytes: usize, from_slab: bool, slab_off: usize) void {
+        if (!from_slab or self.slab_ptr == null) {
+            self.hip_ctx.hostFree(@ptrCast(ptr)) catch {};
+            return;
+        }
+        const aligned = std.mem.alignForward(usize, bytes, 4096);
+        var pos: usize = 0;
+        while (pos < self.slab_free.items.len and self.slab_free.items[pos].off < slab_off) : (pos += 1) {}
+        self.slab_free.insert(self.allocator, pos, .{ .off = slab_off, .len = aligned }) catch return;
+
+        // Coalesce with right neighbor
+        if (pos + 1 < self.slab_free.items.len) {
+            const cur = &self.slab_free.items[pos];
+            const nxt = self.slab_free.items[pos + 1];
+            if (cur.off + cur.len == nxt.off) {
+                cur.len += nxt.len;
+                _ = self.slab_free.orderedRemove(pos + 1);
+            }
+        }
+        // Coalesce with left neighbor
+        if (pos > 0) {
+            const prev = &self.slab_free.items[pos - 1];
+            const cur = self.slab_free.items[pos];
+            if (prev.off + prev.len == cur.off) {
+                prev.len += cur.len;
+                _ = self.slab_free.orderedRemove(pos);
+            }
+        }
     }
 
     fn keysEqual(a: MatchKey, b: MatchKey) bool {

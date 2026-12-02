@@ -115,6 +115,10 @@ fn handleConnection(ctx: *ConnCtx) void {
     allocator.destroy(ctx);
     defer stream.close(io);
 
+    // Disable Nagle's algorithm so live SSE token frames flush immediately with zero 40ms TCP delay
+    var nodelay: c_int = 1;
+    _ = std.c.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, @ptrCast(&nodelay), @sizeOf(c_int));
+
     const read_buf = allocator.alloc(u8, 64 * 1024) catch return;
     defer allocator.free(read_buf);
     const write_buf = allocator.alloc(u8, 64 * 1024) catch return;
