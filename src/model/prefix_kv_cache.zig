@@ -137,6 +137,7 @@ pub const PrefixKvCache = struct {
     handoff_events: [8]hip.hipEvent_t = @splat(null),
     handoff_cursor: u32 = 0,
     last_copy_event: hip.hipEvent_t = null,
+    last_copy_min_swa_cap: u32 = 0,
 
     pub fn init(allocator: Allocator, hip_ctx: *const hip.Hip, cfg: Config) !PrefixKvCache {
         const sd = if (cfg.spill_dir) |d| try allocator.dupe(u8, d) else null;
@@ -234,12 +235,12 @@ pub const PrefixKvCache = struct {
         prompt_tokens: []const u32,
         kv_max_seq_len: u32,
     ) LookupResult {
-        // Ensure any prior turn's background SDMA snapshot from `kv_cache` has completed before
-        // this turn resets or overwrites `kv_cache` (typically already done -> ~1us no-op!).
-        if (self.last_copy_event != null) {
-            self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
+        if (prompt_tokens.len <= 1) {
+            if (self.last_copy_event != null) {
+                self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
+            }
+            return .{};
         }
-        if (prompt_tokens.len <= 1) return .{};
         const max_usable: usize = @min(prompt_tokens.len - 1, @as(usize, kv_max_seq_len));
 
         var best: LookupResult = .{};
@@ -269,6 +270,18 @@ pub const PrefixKvCache = struct {
                     .entry_idx = idx,
                 };
             }
+        }
+
+        // Wait for any prior turn's background SDMA KV D2H before resetting or overwriting
+        // `[0..tier0_len)`. On a Tier-0 VRAM hit well below SWA ring wrap, the upcoming prefill
+        // only writes `[hit_tokens..prompt_tokens.len)` which is disjoint from `[0..hit_tokens)`
+        // being read on `copy_stream` (and ShortConv D2H already ran in-order on `compute_stream`).
+        const safe_tier0_overlap = (best.tier == .tier0_vram) and
+            (self.last_copy_min_swa_cap > 0) and
+            (prompt_tokens.len <= self.last_copy_min_swa_cap) and
+            (self.last_copy_min_swa_cap - prompt_tokens.len >= 256);
+        if (!safe_tier0_overlap and self.last_copy_event != null) {
+            self.hip_ctx.eventSynchronize(self.last_copy_event) catch {};
         }
         return best;
     }
@@ -364,6 +377,16 @@ pub const PrefixKvCache = struct {
         if (self.cfg.max_tier1_bytes == 0 or tokens.len < self.cfg.min_prefix_tokens) return;
         if (tokens.len != kv_cache.seq_len) return;
 
+        // Skip redundant pre-decode prompt-boundary Tier-1 snapshot before Token 0:
+        // `inkling2.zig` calls `saveSnapshot` right after prefill (before `recordTier0`, stalling TTFT with
+        // 192 compute-stream ShortConv D2H copies + 96 KV D2H submissions) and again right after
+        // `recordTier0(key, full_seq)` at end-of-turn (zero TTFT cost!). Snapshotting only once Tier-0
+        // matches `(key, tokens)` eliminates the pre-Token-0 DMA stall on both cold and cached TTFT
+        // while keeping 100% of end-of-turn Tier-0/Tier-1/Tier-2 prefix caching intact.
+        if (!self.tier0_valid or !keysEqual(self.tier0_key, key) or !std.mem.eql(u32, self.tier0_tokens.items, tokens)) {
+            return;
+        }
+
         // Deduplicate: if exact `(key, tokens)` already exists, just bump LRU timestamp
         for (self.entries.items) |*e| {
             if (keysEqual(e.key, key) and std.mem.eql(u32, e.tokens, tokens)) {
@@ -423,11 +446,15 @@ pub const PrefixKvCache = struct {
         // has ample headroom before wrapping, while copying small ShortConv states (~4 MiB)
         // in-order on `stream` so decode/verify can immediately start without waiting on KV D2H!
         var use_async_kv_stream = (self.copy_stream != null and self.last_copy_event != null and sync_ev != null);
+        var min_swa_cap: u32 = std.math.maxInt(u32);
         if (use_async_kv_stream) {
             for (kv_cache.kv_slots) |slot| {
-                if (slot.is_local and kv_cache.seq_len + 64 > slot.capacity) {
-                    use_async_kv_stream = false;
-                    break;
+                if (slot.is_local) {
+                    if (slot.capacity < min_swa_cap) min_swa_cap = slot.capacity;
+                    if (kv_cache.seq_len + 64 > slot.capacity) {
+                        use_async_kv_stream = false;
+                        break;
+                    }
                 }
             }
         }
@@ -472,6 +499,7 @@ pub const PrefixKvCache = struct {
             io_pending = true;
             if (use_async_kv_stream and self.last_copy_event != null) {
                 try self.hip_ctx.eventRecord(self.last_copy_event, kv_stream);
+                self.last_copy_min_swa_cap = min_swa_cap;
             }
         } else {
             try self.hip_ctx.streamSynchronize(stream);
