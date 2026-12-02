@@ -3061,6 +3061,842 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_bwd_dq_swa_
 }
 
 // ============================================================================
+// 2E. High-Occupancy Small-T (T <= 512, pure causal, D=128, d_rel=16 fused)
+//     RDNA3 WMMA FlashAttention-2 Forward + Backward Kernels:
+//     - Fwd:     Br=32 (2 warps, 64T), Bc=32 -> 96-120 blocks at T=128..148 (4x CU saturation!)
+//     - Bwd dQ:  Br=32 (2 warps, 64T), Bc=32 -> 96-120 blocks at T=128..148 (zero tail waste!)
+//     - Bwd dKV: Bc=16, 3 warps (96T) parallelizing all 3 GQA heads simultaneously ->
+//                64-80 blocks x 3 warps = 192-240 waves at T=128..148 (vs 8-16 blocks!),
+//                exact FP32 cross-warp reduction in LDS (zero atomics, zero extra VRAM!)
+// ============================================================================
+
+#define FA_ST_BR 32u
+#define FA_ST_BC 32u
+#define FA_ST_T_PAD 40u
+
+__device__ __forceinline__ void load_srp_swizzled_64(
+    u16 (*sRP)[16],
+    const u16* __restrict__ rel_proj,
+    u32 rel_extent,
+    u32 dist_lo,
+    u32 n_dist,
+    u32 tid
+) {
+    if (n_dist == 0u) return;
+    u32 warp_id = tid >> 5;
+    u32 lane = tid & 31u;
+    #pragma unroll
+    for (u32 u = warp_id; u < 16u; u += 2u) {
+        const u16* rp_row = rel_proj + (u64)u * rel_extent + dist_lo;
+        for (u32 dd = lane; dd < n_dist; dd += 32u) {
+            u32 u_sw = u ^ (((dd >> 2) & 1u) << 3);
+            sRP[dd][u_sw] = rp_row[dd];
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void flash_attn_inkling_fwd_smallt_d128_r16(
+    const u16* __restrict__ Q,
+    const u16* __restrict__ K,
+    const u16* __restrict__ V,
+    const u16* __restrict__ rel_states,
+    const u16* __restrict__ rel_proj,
+    const float* __restrict__ sink,
+    u16* __restrict__ O,
+    float* __restrict__ LSE,
+    u32 T, u32 H_q, u32 H_kv, u32 rel_extent, float scale
+) {
+    u32 h_q = blockIdx.x;
+    u32 q_blk = (gridDim.y - 1u) - blockIdx.y;
+    if (h_q >= H_q) return;
+
+    u32 q_start = q_blk * FA_ST_BR;
+    if (q_start >= T) return;
+    u32 q_end = (q_start + FA_ST_BR < T) ? (q_start + FA_ST_BR) : T;
+
+    u32 gqa_ratio = H_q / H_kv;
+    u32 h_kv = h_q / gqa_ratio;
+
+    u32 tid = threadIdx.x;
+    u32 warp_id = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 idx16 = lane & 15u;
+    u32 half = lane >> 4;
+    const float scale_log2 = scale * FA_LOG2E;
+
+    u32 i = q_start + warp_id * 16u + idx16;
+    bool q_valid = (i < T);
+
+    bf16x16 q_frag[8];
+    f32x8 o_frag[8];
+    const u16* q_row_ptr = Q + ((u64)i * H_q + h_q) * 128u;
+    #pragma unroll
+    for (u32 dt = 0u; dt < 8u; ++dt) {
+        if (q_valid) {
+            q_frag[dt] = load_bf16x16_gmem(q_row_ptr + dt * 16u);
+        } else {
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; ++k) q_frag[dt][k] = 0;
+        }
+        o_frag[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float m_reg;
+    float l_reg;
+    if (sink != nullptr && q_valid) {
+        m_reg = sink[(u64)h_q * T + i] * FA_LOG2E;
+        l_reg = 1.0f;
+    } else {
+        m_reg = FA_NEG_INF;
+        l_reg = 0.0f;
+    }
+
+    u32x4 rs0 = {0u, 0u, 0u, 0u};
+    u32x4 rs1 = {0u, 0u, 0u, 0u};
+    if (q_valid) {
+        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * 16u;
+        rs0 = *reinterpret_cast<const u32x4*>(rsp);
+        rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+    }
+
+    __shared__ __attribute__((aligned(16))) u16 sK[FA_ST_BC][FA_D_PAD];
+    __shared__ __attribute__((aligned(16))) u16 sV_T[128][FA_ST_T_PAD];
+    __shared__ __attribute__((aligned(16))) u16 sRP[FA_ST_BR + FA_ST_BC][16];
+
+    u32 col_grp = tid & 15u;
+    u32 row_base = tid >> 4;
+    u32 row_pair_base = row_base & ~1u;
+    u32 d0 = col_grp * 8u;
+
+    for (u32 k_start = 0u; k_start < q_end; k_start += FA_ST_BC) {
+        u32 k_end = (k_start + FA_ST_BC < T) ? (k_start + FA_ST_BC) : T;
+        u32 tile_k_len = k_end - k_start;
+        bool tile_has_rel = (q_start < k_end + rel_extent - 1u);
+        u32 dist_lo = 0u;
+
+        #pragma unroll
+        for (u32 step = 0u; step < 8u; ++step) {
+            u32 kj = row_base + step * 4u;
+            u32x4 kv4 = {0u, 0u, 0u, 0u};
+            u32x4 vv4 = {0u, 0u, 0u, 0u};
+            if (kj < tile_k_len) {
+                u64 kv_off = ((u64)(k_start + kj) * H_kv + h_kv) * 128u + d0;
+                kv4 = *reinterpret_cast<const u32x4*>(K + kv_off);
+                vv4 = *reinterpret_cast<const u32x4*>(V + kv_off);
+            }
+            *reinterpret_cast<u32x4*>(&sK[kj][d0]) = kv4;
+            store_transpose_u32x4_pair<FA_ST_T_PAD>(sV_T, vv4, d0, row_pair_base + step * 4u, half);
+        }
+
+        if (tile_has_rel) {
+            dist_lo = (q_start > (k_end - 1u)) ? (q_start - (k_end - 1u)) : 0u;
+            u32 dist_hi_excl = ((q_end - 1u) >= k_start) ? ((q_end - 1u) - k_start + 1u) : 0u;
+            if (dist_hi_excl > rel_extent) dist_hi_excl = rel_extent;
+            u32 n_dist = (dist_hi_excl > dist_lo) ? (dist_hi_excl - dist_lo) : 0u;
+            load_srp_swizzled_64(sRP, rel_proj, rel_extent, dist_lo, n_dist, tid);
+        }
+        __syncthreads();
+
+        f32x8 s_sub[2];
+        s_sub[0] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        s_sub[1] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            bf16x16 qf = q_frag[dt];
+            u32 d_off = dt * 16u;
+            s_sub[0] = wmma_bf16(load_bf16x16_lds(&sK[idx16][d_off]), qf, s_sub[0]);
+            s_sub[1] = wmma_bf16(load_bf16x16_lds(&sK[16u + idx16][d_off]), qf, s_sub[1]);
+        }
+
+        bool tile_full_unmasked = (k_end <= q_start) && (tile_k_len == FA_ST_BC);
+        bool tile_full_fused_rel =
+            tile_full_unmasked &&
+            (q_end == q_start + FA_ST_BR) &&
+            (((q_end - 1u) - k_start) < rel_extent);
+
+        float m_local = FA_NEG_INF;
+        if (tile_full_unmasked && !tile_has_rel) {
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    float v = s_sub[ks][r] * scale_log2;
+                    s_sub[ks][r] = v;
+                    m_local = fmaxf(m_local, v);
+                }
+            }
+        } else if (tile_full_fused_rel) {
+            u32 dist_base = i - k_start - dist_lo;
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    u32 kj = ks * 16u + half + 2u * r;
+                    u32 dd = dist_base - kj;
+                    u32x4 rp0, rp1;
+                    read_srp_swizzled(sRP, dd, &rp0, &rp1);
+                    float v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
+                    s_sub[ks][r] = v;
+                    m_local = fmaxf(m_local, v);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    u32 kj = ks * 16u + half + 2u * r;
+                    u32 j = k_start + kj;
+                    bool att = q_valid && (kj < tile_k_len) && (j <= i);
+                    if (att) {
+                        float v = s_sub[ks][r] * scale_log2;
+                        if (tile_has_rel) {
+                            u32 dist = i - j;
+                            if (dist < rel_extent) {
+                                u32 dd = dist - dist_lo;
+                                u32x4 rp0, rp1;
+                                read_srp_swizzled(sRP, dd, &rp0, &rp1);
+                                v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, v);
+                            }
+                        }
+                        s_sub[ks][r] = v;
+                        m_local = fmaxf(m_local, v);
+                    } else {
+                        s_sub[ks][r] = FA_NEG_INF;
+                    }
+                }
+            }
+        }
+
+        float m_tile = fmaxf(m_local, __shfl_xor(m_local, 16, 32));
+        bool row_active = (m_tile > (FA_NEG_INF * 0.5f));
+        if (__any(row_active)) {
+            float m_new = row_active ? fmaxf(m_reg, m_tile) : m_reg;
+            float alpha = row_active
+                ? ((m_reg > (FA_NEG_INF * 0.5f)) ? exp2f(m_reg - m_new) : 0.0f)
+                : 1.0f;
+            float l_local = 0.0f;
+
+            if (tile_full_unmasked && (!tile_has_rel || tile_full_fused_rel)) {
+                #pragma unroll
+                for (u32 ks = 0u; ks < 2u; ++ks) {
+                    #pragma unroll
+                    for (u32 r = 0u; r < 8u; ++r) {
+                        float e = row_active ? exp2f(s_sub[ks][r] - m_new) : 0.0f;
+                        s_sub[ks][r] = e;
+                        l_local += e;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (u32 ks = 0u; ks < 2u; ++ks) {
+                    #pragma unroll
+                    for (u32 r = 0u; r < 8u; ++r) {
+                        float e = (row_active && s_sub[ks][r] > (FA_NEG_INF * 0.5f))
+                            ? exp2f(s_sub[ks][r] - m_new) : 0.0f;
+                        s_sub[ks][r] = e;
+                        l_local += e;
+                    }
+                }
+            }
+
+            float l_tile = l_local + __shfl_xor(l_local, 16, 32);
+            if (row_active) {
+                l_reg = l_reg * alpha + l_tile;
+                m_reg = m_new;
+            }
+
+            #pragma unroll
+            for (u32 dt = 0u; dt < 8u; ++dt) {
+                o_frag[dt] *= alpha;
+            }
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                bf16x16 pf = f32x8_to_bf16x16_interleaved(s_sub[ks], half);
+                u32 k_off = ks * 16u;
+                #pragma unroll
+                for (u32 dt = 0u; dt < 8u; ++dt) {
+                    u32 d_row = dt * 16u + idx16;
+                    o_frag[dt] = wmma_bf16(load_bf16x16_lds(&sV_T[d_row][k_off]), pf, o_frag[dt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    {
+        float inv_l = (q_valid && l_reg > 0.0f) ? (1.0f / l_reg) : 0.0f;
+        u16* o_row_ptr = O + ((u64)i * H_q + h_q) * 128u;
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            store_bf16x16_row_vec(o_row_ptr, dt * 16u, o_frag[dt], inv_l, half, q_valid);
+        }
+        if (q_valid && half == 0u && LSE != nullptr) {
+            LSE[(u64)h_q * T + i] = m_reg * FA_LN2 + logf(l_reg);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void flash_attn_inkling_bwd_dq_smallt_d128_r16(
+    const u16* __restrict__ Q,
+    const u16* __restrict__ K,
+    const u16* __restrict__ V,
+    const u16* __restrict__ dO,
+    const float* __restrict__ LSE,
+    const float* __restrict__ D_buf,
+    const u16* __restrict__ rel_states,
+    const u16* __restrict__ rel_proj,
+    u16* __restrict__ dQ,
+    u16* __restrict__ d_rel_states,
+    u32 T, u32 H_q, u32 H_kv, u32 rel_extent, float scale
+) {
+    u32 h_q = blockIdx.x;
+    u32 q_blk = (gridDim.y - 1u) - blockIdx.y;
+    if (h_q >= H_q) return;
+
+    u32 q_start = q_blk * FA_ST_BR;
+    if (q_start >= T) return;
+    u32 q_end = (q_start + FA_ST_BR < T) ? (q_start + FA_ST_BR) : T;
+
+    u32 gqa_ratio = H_q / H_kv;
+    u32 h_kv = h_q / gqa_ratio;
+
+    u32 tid = threadIdx.x;
+    u32 warp_id = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 idx16 = lane & 15u;
+    u32 half = lane >> 4;
+    const float scale_log2 = scale * FA_LOG2E;
+
+    u32 i = q_start + warp_id * 16u + idx16;
+    bool q_valid = (i < T);
+    const u16* q_row_ptr = Q + ((u64)i * H_q + h_q) * 128u;
+    const u16* do_row_ptr = dO + ((u64)i * H_q + h_q) * 128u;
+
+    bf16x16 q_frag[8];
+    f32x8 dq_frag[8];
+    #pragma unroll
+    for (u32 dt = 0u; dt < 8u; ++dt) {
+        if (q_valid) {
+            q_frag[dt] = load_bf16x16_gmem(q_row_ptr + dt * 16u);
+        } else {
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; ++k) q_frag[dt][k] = 0;
+        }
+        dq_frag[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float neg_lse_log2 = 0.0f;
+    float D_val = 0.0f;
+    if (q_valid) {
+        u64 meta_off = (u64)h_q * T + i;
+        neg_lse_log2 = -LSE[meta_off] * FA_LOG2E;
+        D_val = D_buf[meta_off];
+    }
+
+    u32x4 rs0 = {0u, 0u, 0u, 0u};
+    u32x4 rs1 = {0u, 0u, 0u, 0u};
+    if (q_valid) {
+        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * 16u;
+        rs0 = *reinterpret_cast<const u32x4*>(rsp);
+        rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+    }
+
+    float drs_reg[16];
+    const bool accum_drs = (d_rel_states != nullptr);
+    if (accum_drs) {
+        #pragma unroll
+        for (u32 u = 0u; u < 16u; ++u) drs_reg[u] = 0.0f;
+    }
+
+    __shared__ __attribute__((aligned(16))) u16 sK[FA_ST_BC][FA_D_PAD];
+    __shared__ __attribute__((aligned(16))) u16 sK_T[128][FA_ST_T_PAD];
+    __shared__ __attribute__((aligned(16))) u16 sV[FA_ST_BC][FA_D_PAD];
+    __shared__ __attribute__((aligned(16))) u16 sRP[FA_ST_BR + FA_ST_BC][16];
+
+    u32 col_grp = tid & 15u;
+    u32 row_base = tid >> 4;
+    u32 row_pair_base = row_base & ~1u;
+    u32 d0 = col_grp * 8u;
+
+    for (u32 k_start = 0u; k_start < q_end; k_start += FA_ST_BC) {
+        u32 k_end = (k_start + FA_ST_BC < T) ? (k_start + FA_ST_BC) : T;
+        u32 tile_k_len = k_end - k_start;
+        bool tile_has_rel = (q_start < k_end + rel_extent - 1u);
+        u32 dist_lo = 0u;
+
+        #pragma unroll
+        for (u32 step = 0u; step < 8u; ++step) {
+            u32 kj = row_base + step * 4u;
+            u32x4 kv4 = {0u, 0u, 0u, 0u};
+            u32x4 vv4 = {0u, 0u, 0u, 0u};
+            if (kj < tile_k_len) {
+                u64 kv_off = ((u64)(k_start + kj) * H_kv + h_kv) * 128u + d0;
+                kv4 = *reinterpret_cast<const u32x4*>(K + kv_off);
+                vv4 = *reinterpret_cast<const u32x4*>(V + kv_off);
+            }
+            *reinterpret_cast<u32x4*>(&sK[kj][d0]) = kv4;
+            *reinterpret_cast<u32x4*>(&sV[kj][d0]) = vv4;
+            store_transpose_u32x4_pair<FA_ST_T_PAD>(sK_T, kv4, d0, row_pair_base + step * 4u, half);
+        }
+
+        if (tile_has_rel) {
+            dist_lo = (q_start > (k_end - 1u)) ? (q_start - (k_end - 1u)) : 0u;
+            u32 dist_hi_excl = ((q_end - 1u) >= k_start) ? ((q_end - 1u) - k_start + 1u) : 0u;
+            if (dist_hi_excl > rel_extent) dist_hi_excl = rel_extent;
+            u32 n_dist = (dist_hi_excl > dist_lo) ? (dist_hi_excl - dist_lo) : 0u;
+            load_srp_swizzled_64(sRP, rel_proj, rel_extent, dist_lo, n_dist, tid);
+        }
+        __syncthreads();
+
+        bool tile_full_unmasked =
+            (k_end <= q_start) &&
+            (tile_k_len == FA_ST_BC) &&
+            (q_end == q_start + FA_ST_BR);
+        bool tile_full_fused_rel =
+            tile_full_unmasked &&
+            (((q_end - 1u) - k_start) < rel_extent);
+
+        f32x8 s_sub[2];
+        f32x8 dp_sub[2];
+        s_sub[0]  = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        s_sub[1]  = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        dp_sub[0] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        dp_sub[1] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        bf16x16 dof_cur;
+        if (q_valid) {
+            dof_cur = load_bf16x16_gmem(do_row_ptr);
+        } else {
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; ++k) dof_cur[k] = 0;
+        }
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            u32 d_off = dt * 16u;
+            bf16x16 qf = q_frag[dt];
+            s_sub[0] = wmma_bf16(load_bf16x16_lds(&sK[idx16][d_off]), qf, s_sub[0]);
+            s_sub[1] = wmma_bf16(load_bf16x16_lds(&sK[16u + idx16][d_off]), qf, s_sub[1]);
+            bf16x16 dof_next;
+            if (dt < 7u) {
+                if (q_valid) {
+                    dof_next = load_bf16x16_gmem(do_row_ptr + (dt + 1u) * 16u);
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 16u; ++k) dof_next[k] = 0;
+                }
+            }
+            dp_sub[0] = wmma_bf16(load_bf16x16_lds(&sV[idx16][d_off]), dof_cur, dp_sub[0]);
+            dp_sub[1] = wmma_bf16(load_bf16x16_lds(&sV[16u + idx16][d_off]), dof_cur, dp_sub[1]);
+            if (dt < 7u) dof_cur = dof_next;
+        }
+
+        if (tile_full_unmasked && !tile_has_rel) {
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    float p_ij = exp2f(fmaf(s_sub[ks][r], scale_log2, neg_lse_log2));
+                    s_sub[ks][r] = p_ij * (dp_sub[ks][r] - D_val);
+                }
+            }
+        } else if (tile_full_fused_rel) {
+            u32 dist_base = i - k_start - dist_lo;
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                u32 k_sub_off = ks * 16u;
+                #pragma unroll
+                for (u32 p = 0u; p < 4u; ++p) {
+                    u32 r0 = 2u * p;
+                    u32 r1 = r0 + 1u;
+                    u32 kj0 = k_sub_off + half + 4u * p;
+                    u32 dd0 = dist_base - kj0;
+                    u32 dd1 = dd0 - 2u;
+                    u32x4 rp0_a, rp1_a, rp0_b, rp1_b;
+                    read_srp_swizzled(sRP, dd0, &rp0_a, &rp1_a);
+                    read_srp_swizzled(sRP, dd1, &rp0_b, &rp1_b);
+                    float sc0 = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0_a, rp1_a), FA_LOG2E, fmaf(s_sub[ks][r0], scale_log2, neg_lse_log2));
+                    float sc1 = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0_b, rp1_b), FA_LOG2E, fmaf(s_sub[ks][r1], scale_log2, neg_lse_log2));
+                    float ds0 = exp2f(sc0) * (dp_sub[ks][r0] - D_val);
+                    float ds1 = exp2f(sc1) * (dp_sub[ks][r1] - D_val);
+                    s_sub[ks][r0] = ds0;
+                    s_sub[ks][r1] = ds1;
+                    if (accum_drs) {
+                        u32 ds_pk = ((u32)f32_to_bf16_fast(ds0)) | (((u32)f32_to_bf16_fast(ds1)) << 16);
+                        accum_drs_pair_dot2(drs_reg, ds_pk, rp0_a, rp1_a, rp0_b, rp1_b);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (u32 ks = 0u; ks < 2u; ++ks) {
+                u32 k_sub_off = ks * 16u;
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    u32 kj = k_sub_off + half + 2u * r;
+                    u32 j = k_start + kj;
+                    bool att = q_valid && (kj < tile_k_len) && (j <= i);
+                    if (att) {
+                        float sc = fmaf(s_sub[ks][r], scale_log2, neg_lse_log2);
+                        bool in_rel = false;
+                        u32x4 rp0 = {0u, 0u, 0u, 0u};
+                        u32x4 rp1 = {0u, 0u, 0u, 0u};
+                        if (tile_has_rel) {
+                            u32 dist = i - j;
+                            if (dist < rel_extent) {
+                                in_rel = true;
+                                u32 dd = dist - dist_lo;
+                                read_srp_swizzled(sRP, dd, &rp0, &rp1);
+                                sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, sc);
+                            }
+                        }
+                        float ds_ij = exp2f(sc) * (dp_sub[ks][r] - D_val);
+                        s_sub[ks][r] = ds_ij;
+                        if (in_rel && accum_drs) {
+                            accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
+                        }
+                    } else {
+                        s_sub[ks][r] = 0.0f;
+                    }
+                }
+            }
+        }
+
+        {
+            bf16x16 ds0_bf16 = f32x8_to_bf16x16_interleaved(s_sub[0], half);
+            #pragma unroll
+            for (u32 dt = 0u; dt < 8u; ++dt) {
+                u32 d_row = dt * 16u + idx16;
+                dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][0]), ds0_bf16, dq_frag[dt]);
+            }
+            bf16x16 ds1_bf16 = f32x8_to_bf16x16_interleaved(s_sub[1], half);
+            #pragma unroll
+            for (u32 dt = 0u; dt < 8u; ++dt) {
+                u32 d_row = dt * 16u + idx16;
+                dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][16]), ds1_bf16, dq_frag[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    {
+        u16* dq_row = dQ + ((u64)i * H_q + h_q) * 128u;
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            store_bf16x16_row_vec(dq_row, dt * 16u, dq_frag[dt], scale, half, q_valid);
+        }
+        if (accum_drs) {
+            u16* drs_row = d_rel_states + ((u64)i * H_q + h_q) * 16u;
+            #pragma unroll
+            for (u32 u = 0u; u < 16u; ++u) {
+                float sum_u = drs_reg[u] + __shfl_xor(drs_reg[u], 16, 32);
+                if (q_valid && half == 0u) {
+                    drs_row[u] = f32_to_bf16(sum_u);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(96) void flash_attn_inkling_bwd_dkv_smallt_gqa3_d128_r16(
+    const u16* __restrict__ Q,
+    const u16* __restrict__ K,
+    const u16* __restrict__ V,
+    const u16* __restrict__ dO,
+    const float* __restrict__ LSE,
+    const float* __restrict__ D_buf,
+    const u16* __restrict__ rel_states,
+    const u16* __restrict__ rel_proj,
+    u16* __restrict__ dK,
+    u16* __restrict__ dV,
+    u32 T, u32 H_q, u32 H_kv, u32 rel_extent, float scale
+) {
+    u32 h_kv = blockIdx.x;
+    u32 k_blk = blockIdx.y;
+    if (h_kv >= H_kv) return;
+
+    u32 k_start = k_blk * 16u;
+    if (k_start >= T) return;
+    u32 k_end = (k_start + 16u < T) ? (k_start + 16u) : T;
+
+    u32 tid = threadIdx.x;
+    u32 w = tid >> 5;       // 0, 1, 2 (one warp per GQA query head!)
+    u32 lane = tid & 31u;
+    u32 idx16 = lane & 15u;
+    u32 half = lane >> 4;
+    u32 h_q = h_kv * 3u + w;
+    const float scale_log2 = scale * FA_LOG2E;
+
+    u32 j = k_start + idx16;
+    bool k_valid = (j < T);
+    const u16* k_row_ptr = K + ((u64)j * H_kv + h_kv) * 128u;
+    const u16* v_row_ptr = V + ((u64)j * H_kv + h_kv) * 128u;
+
+    bf16x16 k_frag[8];
+    f32x8 dk_frag[8];
+    f32x8 dv_frag[8];
+    #pragma unroll
+    for (u32 dt = 0u; dt < 8u; ++dt) {
+        if (k_valid) {
+            k_frag[dt] = load_bf16x16_gmem(k_row_ptr + dt * 16u);
+        } else {
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; ++k) k_frag[dt][k] = 0;
+        }
+        dk_frag[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        dv_frag[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    __shared__ __attribute__((aligned(16))) u16 sTmp[3][16][FA_D_PAD]; // 13,056 B
+    __shared__ union {
+        u32x4 _align16;
+        struct {
+            u16 sQ_T[3][128][16];   // 12,288 B
+            u16 sdO_T[3][128][16];  // 12,288 B
+        } t;                        // 24,576 B
+        float sRed[2][32][65];      // 16,640 B (zero-bank-conflict exact FP32 cross-warp reduction)
+    } sU;
+    __shared__ __attribute__((aligned(16))) u16 sRP[32][16];           // 1,024 B
+    __shared__ __attribute__((aligned(16))) u16 sRS[3][16][16];        // 1,536 B
+    __shared__ __attribute__((aligned(16))) f32x2 sMD[3][16];          //   384 B
+
+    u32 q_d0 = idx16 * 8u;
+
+    for (u32 q_start = k_start; q_start < T; q_start += 16u) {
+        u32 q_end = (q_start + 16u < T) ? (q_start + 16u) : T;
+        u32 tile_q_len = q_end - q_start;
+        bool tile_has_rel = (q_start < k_end + rel_extent - 1u);
+        u32 dist_lo = 0u;
+
+        // 1. Load Q [16, 128] for this warp's GQA head h_q -> sTmp[w] and transposed sQ_T[w]
+        #pragma unroll
+        for (u32 step = 0u; step < 8u; ++step) {
+            u32 qi = step * 2u + half;
+            u32x4 qv4 = {0u, 0u, 0u, 0u};
+            if (qi < tile_q_len) {
+                u64 q_off = ((u64)(q_start + qi) * H_q + h_q) * 128u + q_d0;
+                qv4 = *reinterpret_cast<const u32x4*>(Q + q_off);
+            }
+            *reinterpret_cast<u32x4*>(&sTmp[w][qi][q_d0]) = qv4;
+            store_transpose_u32x4_pair<16u>(sU.t.sQ_T[w], qv4, q_d0, step * 2u, half);
+        }
+
+        if (lane < 16u) {
+            f32x2 md = {0.0f, 0.0f};
+            if (lane < tile_q_len) {
+                u64 meta_off = (u64)h_q * T + (q_start + lane);
+                md[0] = -LSE[meta_off] * FA_LOG2E;
+                md[1] = D_buf[meta_off];
+            }
+            sMD[w][lane] = md;
+        }
+
+        if (tile_has_rel) {
+            if (lane < 16u) {
+                u32x4 rs0 = {0u, 0u, 0u, 0u};
+                u32x4 rs1 = {0u, 0u, 0u, 0u};
+                if (lane < tile_q_len) {
+                    const u16* rsp = rel_states + ((u64)(q_start + lane) * H_q + h_q) * 16u;
+                    rs0 = *reinterpret_cast<const u32x4*>(rsp);
+                    rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+                }
+                *reinterpret_cast<u32x4*>(&sRS[w][lane][0]) = rs0;
+                *reinterpret_cast<u32x4*>(&sRS[w][lane][8]) = rs1;
+            }
+            dist_lo = (q_start > (k_end - 1u)) ? (q_start - (k_end - 1u)) : 0u;
+            u32 dist_hi_excl = ((q_end - 1u) >= k_start) ? ((q_end - 1u) - k_start + 1u) : 0u;
+            if (dist_hi_excl > rel_extent) dist_hi_excl = rel_extent;
+            u32 n_dist = (dist_hi_excl > dist_lo) ? (dist_hi_excl - dist_lo) : 0u;
+            if (lane < n_dist) {
+                for (u32 u = w; u < 16u; u += 3u) {
+                    u32 u_sw = u ^ (((lane >> 2) & 1u) << 3);
+                    sRP[lane][u_sw] = rel_proj[(u64)u * rel_extent + dist_lo + lane];
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2. S = Q @ K^T (16x16)
+        f32x8 s_sub = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            s_sub = wmma_bf16(load_bf16x16_lds(&sTmp[w][idx16][dt * 16u]), k_frag[dt], s_sub);
+        }
+        __syncthreads();
+
+        // 3. Load dO [16, 128] -> sTmp[w] and transposed sdO_T[w]
+        #pragma unroll
+        for (u32 step = 0u; step < 8u; ++step) {
+            u32 qi = step * 2u + half;
+            u32x4 dov4 = {0u, 0u, 0u, 0u};
+            if (qi < tile_q_len) {
+                u64 q_off = ((u64)(q_start + qi) * H_q + h_q) * 128u + q_d0;
+                dov4 = *reinterpret_cast<const u32x4*>(dO + q_off);
+            }
+            *reinterpret_cast<u32x4*>(&sTmp[w][qi][q_d0]) = dov4;
+            store_transpose_u32x4_pair<16u>(sU.t.sdO_T[w], dov4, q_d0, step * 2u, half);
+        }
+        __syncthreads();
+
+        // 4. dP = dO @ V^T (16x16) with 1-stage pipelined V load from L1
+        f32x8 dp_sub = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        bf16x16 vf_cur;
+        if (k_valid) {
+            vf_cur = load_bf16x16_gmem(v_row_ptr);
+        } else {
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; ++k) vf_cur[k] = 0;
+        }
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            bf16x16 vf_next;
+            if (dt < 7u) {
+                if (k_valid) {
+                    vf_next = load_bf16x16_gmem(v_row_ptr + (dt + 1u) * 16u);
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 16u; ++k) vf_next[k] = 0;
+                }
+            }
+            dp_sub = wmma_bf16(load_bf16x16_lds(&sTmp[w][idx16][dt * 16u]), vf_cur, dp_sub);
+            if (dt < 7u) vf_cur = vf_next;
+        }
+
+        // 5. Recompute P and dS in-place
+        bool tile_full_unmasked =
+            (k_end <= q_start) &&
+            (tile_q_len == 16u) &&
+            (k_end == k_start + 16u);
+        bool tile_full_fused_rel =
+            tile_full_unmasked &&
+            (((q_end - 1u) - k_start) < rel_extent);
+
+        if (tile_full_unmasked && !tile_has_rel) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                u32 qi = half + 2u * r;
+                f32x2 md = sMD[w][qi];
+                float p_ij = exp2f(fmaf(s_sub[r], scale_log2, md[0]));
+                s_sub[r] = p_ij;
+                dp_sub[r] = p_ij * (dp_sub[r] - md[1]);
+            }
+        } else if (tile_full_fused_rel) {
+            u32 dist_base = q_start - j - dist_lo;
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                u32 qi = half + 2u * r;
+                u32 dd = dist_base + qi;
+                f32x2 md = sMD[w][qi];
+                u32x4 rs0 = *reinterpret_cast<const u32x4*>(&sRS[w][qi][0]);
+                u32x4 rs1 = *reinterpret_cast<const u32x4*>(&sRS[w][qi][8]);
+                u32x4 rp0, rp1;
+                read_srp_swizzled(sRP, dd, &rp0, &rp1);
+                float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, fmaf(s_sub[r], scale_log2, md[0]));
+                float p_ij = exp2f(sc);
+                s_sub[r] = p_ij;
+                dp_sub[r] = p_ij * (dp_sub[r] - md[1]);
+            }
+        } else {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                u32 qi = half + 2u * r;
+                u32 i = q_start + qi;
+                bool att = k_valid && (qi < tile_q_len) && (j <= i);
+                if (att) {
+                    f32x2 md = sMD[w][qi];
+                    float sc = fmaf(s_sub[r], scale_log2, md[0]);
+                    if (tile_has_rel) {
+                        u32 dist = i - j;
+                        if (dist < rel_extent) {
+                            u32 dd = dist - dist_lo;
+                            u32x4 rs0 = *reinterpret_cast<const u32x4*>(&sRS[w][qi][0]);
+                            u32x4 rs1 = *reinterpret_cast<const u32x4*>(&sRS[w][qi][8]);
+                            u32x4 rp0, rp1;
+                            read_srp_swizzled(sRP, dd, &rp0, &rp1);
+                            sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, sc);
+                        }
+                    }
+                    float p_ij = exp2f(sc);
+                    s_sub[r] = p_ij;
+                    dp_sub[r] = p_ij * (dp_sub[r] - md[1]);
+                } else {
+                    s_sub[r] = 0.0f;
+                    dp_sub[r] = 0.0f;
+                }
+            }
+        }
+
+        // 6. Accumulate dV += P^T @ dO and dK += dS^T @ Q
+        {
+            bf16x16 p_bf16 = f32x8_to_bf16x16_interleaved(s_sub, half);
+            #pragma unroll
+            for (u32 dt = 0u; dt < 8u; ++dt) {
+                u32 d_row = dt * 16u + idx16;
+                dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sU.t.sdO_T[w][d_row][0]), p_bf16, dv_frag[dt]);
+            }
+            bf16x16 ds_bf16 = f32x8_to_bf16x16_interleaved(dp_sub, half);
+            #pragma unroll
+            for (u32 dt = 0u; dt < 8u; ++dt) {
+                u32 d_row = dt * 16u + idx16;
+                dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sU.t.sQ_T[w][d_row][0]), ds_bf16, dk_frag[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Exact FP32 reduction across the 3 parallel GQA warps (w = 0, 1, 2)
+    if (w > 0u) {
+        float* dst = &sU.sRed[w - 1u][lane][0];
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                dst[dt * 8u + r] = dk_frag[dt][r];
+            }
+        }
+    }
+    __syncthreads();
+    if (w == 0u) {
+        const float* s0 = &sU.sRed[0][lane][0];
+        const float* s1 = &sU.sRed[1][lane][0];
+        u16* dk_row = dK + ((u64)j * H_kv + h_kv) * 128u;
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                dk_frag[dt][r] += s0[dt * 8u + r] + s1[dt * 8u + r];
+            }
+            store_bf16x16_row_vec(dk_row, dt * 16u, dk_frag[dt], scale, half, k_valid);
+        }
+    }
+    __syncthreads();
+    if (w > 0u) {
+        float* dst = &sU.sRed[w - 1u][lane][0];
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                dst[dt * 8u + r] = dv_frag[dt][r];
+            }
+        }
+    }
+    __syncthreads();
+    if (w == 0u) {
+        const float* s0 = &sU.sRed[0][lane][0];
+        const float* s1 = &sU.sRed[1][lane][0];
+        u16* dv_row = dV + ((u64)j * H_kv + h_kv) * 128u;
+        #pragma unroll
+        for (u32 dt = 0u; dt < 8u; ++dt) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                dv_frag[dt][r] += s0[dt * 8u + r] + s1[dt * 8u + r];
+            }
+            store_bf16x16_row_vec(dv_row, dt * 16u, dv_frag[dt], 1.0f, half, k_valid);
+        }
+    }
+}
+
+// ============================================================================
 // 3. Fast Single-Token Decode Attention Kernels (RDNA3 Vectorized + Split-K)
 //    - flash_attn_decode_inkling:          Single-pass vectorized decode (short ctx & fallback)
 //    - flash_attn_decode_splitk_gqa3_d128: GQA=3 grouped Split-K FlashDecoding (saturates 96 CUs,
