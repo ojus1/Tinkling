@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("dspark-http-r15" "verify-grpo-r15" "train-fa2-r15")
+LANES=("dspark-http-r16" "verify-grpo-r16" "train-fa2-r16")
 
 lane_files() {
   case "$1" in
-    dspark-http-r15) echo "kernels/dspark.hip src/model/dspark.zig src/model/prefix_kv_cache.zig src/server/chat_api.zig src/server/tokenizer.zig src/server/http.zig" ;;
-    verify-grpo-r15) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
-    train-fa2-r15)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip kernels/moe_quant.hip kernels/loss_optim.hip src/kernels/moe_loss.zig src/rocm/hipblaslt.zig" ;;
+    dspark-http-r16) echo "kernels/dspark.hip src/model/dspark.zig src/model/prefix_kv_cache.zig src/server/chat_api.zig src/server/tokenizer.zig src/server/http.zig" ;;
+    verify-grpo-r16) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
+    train-fa2-r16)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip kernels/moe_quant.hip kernels/loss_optim.hip src/kernels/moe_loss.zig src/rocm/hipblaslt.zig" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    dspark-http-r15) echo "real" ;;
-    verify-grpo-r15) echo "real" ;;
-    train-fa2-r15)   echo "real" ;;
+    dspark-http-r16) echo "real" ;;
+    verify-grpo-r16) echo "real" ;;
+    train-fa2-r16)   echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    dspark-http-r15)
-      echo "FINAL ROUND 15 — PUSH LIVE HTTP TPS > 115, CACHED TTFT < 100ms, DSPARK > 115 TOK/S! (Round 14 hit combined_score=171.70: DSpark=109.55, agentic_TPS=106.45, AIME25_TPS=107.93 [TTFT=119.6ms], cold_TTFT=187.0ms, cached_TTFT=110.2ms w/ 709 hits, Peak VRAM=20.356 GiB!). DEAD ENDS TO AVOID: Do NOT quantize draft lm_head to W4A16/INT4 (proven twice to drop avg_tok/step 2.58->2.38!) and do NOT raise verify_gamma=4 (proven slower on 128-expert MoE!). HIGH-PROBABILITY WINS: (1) Multi-turn PrefixKvCache + HTTP hot path: snapshot tiny 3-layer dspark_kv alongside PrefixKvCache (~12 MiB) so Turn 2 & Turn 3 restore full DSpark KV immediately; remove redundant hipStreamSynchronize / host copies in prefix_kv_cache.zig, chat_api.zig, tokenizer.zig, http.zig! (2) Cut host/graph overhead in dspark.zig (fuse commitTargetTaps + proposeBlock or overlap D2H/H2D syncs) while keeping W8A16 exact so avg_tok/step stays >= 2.58! (3) Pipeline SSE token emission & BPE decoding. MUST keep dspark_parity_ok=true, cached_tokens_total>=400, Peak VRAM < 22.5 GiB!"
+    dspark-http-r16)
+      echo "PUSH DSPARK PAST 122+ TOK/S & LIVE HTTP TPS > 118 / CACHED TTFT < 92ms! (Round 15 hit combined_score=177.51: DSpark=109.37 tok/s [propose=1.35ms, avg_tok/step=2.21!], agentic_TPS=108.75, AIME25_TPS=109.32 [TTFT=118.8ms], cold_TTFT=182.7ms, cached_TTFT=102.8ms w/ 709 hits, Peak VRAM=20.38 GiB!). HUGE IMMEDIATE FINDING #1: Notice DSpark avg_tok/step dipped from 2.58-2.67 down to 2.21-2.38 after Round-15's dspark_rnn_static_m3 / 4-WG/CU 2-row LM head / Cauchy-Schwarz Markov pruning! Audit kernels/dspark.hip + src/model/dspark.zig carefully (check precision/indexing/prune threshold in dspark_rnn_static_m3, dspark_rnn_dyn_gemv, dspark_m3_lm_head_fused_k0_i8, dspark_folded_argmax_stage1_i8) — restoring exact >=2.58-2.67 avg_tok/step at 1.35ms propose gives an instant +10-15% DSpark & HTTP TPS jump! HUGE WIN #2: Snapshot the tiny 3-layer dspark_kv (~12 MiB) inside PrefixKvCache so Turn-2/Turn-3 multi-turn cached HTTP requests restore full DSpark KV without cold-start, cutting cached_TTFT < 92ms and boosting agentic_TPS! HUGE WIN #3: Test whether fusing commitTargetTaps + proposeBlock or pipelining SSE/BPE/HTTP cuts cold_TTFT < 170ms & pushes AIME25_TPS > 118! NEVER use W4A16/INT4 on draft lm_head (proven to hurt avg_tok/step). MUST keep dspark_parity_ok=true, cached_tokens_total>=400, Peak VRAM < 22.5 GiB!"
       ;;
-    verify-grpo-r15)
-      echo "FINAL ROUND 15 — SHIP T>=20 WMMA CACHED TTFT (<102ms) + FASTER B=4 LM_HEAD/ATTN_IN/WO & ELM FWDBWD (<300ms)! (Round 14 hit combined_score=171.70: E2E RL=864.7ms [GRPO=440.9, FwdOnly=94.2, ELM=329.3], cold_TTFT=187.0ms, cached_TTFT=110.2ms, DSpark=109.55, T=1=80.92!). GUARANTEED ITER-1 WIN (DO THIS CLEANLY FIRST, ISOLATED!): Both R13 iter 3 & R14 iter 2 PROVED lowering the 64B-sector WMMA small-batch MoE gate in src/model/inkling2.zig from T>=48 down to T>=20 (or T>=16) immediately cuts cached_TTFT by ~7-8ms (110.2 -> ~102ms) with ZERO parity drift! Ship that FIRST without touching B=4 dedup MoE! THEN FOR ITERS 2-3: (1) Optimize B=4 lm_head (201024x2304 BF16, 926 MB read every verify & GRPO step!), gemv_attn_in_b, gemv_gated_wo_b, and T=1/B=4 SConv/norm/attention kernels (keep exact FP32 accumulation so dspark_parity_ok=true and T=1-vs-PF <= 0.020!). (2) Optimize remaining T=128/148 ELM FwdBwd (329.3ms) & FwdOnly (94.2ms) non-MoE ops (SConv bwd, QKV/Wo, norm/RoPE fusion). MUST keep dspark_parity_ok=true, T=1-vs-PF < 0.025, Paris canary > -1.5, Peak VRAM < 22.5 GiB!"
+    verify-grpo-r16)
+      echo "HUGE LEVER: B=4 VERIFY (21.7ms = 94% of DSpark!) + GRPO G=4 (442.8ms = 57% of E2E RL!) + ELM FWDBWD (242.6ms -> <195ms)! (Round 15 hit combined_score=177.51: E2E RL=779.1ms [GRPO=442.8, FwdOnly=93.5, ELM=242.6], cold_TTFT=182.7ms, cached_TTFT=102.8ms, DSpark=109.37, T=1=81.14!). HUGE WIN #1: Attack the 21.7ms B=4 verify & 442.8ms GRPO G=4 path (controls >50% of combined_score!): inspect kernels/attn_ops.hip for B=4 moe_decode_w13_swiglu_dedup_b, moe_decode_w2_reduce_dedup_b, gemv_attn_in_b, gemv_gated_wo_b, and B=4 lm_head + argmax! Remember: keep LDS STRICTLY <= 16 KiB on B<=4 kernels so CU occupancy stays max! Apply 64B-sector coalesced loads, fuse B=4 lm_head + online max/sumexp greedy/sample (eliminates writing/reading [4, 201024] FP32 logits!), or fuse router+topk+dedup! Cutting B=4 verify 21.7 -> 18.0ms jumps DSpark to 130+ tok/s AND GRPO G=4 to <375ms! HUGE WIN #2: Now that in-arena activation cache eliminated forward recompute in ELM FwdBwd (242.6ms), optimize the remaining backward bottlenecks (moe_small_batch_bwd_w2_fused, moe_small_batch_bwd_w13_scatter, SConv bwd, attn/norm bwd) to push ELM FwdBwd < 200ms and E2E RL Step < 680ms! HUGE WIN #3: Push FwdOnly (<85ms), cold_TTFT (<170ms), cached_TTFT (<92ms), and T=1 (>84 tok/s). MUST keep dspark_parity_ok=true, T=1-vs-PF < 0.025, Paris canary > -1.5, Peak VRAM < 22.5 GiB!"
       ;;
-    train-fa2-r15)
-      echo "FINAL ROUND 15 — BIGGEST PRIZE LEFT: 12K P=3 TRAINING (6.53s / 1883 tok/s -> >2100 tok/s!) + 64K DECATTN (3.21ms -> <2.3ms)! (Round 14 hit combined_score=171.70: Train P=3=6.53s [48x MoE-128 Chunk-16=3.41s (52.3%, 64.6 TFLOP/s!), 40x SWA-1024 FA2=0.84s (12.8%), 48x Attn Linear+Ops=0.75s, 8x Global FA2=0.64s (9.8%, 50.7 TFLOP/s), CE-30=0.31s, MsgGate=0.28s], 64K DecAttn=3.21ms!). HUGE WIN #1: 48x MoE-128 Chunk-16 STILL takes 3.41s (52.3% of Train P=3)! Inspect kernels/attn_ops.hip's 64B-sector 2x-pipelined RDNA3 WMMA direct quantized NVFP4/MXFP8 MoE kernels (which sped up real FwdOnly 1.57x!) and bring direct quantized RDNA3 WMMA MoE fwd+bwd (or faster 64B-sector NVFP4/MXFP8 dequant + fused SwiGLU/gather/scatter without atomic regressions) to kernels/moe_quant.hip + src/kernels/moe_loss.zig! HUGE WIN #2: Optimize Global FA2 (0.64s, only 50.7 TFLOP/s) & SWA-1024 FA2 (0.84s) fwd/bwd AND 64K Split-K decode attention (3.21ms -> <2.3ms) in kernels/flash_attn_inkling.hip. HUGE WIN #3: Faster Chunked CE-30 (0.31s) in kernels/loss_optim.hip. MUST pass all 7/7 FP64 guards-oracle checks and Peak VRAM < 22.5 GiB!"
+    train-fa2-r16)
+      echo "MASSIVE UNTAPPED PRIZE: 48x MoE-128 Chunk-16 IN 12K P=3 TRAINING (3.45s = 52.6% OF TRAIN P=3 @ ONLY 62.7 TFLOP/S!) + SWA/GLOBAL FA2 (1.48s) + 64K DECATTN (3.14ms)! (Round 15 hit combined_score=177.51: Train P=3=6.56s / 1874 tok/s [MoE=3.45s (52.6%, 62.7 TFLOP/s!), SWA FA2=0.84s (12.9%), AttnLin=0.75s, Global FA2=0.64s (9.8%, 52.1 TFLOP/s), CE-30=0.30s, MsgGate=0.28s], 64K DecAttn=3.14ms!). HUGE WIN #1: Notice 48x MoE-128 Chunk-16 STILL dequantizes 16 experts to BF16 VRAM + calls 128 hipBLASLt GEMMs + separate gather/swiglu/scatter (and Round 15's 4x LUT dequant actually dipped MoE 64.8 -> 62.7 TFLOP/s!). Look at how kernels/attn_ops.hip's 64B-sector 2x-pipelined RDNA3 WMMA direct quantized NVFP4/MXFP8 MoE achieved 1.57x speedup on real T=128 without materializing BF16 weights! Build direct quantized RDNA3 WMMA NVFP4/MXFP8 MoE fwd+bwd in kernels/moe_quant.hip + src/kernels/moe_loss.zig (or secondary-stream dequant-GEMM overlap + faster vectorized dequant/fused SwiGLU/gather/scatter) to slash 48x MoE-128 from 3.45s -> <2.5s (>2200 tok/s Train P=3 -> +6-9% combined_score!). HUGE WIN #2: Push Global FA2 (52.1 -> 65+ TFLOP/s), SWA-1024 FA2 (0.84 -> <0.70s), and 64K Split-K DecAttn (3.14 -> <2.2ms) in kernels/flash_attn_inkling.hip. MUST pass all 7/7 FP64 guards-oracle checks and Peak VRAM < 22.5 GiB!"
       ;;
   esac
 }
