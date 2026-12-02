@@ -201,8 +201,20 @@ const HelperKernels = struct {
     fn_moe_decode_router_topk_t1: rocm.hip.hipFunction_t,
     fn_moe_decode_w13_swiglu_t1: rocm.hip.hipFunction_t,
     fn_moe_decode_w2_reduce_t1: rocm.hip.hipFunction_t,
+    // Custom Wave32 BF16 T=1 Dense GEMV & GPU greedy argmax/LSE loaded from `attn.ops_mod` (not owned here)
+    fn_gemv_attn_in_t1: rocm.hip.hipFunction_t,
+    fn_gemv_gated_wo_t1: rocm.hip.hipFunction_t,
+    fn_gemv_lm_head_t1: rocm.hip.hipFunction_t,
+    fn_logits_greedy_stage1: rocm.hip.hipFunction_t,
+    fn_logits_greedy_stage2: rocm.hip.hipFunction_t,
 
-    fn init(hip_ctx: *const rocm.Hip, rtc: *const rocm.HipRtc, moe_mod: rocm.hip.hipModule_t, allocator: std.mem.Allocator) !HelperKernels {
+    fn init(
+        hip_ctx: *const rocm.Hip,
+        rtc: *const rocm.HipRtc,
+        moe_mod: rocm.hip.hipModule_t,
+        attn_ops_mod: rocm.hip.hipModule_t,
+        allocator: std.mem.Allocator,
+    ) !HelperKernels {
         const mod = try rtc.compileAndLoad(hip_ctx, allocator, HELPER_KERNELS_SRC, "inkling2_helpers.hip", &.{});
         errdefer hip_ctx.moduleUnload(mod) catch {};
         return .{
@@ -224,6 +236,11 @@ const HelperKernels = struct {
             .fn_moe_decode_router_topk_t1 = try hip_ctx.moduleGetFunction(moe_mod, "moe_decode_router_topk_t1"),
             .fn_moe_decode_w13_swiglu_t1 = try hip_ctx.moduleGetFunction(moe_mod, "moe_decode_w13_swiglu_t1"),
             .fn_moe_decode_w2_reduce_t1 = try hip_ctx.moduleGetFunction(moe_mod, "moe_decode_w2_reduce_t1"),
+            .fn_gemv_attn_in_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_attn_in_t1"),
+            .fn_gemv_gated_wo_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_gated_wo_t1"),
+            .fn_gemv_lm_head_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_lm_head_t1"),
+            .fn_logits_greedy_stage1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_greedy_stage1"),
+            .fn_logits_greedy_stage2 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_greedy_stage2"),
         };
     }
 
@@ -485,6 +502,161 @@ const HelperKernels = struct {
         };
         const gx: u32 = @intCast((@as(usize, @intCast(D)) + 7) / 8);
         try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn gemvAttnInT1(
+        self: *const HelperKernels,
+        x_q: ?*const anyopaque,
+        x_k: ?*const anyopaque,
+        x_v: ?*const anyopaque,
+        wq: ?*const anyopaque,
+        wgate: ?*const anyopaque,
+        wr: ?*const anyopaque,
+        wsink: ?*const anyopaque,
+        wk: ?*const anyopaque,
+        wv: ?*const anyopaque,
+        wk_dyn: ?*const anyopaque,
+        wv_dyn: ?*const anyopaque,
+        out_q: ?*anyopaque,
+        out_gate: ?*anyopaque,
+        out_r: ?*anyopaque,
+        out_sink: ?*anyopaque,
+        out_k: ?*anyopaque,
+        out_v: ?*anyopaque,
+        out_kdyn: ?*anyopaque,
+        out_vdyn: ?*anyopaque,
+        D: u32,
+        M_q: u32,
+        M_gate: u32,
+        M_r: u32,
+        M_sink: u32,
+        M_k: u32,
+        M_v: u32,
+        M_kdyn: u32,
+        M_vdyn: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        const gx: u32 = ((M_q + 7) / 8) + ((M_gate + 7) / 8) + ((M_r + 7) / 8) + ((M_sink + 7) / 8) +
+            ((M_k + 7) / 8) + ((M_v + 7) / 8) + ((M_kdyn + 7) / 8) + ((M_vdyn + 7) / 8);
+        if (gx == 0) return;
+        var p_xq = x_q;
+        var p_xk = x_k;
+        var p_xv = x_v;
+        var p_wq = wq;
+        var p_wg = wgate;
+        var p_wr = wr;
+        var p_ws = wsink;
+        var p_wk = wk;
+        var p_wv = wv;
+        var p_wkd = wk_dyn;
+        var p_wvd = wv_dyn;
+        var p_oq = out_q;
+        var p_og = out_gate;
+        var p_or = out_r;
+        var p_os = out_sink;
+        var p_ok = out_k;
+        var p_ov = out_v;
+        var p_okd = out_kdyn;
+        var p_ovd = out_vdyn;
+        var a_d = D;
+        var a_mq = M_q;
+        var a_mg = M_gate;
+        var a_mr = M_r;
+        var a_ms = M_sink;
+        var a_mk = M_k;
+        var a_mv = M_v;
+        var a_mkd = M_kdyn;
+        var a_mvd = M_vdyn;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_xq),  @ptrCast(&p_xk),  @ptrCast(&p_xv),  @ptrCast(&p_wq),  @ptrCast(&p_wg),
+            @ptrCast(&p_wr),  @ptrCast(&p_ws),  @ptrCast(&p_wk),  @ptrCast(&p_wv),  @ptrCast(&p_wkd),
+            @ptrCast(&p_wvd), @ptrCast(&p_oq),  @ptrCast(&p_og),  @ptrCast(&p_or),  @ptrCast(&p_os),
+            @ptrCast(&p_ok),  @ptrCast(&p_ov),  @ptrCast(&p_okd), @ptrCast(&p_ovd), @ptrCast(&a_d),
+            @ptrCast(&a_mq),  @ptrCast(&a_mg),  @ptrCast(&a_mr),  @ptrCast(&a_ms),  @ptrCast(&a_mk),
+            @ptrCast(&a_mv),  @ptrCast(&a_mkd), @ptrCast(&a_mvd),
+        };
+        try self.hip_ctx.launchKernel(self.fn_gemv_attn_in_t1, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn gemvGatedWoT1(
+        self: *const HelperKernels,
+        attn_out: ?*const anyopaque,
+        gate_pre: ?*const anyopaque,
+        wo: ?*const anyopaque,
+        out_bf16: ?*anyopaque,
+        D: u32,
+        K: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (D == 0) return;
+        var p_a = attn_out;
+        var p_g = gate_pre;
+        var p_w = wo;
+        var p_o = out_bf16;
+        var a_d = D;
+        var a_k = K;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_a), @ptrCast(&p_g), @ptrCast(&p_w), @ptrCast(&p_o), @ptrCast(&a_d), @ptrCast(&a_k),
+        };
+        const gx: u32 = (D + 7) / 8;
+        try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_t1, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn gemvLmHeadT1(
+        self: *const HelperKernels,
+        x: ?*const anyopaque,
+        w: ?*const anyopaque,
+        out_f32: ?*anyopaque,
+        V: u32,
+        D: u32,
+        softcap: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (V == 0) return;
+        var p_x = x;
+        var p_w = w;
+        var p_o = out_f32;
+        var a_v = V;
+        var a_d = D;
+        var a_sc = softcap;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_w), @ptrCast(&p_o), @ptrCast(&a_v), @ptrCast(&a_d), @ptrCast(&a_sc),
+        };
+        const gx: u32 = (V + 31) / 32;
+        try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_t1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn logitsGreedyArgmaxLse(
+        self: *const HelperKernels,
+        logits: ?*const anyopaque,
+        part_max: ?*anyopaque,
+        part_idx: ?*anyopaque,
+        part_sum: ?*anyopaque,
+        out_pair: ?*anyopaque,
+        V: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (V == 0) return;
+        const n_parts: u32 = @min(@as(u32, 256), (V + 255) / 256);
+        var p_l = logits;
+        var p_pm = part_max;
+        var p_pi = part_idx;
+        var p_ps = part_sum;
+        var a_v = V;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_l), @ptrCast(&p_pm), @ptrCast(&p_pi), @ptrCast(&p_ps), @ptrCast(&a_v),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_greedy_stage1, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params1);
+
+        var p_pm2: ?*const anyopaque = part_max;
+        var p_pi2: ?*const anyopaque = part_idx;
+        var p_ps2: ?*const anyopaque = part_sum;
+        var p_op = out_pair;
+        var a_np = n_parts;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_pm2), @ptrCast(&p_pi2), @ptrCast(&p_ps2), @ptrCast(&p_op), @ptrCast(&a_np),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_greedy_stage2, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
     }
 };
 
@@ -972,6 +1144,8 @@ pub const Inkling2Engine = struct {
     /// Pinned host staging buffer for CPU AVX2 embedding gather -> async H2D.
     pinned_embed_host: ?*anyopaque = null,
     pinned_embed_cap_bytes: usize = 0,
+    /// Pinned 64-byte host buffer for 8-byte GPU greedy argmax+logprob readback.
+    pinned_sample_host: ?*anyopaque = null,
     /// Optional safetensors collection (kept open when loaded from disk for zero-copy CPU embed).
     safetensors_col: ?safetensors.SafetensorsCollection = null,
     /// Muon optimizer scratch buffer on GPU (lazily sized to max K x D).
@@ -1007,7 +1181,7 @@ pub const Inkling2Engine = struct {
         var moe = try kernels_moe.MoeLossKernels.init(&hip_ctx, &hiprtc, allocator);
         errdefer moe.deinit();
 
-        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, moe.mod_moe_quant, allocator);
+        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, moe.mod_moe_quant, attn.ops_mod, allocator);
         errdefer helpers.deinit();
 
         var weights = try ModelWeights.initSynthetic(allocator, &hip_ctx, cfg, 0x1337_C0DE);
@@ -1108,7 +1282,7 @@ pub const Inkling2Engine = struct {
         var moe = try kernels_moe.MoeLossKernels.init(&hip_ctx, &hiprtc, allocator);
         errdefer moe.deinit();
 
-        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, moe.mod_moe_quant, allocator);
+        var helpers = try HelperKernels.init(&hip_ctx, &hiprtc, moe.mod_moe_quant, attn.ops_mod, allocator);
         errdefer helpers.deinit();
 
         var weights = try ModelWeights.loadFromSafetensors(allocator, &hip_ctx, cfg, &col);
@@ -1158,6 +1332,7 @@ pub const Inkling2Engine = struct {
         self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
         if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
         if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.pinned_sample_host) |p| self.hip_ctx.hostFree(p) catch {};
         if (self.pinned_embed_host) |p| self.hip_ctx.hostFree(p) catch {};
         self.memory_pool.deinit();
         self.igpu.deinit();
@@ -1184,6 +1359,13 @@ pub const Inkling2Engine = struct {
         }
         const ptr: [*]u16 = @ptrCast(@alignCast(self.pinned_embed_host.?));
         return ptr[0 .. req / @sizeOf(u16)];
+    }
+
+    fn ensurePinnedSamplePair(self: *Inkling2Engine) !*[2]u32 {
+        if (self.pinned_sample_host == null) {
+            self.pinned_sample_host = try self.hip_ctx.hostMalloc(64, rocm.hip.hipHostMallocDefault);
+        }
+        return @ptrCast(@alignCast(self.pinned_sample_host.?));
     }
 
     pub fn createSoftPrompt(
@@ -1323,7 +1505,9 @@ pub const Inkling2Engine = struct {
             try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
         }
 
-        // 4. Q/K/V/Rel/Sink/Gate linear projections via hipBLASLt BF16 (row-major: X[T, D] @ W^T[D, Out])
+        // 4. Q/K/V/Rel/Sink/Gate linear projections
+        //    Fast path for T == 1: single-launch Wave32 BF16 fused GEMV (bypasses slow M=1 hipBLASLt)
+        const use_t1_gemv = (T == 1 and D <= 4096 and H_q * D_h <= 4096);
         const q_raw = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const q_clipped = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const k_raw = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
@@ -1334,15 +1518,53 @@ pub const Inkling2Engine = struct {
         const v_normed = try self.arena.alloc(@as(usize, T) * H_kv * D_h * @sizeOf(u16));
         const rel_raw = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
         const rel_clipped = try self.arena.alloc(@as(usize, T) * H_q * d_rel * @sizeOf(u16));
-        const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
+        const gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const sink_ht = try self.arena.alloc(@as(usize, H_q) * T * @sizeOf(f32));
+        const k_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16)) else null;
+        const v_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16)) else null;
 
-        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
-        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, k_norm_bf16, false, lw.wk, true, 0.0, k_raw, self.compute_stream);
-        try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, v_norm_bf16, false, lw.wv, true, 0.0, v_raw, self.compute_stream);
-        try self.blas.gemmBf16(T, H_q * d_rel, D, 1.0, q_norm_bf16, false, lw.wr, true, 0.0, rel_raw, self.compute_stream);
-        try self.blas.gemmBf16ToF32(T, H_q, D, 1.0, q_norm_bf16, false, lw.sink_proj, true, 0.0, sink_th, self.compute_stream);
-        try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+        if (use_t1_gemv) {
+            const m_dyn: u32 = if (!lw.is_local) H_kv * K_conv else 0;
+            try self.helpers.gemvAttnInT1(
+                q_norm_bf16,
+                k_norm_bf16,
+                v_norm_bf16,
+                lw.wq,
+                lw.gate_attn,
+                lw.wr,
+                lw.sink_proj,
+                lw.wk,
+                lw.wv,
+                lw.k_sconv_dyn_proj,
+                lw.v_sconv_dyn_proj,
+                q_raw,
+                gate_pre,
+                rel_raw,
+                sink_ht,
+                k_raw,
+                v_raw,
+                k_dyn,
+                v_dyn,
+                D,
+                H_q * D_h,
+                H_q * D_h,
+                H_q * d_rel,
+                H_q,
+                H_kv * D_h,
+                H_kv * D_h,
+                m_dyn,
+                m_dyn,
+                self.compute_stream,
+            );
+        } else {
+            const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
+            try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
+            try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, k_norm_bf16, false, lw.wk, true, 0.0, k_raw, self.compute_stream);
+            try self.blas.gemmBf16(T, H_kv * D_h, D, 1.0, v_norm_bf16, false, lw.wv, true, 0.0, v_raw, self.compute_stream);
+            try self.blas.gemmBf16(T, H_q * d_rel, D, 1.0, q_norm_bf16, false, lw.wr, true, 0.0, rel_raw, self.compute_stream);
+            try self.blas.gemmBf16ToF32(T, H_q, D, 1.0, q_norm_bf16, false, lw.sink_proj, true, 0.0, sink_th, self.compute_stream);
+            try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+        }
 
         // L2Clip + LogScale (global layers) on Q and Rel
         try self.attn.l2ClipFwd(q_raw, lw.q_l2_scale, null, null, q_clipped, .{
@@ -1377,10 +1599,10 @@ pub const Inkling2Engine = struct {
             try self.attn.sconvStaticFwd(k_raw, lw.k_sconv_w, null, k_state_in, k_conv, k_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
             try self.attn.sconvStaticFwd(v_raw, lw.v_sconv_w, null, v_state_in, v_conv, v_state_out, T, H_kv * D_h, K_conv, self.compute_stream);
         } else {
-            const k_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
-            const v_dyn = try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16));
-            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
-            try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+            if (!use_t1_gemv) {
+                try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, k_norm_bf16, false, lw.k_sconv_dyn_proj, true, 0.0, k_dyn, self.compute_stream);
+                try self.blas.gemmBf16(T, H_kv * K_conv, D, 1.0, v_norm_bf16, false, lw.v_sconv_dyn_proj, true, 0.0, v_dyn, self.compute_stream);
+            }
             try self.attn.sconvDynamicFwd(k_raw, lw.k_sconv_w, null, k_dyn, null, k_state_in, k_conv, k_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
             try self.attn.sconvDynamicFwd(v_raw, lw.v_sconv_w, null, v_dyn, null, v_state_in, v_conv, v_state_out, T, H_kv, D_h, K_conv, self.compute_stream);
         }
@@ -1507,13 +1729,16 @@ pub const Inkling2Engine = struct {
         }
 
         // 6. Gated Output Projection + Post-Attention ShortConv
-        const gate_pre = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
-        const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
         const proj_out = try self.arena.alloc(td_bf16);
         const attn_conv_out = try self.arena.alloc(td_bf16);
-        try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
-        try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
-        try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
+        if (use_t1_gemv) {
+            try self.helpers.gemvGatedWoT1(attn_out, gate_pre, lw.wo, proj_out, D, H_q * D_h, self.compute_stream);
+        } else {
+            const gated_out = try self.arena.alloc(@as(usize, T) * H_q * D_h * @sizeOf(u16));
+            try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.gate_attn, true, 0.0, gate_pre, self.compute_stream);
+            try self.attn.gatedOutputFwd(attn_out, gate_pre, gated_out, T * H_q * D_h, self.compute_stream);
+            try self.blas.gemmBf16(T, D, H_q * D_h, 1.0, gated_out, false, lw.wo, true, 0.0, proj_out, self.compute_stream);
+        }
 
         const attn_st_in = if (conv_slot) |cs| cs.attn_state else null;
         const attn_st_out = if (conv_slot != null and !readonly_cache) try self.arena.alloc(conv_slot.?.hidden_state_bytes) else null;
@@ -3051,10 +3276,15 @@ pub const Inkling2Engine = struct {
         try kv_cache.reset(self.compute_stream);
 
         const V: usize = self.cfg.unpadded_vocab_size;
-        const logits_expert = try self.allocator.alloc(f32, V);
-        defer self.allocator.free(logits_expert);
-        const logits_amateur = try self.allocator.alloc(f32, V);
-        defer self.allocator.free(logits_amateur);
+        const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
+        const use_gpu_greedy = (prefill_len > 0) and (params.temperature <= 1e-6) and
+            !(params.loopcd.enabled and params.loopcd.mode == .logits) and
+            (self.cfg.hidden_size <= 4096);
+
+        const logits_expert: []f32 = if (use_gpu_greedy) &.{} else try self.allocator.alloc(f32, V);
+        defer if (!use_gpu_greedy) self.allocator.free(logits_expert);
+        const logits_amateur: []f32 = if (use_gpu_greedy) &.{} else try self.allocator.alloc(f32, V);
+        defer if (!use_gpu_greedy) self.allocator.free(logits_amateur);
 
         var out_tokens: std.ArrayList(u32) = .empty;
         errdefer out_tokens.deinit(self.allocator);
@@ -3065,8 +3295,9 @@ pub const Inkling2Engine = struct {
         const rng = prng.random();
 
         // Prefill `[soft_prompt, prompt_tokens]`
-        const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
         var loopcd_applied = false;
+        var gpu_pick: SamplePick = .{ .token = 0, .logprob = 0.0 };
+        const gpu_pick_ptr: ?*SamplePick = if (use_gpu_greedy) &gpu_pick else null;
         if (prefill_len > 0) {
             loopcd_applied = try self.runInferenceStep(
                 prompt_tokens,
@@ -3078,6 +3309,7 @@ pub const Inkling2Engine = struct {
                 kv_cache,
                 logits_expert,
                 logits_amateur,
+                gpu_pick_ptr,
             );
             kv_cache.seq_len = prefill_len;
         }
@@ -3085,7 +3317,7 @@ pub const Inkling2Engine = struct {
         // Autoregressive decode loop
         var gen: u32 = 0;
         while (gen < params.max_tokens) : (gen += 1) {
-            const pick = applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
+            const pick = if (use_gpu_greedy) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
             try out_tokens.append(self.allocator, pick.token);
             try out_logprobs.append(self.allocator, pick.logprob);
 
@@ -3106,6 +3338,7 @@ pub const Inkling2Engine = struct {
                 kv_cache,
                 logits_expert,
                 logits_amateur,
+                gpu_pick_ptr,
             );
             kv_cache.seq_len += 1;
         }
@@ -3122,7 +3355,8 @@ pub const Inkling2Engine = struct {
 
     /// Runs Prelude -> Loop Core (P passes, capturing amateur state if LoopCD enabled) -> Coda -> LM Head
     /// for either prefill (`T >= 1`) or single-token decode (`T == 1`), returning the last-token logits
-    /// in `logits_expert_out` (and `logits_amateur_out` when `loopcd.mode == .logits`).
+    /// in `logits_expert_out` (and `logits_amateur_out` when `loopcd.mode == .logits`) or writing
+    /// greedy `(token, logprob)` directly into `greedy_pick_out` without copying full vocab logits D2H.
     fn runInferenceStep(
         self: *Inkling2Engine,
         tokens: []const u32,
@@ -3134,6 +3368,7 @@ pub const Inkling2Engine = struct {
         kv_cache: *HybridKvCache,
         logits_expert_out: []f32,
         logits_amateur_out: []f32,
+        greedy_pick_out: ?*SamplePick,
     ) !bool {
         self.arena.reset();
 
@@ -3260,11 +3495,11 @@ pub const Inkling2Engine = struct {
         }
 
         // 4. Expert Coda + Final BlockAttnRes + Final Norm + Last-Token LM Head (readonly_cache = false)
-        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out);
+        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out, greedy_pick_out);
 
         // 5. Branch C: LoopCD-Logits runs amateur Coda + LM Head with `readonly_cache = true` (zero KV/SConv mutation!)
         if (use_loopcd and loopcd.mode == .logits) {
-            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out);
+            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out, null);
         }
 
         _ = V;
@@ -3283,6 +3518,7 @@ pub const Inkling2Engine = struct {
         kv_cache: *HybridKvCache,
         readonly_cache: bool,
         last_logits_out: []f32,
+        greedy_pick_out: ?*SamplePick,
     ) !void {
         const mark = self.arena.mark();
         defer self.arena.resetTo(mark);
@@ -3319,6 +3555,11 @@ pub const Inkling2Engine = struct {
         const final_res_f32 = try self.arena.alloc(td_f32);
         try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
 
+        if (V == 0) {
+            if (greedy_pick_out) |gp| gp.* = .{ .token = 0, .logprob = 0.0 };
+            return;
+        }
+
         // Only project last token `[T - 1]` through LM head!
         const last_f32 = rocm.hip.constPtrAdd(final_res_f32, @as(usize, T - 1) * D * @sizeOf(f32));
         const last_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
@@ -3327,13 +3568,41 @@ pub const Inkling2Engine = struct {
 
         try self.moe.fp32ToBf16(last_f32, last_bf16, D, self.compute_stream);
         try self.attn.rmsNormFwd(last_bf16, self.weights.final_norm_w, null, last_norm_bf16, null, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+
+        const cap = self.cfg.final_logit_softcapping;
+        if (D <= 4096) {
+            // Custom 4-rows/warp Wave32 BF16 GEMV + fused softcap on GPU (bypasses slow M=1 hipBLASLt & CPU tanh!)
+            try self.helpers.gemvLmHeadT1(last_norm_bf16, self.weights.lm_head_w, logits_gpu, V, D, cap, self.compute_stream);
+
+            if (greedy_pick_out) |gp| {
+                // Exact GPU greedy argmax + FP64-accumulated LSE -> 8-byte pinned D2H readback!
+                const part_max = try self.arena.alloc(256 * @sizeOf(f32));
+                const part_idx = try self.arena.alloc(256 * @sizeOf(u32));
+                const part_sum = try self.arena.alloc(256 * @sizeOf(f64));
+                const out_pair = try self.arena.alloc(2 * @sizeOf(u32));
+                try self.helpers.logitsGreedyArgmaxLse(logits_gpu, part_max, part_idx, part_sum, out_pair, V, self.compute_stream);
+
+                const host_pair = try self.ensurePinnedSamplePair();
+                try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                gp.* = .{
+                    .token = host_pair[0],
+                    .logprob = @bitCast(host_pair[1]),
+                };
+                return;
+            }
+
+            try self.hip_ctx.memcpyAsync(@ptrCast(last_logits_out.ptr), logits_gpu, @as(usize, V) * @sizeOf(f32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+            return;
+        }
+
         try self.blas.gemmBf16ToF32(1, V, D, 1.0, last_norm_bf16, false, self.weights.lm_head_w, true, 0.0, logits_gpu, self.compute_stream);
 
         try self.hip_ctx.memcpyAsync(@ptrCast(last_logits_out.ptr), logits_gpu, @as(usize, V) * @sizeOf(f32), .DeviceToHost, self.compute_stream);
         try self.hip_ctx.streamSynchronize(self.compute_stream);
 
         // Apply Inkling-2 final_logit_softcapping = 30.0
-        const cap = self.cfg.final_logit_softcapping;
         if (cap > 0.0) {
             const inv_cap = 1.0 / cap;
             for (last_logits_out[0..V]) |*z| {

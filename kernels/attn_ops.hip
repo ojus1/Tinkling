@@ -775,3 +775,544 @@ extern "C" __global__ void gated_output_bwd_bf16(
     d_attn_out[i] = f32_to_bf16(dyv * s);
     d_gate_pre[i] = f32_to_bf16(dyv * a * s * (1.0f - s));
 }
+
+// ============================================================================
+// 6. Custom Wave32 BF16 T=1 Dense GEMV Kernels (gfx1100 RDNA3)
+//    - gemv_attn_in_t1: Single-launch fused Q + Gate + Rel + Sink + K + V (+ K_dyn + V_dyn)
+//    - gemv_gated_wo_t1: Fused GatedOutput (attn_out * sigmoid(gate_pre)) + Wo GEMV
+//    - gemv_lm_head_t1: 4-rows/warp BF16 -> FP32 LM Head GEMV + fused softcap
+// ============================================================================
+
+typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ float bf16_lo_to_f32(u32 packed2) {
+    return __uint_as_float(packed2 << 16);
+}
+
+__device__ __forceinline__ float bf16_hi_to_f32(u32 packed2) {
+    return __uint_as_float(packed2 & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ void load_x_to_lds(
+    const u16* __restrict__ x,
+    u16* __restrict__ s_x,
+    u32 K
+) {
+    if (((K & 7u) == 0u) && ((((u64)x) & 15ULL) == 0ULL)) {
+        const u32x4* x4_g = reinterpret_cast<const u32x4*>(x);
+        u32x4* x4_s = reinterpret_cast<u32x4*>(s_x);
+        const u32 n_vec = K >> 3;
+        for (u32 v = threadIdx.x; v < n_vec; v += blockDim.x) {
+            x4_s[v] = x4_g[v];
+        }
+    } else {
+        for (u32 k = threadIdx.x; k < K; k += blockDim.x) {
+            s_x[k] = x[k];
+        }
+    }
+}
+
+__device__ __forceinline__ float dot_bf16_1row_warp32(
+    const u16* __restrict__ s_x,
+    const u16* __restrict__ w0,
+    u32 K,
+    u32 lane
+) {
+    float acc0 = 0.0f;
+    if (((K & 7u) == 0u) && ((((u64)w0) & 15ULL) == 0ULL)) {
+        const u32x4* x4 = reinterpret_cast<const u32x4*>(s_x);
+        const u32x4* w4_0 = reinterpret_cast<const u32x4*>(w0);
+        const u32 n_vec = K >> 3;
+        for (u32 v = lane; v < n_vec; v += 32u) {
+            u32x4 xv = x4[v];
+            u32x4 wv0 = w4_0[v];
+            acc0 = fmaf(bf16_lo_to_f32(xv[0]), bf16_lo_to_f32(wv0[0]), acc0);
+            acc0 = fmaf(bf16_hi_to_f32(xv[0]), bf16_hi_to_f32(wv0[0]), acc0);
+            acc0 = fmaf(bf16_lo_to_f32(xv[1]), bf16_lo_to_f32(wv0[1]), acc0);
+            acc0 = fmaf(bf16_hi_to_f32(xv[1]), bf16_hi_to_f32(wv0[1]), acc0);
+            acc0 = fmaf(bf16_lo_to_f32(xv[2]), bf16_lo_to_f32(wv0[2]), acc0);
+            acc0 = fmaf(bf16_hi_to_f32(xv[2]), bf16_hi_to_f32(wv0[2]), acc0);
+            acc0 = fmaf(bf16_lo_to_f32(xv[3]), bf16_lo_to_f32(wv0[3]), acc0);
+            acc0 = fmaf(bf16_hi_to_f32(xv[3]), bf16_hi_to_f32(wv0[3]), acc0);
+        }
+    } else {
+        for (u32 k = lane; k < K; k += 32u) {
+            acc0 = fmaf(bf16_to_f32(s_x[k]), bf16_to_f32(w0[k]), acc0);
+        }
+    }
+    return warp_reduce_sum(acc0);
+}
+
+__device__ __forceinline__ void dot_bf16_2rows_warp32(
+    const u16* __restrict__ s_x,
+    const u16* __restrict__ w0,
+    const u16* __restrict__ w1,
+    u32 K,
+    u32 lane,
+    float& out0,
+    float& out1
+) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (((K & 7u) == 0u) && ((((u64)w0) & 15ULL) == 0ULL)) {
+        const u32x4* x4 = reinterpret_cast<const u32x4*>(s_x);
+        const u32x4* w4_0 = reinterpret_cast<const u32x4*>(w0);
+        const u32x4* w4_1 = reinterpret_cast<const u32x4*>(w1);
+        const u32 n_vec = K >> 3;
+        for (u32 v = lane; v < n_vec; v += 32u) {
+            u32x4 xv = x4[v];
+            u32x4 wv0 = w4_0[v];
+            u32x4 wv1 = w4_1[v];
+            float x0 = bf16_lo_to_f32(xv[0]), x1 = bf16_hi_to_f32(xv[0]);
+            float x2 = bf16_lo_to_f32(xv[1]), x3 = bf16_hi_to_f32(xv[1]);
+            float x4f = bf16_lo_to_f32(xv[2]), x5 = bf16_hi_to_f32(xv[2]);
+            float x6 = bf16_lo_to_f32(xv[3]), x7 = bf16_hi_to_f32(xv[3]);
+
+            acc0 = fmaf(x0, bf16_lo_to_f32(wv0[0]), acc0);
+            acc0 = fmaf(x1, bf16_hi_to_f32(wv0[0]), acc0);
+            acc0 = fmaf(x2, bf16_lo_to_f32(wv0[1]), acc0);
+            acc0 = fmaf(x3, bf16_hi_to_f32(wv0[1]), acc0);
+            acc0 = fmaf(x4f, bf16_lo_to_f32(wv0[2]), acc0);
+            acc0 = fmaf(x5, bf16_hi_to_f32(wv0[2]), acc0);
+            acc0 = fmaf(x6, bf16_lo_to_f32(wv0[3]), acc0);
+            acc0 = fmaf(x7, bf16_hi_to_f32(wv0[3]), acc0);
+
+            acc1 = fmaf(x0, bf16_lo_to_f32(wv1[0]), acc1);
+            acc1 = fmaf(x1, bf16_hi_to_f32(wv1[0]), acc1);
+            acc1 = fmaf(x2, bf16_lo_to_f32(wv1[1]), acc1);
+            acc1 = fmaf(x3, bf16_hi_to_f32(wv1[1]), acc1);
+            acc1 = fmaf(x4f, bf16_lo_to_f32(wv1[2]), acc1);
+            acc1 = fmaf(x5, bf16_hi_to_f32(wv1[2]), acc1);
+            acc1 = fmaf(x6, bf16_lo_to_f32(wv1[3]), acc1);
+            acc1 = fmaf(x7, bf16_hi_to_f32(wv1[3]), acc1);
+        }
+    } else {
+        for (u32 k = lane; k < K; k += 32u) {
+            float xf = bf16_to_f32(s_x[k]);
+            acc0 = fmaf(xf, bf16_to_f32(w0[k]), acc0);
+            acc1 = fmaf(xf, bf16_to_f32(w1[k]), acc1);
+        }
+    }
+    out0 = warp_reduce_sum(acc0);
+    out1 = warp_reduce_sum(acc1);
+}
+
+__device__ __forceinline__ void dot_bf16_4rows_warp32(
+    const u16* __restrict__ s_x,
+    const u16* __restrict__ w0,
+    const u16* __restrict__ w1,
+    const u16* __restrict__ w2,
+    const u16* __restrict__ w3,
+    u32 K,
+    u32 lane,
+    float& out0,
+    float& out1,
+    float& out2,
+    float& out3
+) {
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (((K & 7u) == 0u) && ((((u64)w0) & 15ULL) == 0ULL)) {
+        const u32x4* x4 = reinterpret_cast<const u32x4*>(s_x);
+        const u32x4* w4_0 = reinterpret_cast<const u32x4*>(w0);
+        const u32x4* w4_1 = reinterpret_cast<const u32x4*>(w1);
+        const u32x4* w4_2 = reinterpret_cast<const u32x4*>(w2);
+        const u32x4* w4_3 = reinterpret_cast<const u32x4*>(w3);
+        const u32 n_vec = K >> 3;
+        for (u32 v = lane; v < n_vec; v += 32u) {
+            u32x4 xv = x4[v];
+            u32x4 wv0 = w4_0[v];
+            u32x4 wv1 = w4_1[v];
+            u32x4 wv2 = w4_2[v];
+            u32x4 wv3 = w4_3[v];
+
+            float x0 = bf16_lo_to_f32(xv[0]), x1 = bf16_hi_to_f32(xv[0]);
+            float x2 = bf16_lo_to_f32(xv[1]), x3 = bf16_hi_to_f32(xv[1]);
+            float x4f = bf16_lo_to_f32(xv[2]), x5 = bf16_hi_to_f32(xv[2]);
+            float x6 = bf16_lo_to_f32(xv[3]), x7 = bf16_hi_to_f32(xv[3]);
+
+            acc0 = fmaf(x0, bf16_lo_to_f32(wv0[0]), acc0);
+            acc0 = fmaf(x1, bf16_hi_to_f32(wv0[0]), acc0);
+            acc0 = fmaf(x2, bf16_lo_to_f32(wv0[1]), acc0);
+            acc0 = fmaf(x3, bf16_hi_to_f32(wv0[1]), acc0);
+            acc0 = fmaf(x4f, bf16_lo_to_f32(wv0[2]), acc0);
+            acc0 = fmaf(x5, bf16_hi_to_f32(wv0[2]), acc0);
+            acc0 = fmaf(x6, bf16_lo_to_f32(wv0[3]), acc0);
+            acc0 = fmaf(x7, bf16_hi_to_f32(wv0[3]), acc0);
+
+            acc1 = fmaf(x0, bf16_lo_to_f32(wv1[0]), acc1);
+            acc1 = fmaf(x1, bf16_hi_to_f32(wv1[0]), acc1);
+            acc1 = fmaf(x2, bf16_lo_to_f32(wv1[1]), acc1);
+            acc1 = fmaf(x3, bf16_hi_to_f32(wv1[1]), acc1);
+            acc1 = fmaf(x4f, bf16_lo_to_f32(wv1[2]), acc1);
+            acc1 = fmaf(x5, bf16_hi_to_f32(wv1[2]), acc1);
+            acc1 = fmaf(x6, bf16_lo_to_f32(wv1[3]), acc1);
+            acc1 = fmaf(x7, bf16_hi_to_f32(wv1[3]), acc1);
+
+            acc2 = fmaf(x0, bf16_lo_to_f32(wv2[0]), acc2);
+            acc2 = fmaf(x1, bf16_hi_to_f32(wv2[0]), acc2);
+            acc2 = fmaf(x2, bf16_lo_to_f32(wv2[1]), acc2);
+            acc2 = fmaf(x3, bf16_hi_to_f32(wv2[1]), acc2);
+            acc2 = fmaf(x4f, bf16_lo_to_f32(wv2[2]), acc2);
+            acc2 = fmaf(x5, bf16_hi_to_f32(wv2[2]), acc2);
+            acc2 = fmaf(x6, bf16_lo_to_f32(wv2[3]), acc2);
+            acc2 = fmaf(x7, bf16_hi_to_f32(wv2[3]), acc2);
+
+            acc3 = fmaf(x0, bf16_lo_to_f32(wv3[0]), acc3);
+            acc3 = fmaf(x1, bf16_hi_to_f32(wv3[0]), acc3);
+            acc3 = fmaf(x2, bf16_lo_to_f32(wv3[1]), acc3);
+            acc3 = fmaf(x3, bf16_hi_to_f32(wv3[1]), acc3);
+            acc3 = fmaf(x4f, bf16_lo_to_f32(wv3[2]), acc3);
+            acc3 = fmaf(x5, bf16_hi_to_f32(wv3[2]), acc3);
+            acc3 = fmaf(x6, bf16_lo_to_f32(wv3[3]), acc3);
+            acc3 = fmaf(x7, bf16_hi_to_f32(wv3[3]), acc3);
+        }
+    } else {
+        for (u32 k = lane; k < K; k += 32u) {
+            float xf = bf16_to_f32(s_x[k]);
+            acc0 = fmaf(xf, bf16_to_f32(w0[k]), acc0);
+            acc1 = fmaf(xf, bf16_to_f32(w1[k]), acc1);
+            acc2 = fmaf(xf, bf16_to_f32(w2[k]), acc2);
+            acc3 = fmaf(xf, bf16_to_f32(w3[k]), acc3);
+        }
+    }
+    out0 = warp_reduce_sum(acc0);
+    out1 = warp_reduce_sum(acc1);
+    out2 = warp_reduce_sum(acc2);
+    out3 = warp_reduce_sum(acc3);
+}
+
+// Single-launch fused Q + Gate + Rel + Sink(FP32) + K + V (+ optional K_dyn + V_dyn) GEMV for T=1
+// Block: (128, 1, 1) = 4 Wave32 warps x 2 rows/warp = 8 rows/block. D <= 4096.
+extern "C" __global__ void gemv_attn_in_t1(
+    const u16* __restrict__ x_q,
+    const u16* __restrict__ x_k,
+    const u16* __restrict__ x_v,
+    const u16* __restrict__ wq,
+    const u16* __restrict__ wgate,
+    const u16* __restrict__ wr,
+    const u16* __restrict__ wsink,
+    const u16* __restrict__ wk,
+    const u16* __restrict__ wv,
+    const u16* __restrict__ wk_dyn,
+    const u16* __restrict__ wv_dyn,
+    u16* __restrict__ out_q,
+    u16* __restrict__ out_gate,
+    u16* __restrict__ out_r,
+    float* __restrict__ out_sink,
+    u16* __restrict__ out_k,
+    u16* __restrict__ out_v,
+    u16* __restrict__ out_kdyn,
+    u16* __restrict__ out_vdyn,
+    u32 D,
+    u32 M_q,
+    u32 M_gate,
+    u32 M_r,
+    u32 M_sink,
+    u32 M_k,
+    u32 M_v,
+    u32 M_kdyn,
+    u32 M_vdyn
+) {
+    const u32 bq  = (M_q    + 7u) >> 3;
+    const u32 bg  = (M_gate + 7u) >> 3;
+    const u32 br  = (M_r    + 7u) >> 3;
+    const u32 bs  = (M_sink + 7u) >> 3;
+    const u32 bk  = (M_k    + 7u) >> 3;
+    const u32 bv  = (M_v    + 7u) >> 3;
+    const u32 bkd = (M_kdyn + 7u) >> 3;
+    const u32 bvd = (M_vdyn + 7u) >> 3;
+
+    u32 bid = blockIdx.x;
+    const u16* x_ptr = nullptr;
+    const u16* w_ptr = nullptr;
+    u16* out_bf16 = nullptr;
+    float* out_f32 = nullptr;
+    u32 M_cur = 0u;
+
+    if (bid < bq) {
+        x_ptr = x_q; w_ptr = wq; out_bf16 = out_q; M_cur = M_q;
+    } else if ((bid -= bq) < bg) {
+        x_ptr = x_q; w_ptr = wgate; out_bf16 = out_gate; M_cur = M_gate;
+    } else if ((bid -= bg) < br) {
+        x_ptr = x_q; w_ptr = wr; out_bf16 = out_r; M_cur = M_r;
+    } else if ((bid -= br) < bs) {
+        x_ptr = x_q; w_ptr = wsink; out_f32 = out_sink; M_cur = M_sink;
+    } else if ((bid -= bs) < bk) {
+        x_ptr = x_k; w_ptr = wk; out_bf16 = out_k; M_cur = M_k;
+    } else if ((bid -= bk) < bv) {
+        x_ptr = x_v; w_ptr = wv; out_bf16 = out_v; M_cur = M_v;
+    } else if ((bid -= bv) < bkd) {
+        x_ptr = x_k; w_ptr = wk_dyn; out_bf16 = out_kdyn; M_cur = M_kdyn;
+    } else if ((bid -= bkd) < bvd) {
+        x_ptr = x_v; w_ptr = wv_dyn; out_bf16 = out_vdyn; M_cur = M_vdyn;
+    } else {
+        return;
+    }
+
+    __shared__ __align__(16) u16 s_x[4096];
+    load_x_to_lds(x_ptr, s_x, D);
+    __syncthreads();
+
+    const u32 wid = threadIdx.x >> 5;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 r0 = bid * 8u + wid * 2u;
+    if (r0 >= M_cur) return;
+
+    if (r0 + 1u < M_cur) {
+        float v0, v1;
+        dot_bf16_2rows_warp32(s_x, w_ptr + (u64)r0 * D, w_ptr + (u64)(r0 + 1u) * D, D, lane, v0, v1);
+        if (lane == 0u) {
+            if (out_f32 != nullptr) {
+                out_f32[r0] = v0;
+                out_f32[r0 + 1u] = v1;
+            } else {
+                out_bf16[r0] = f32_to_bf16(v0);
+                out_bf16[r0 + 1u] = f32_to_bf16(v1);
+            }
+        }
+    } else {
+        float v0 = dot_bf16_1row_warp32(s_x, w_ptr + (u64)r0 * D, D, lane);
+        if (lane == 0u) {
+            if (out_f32 != nullptr) {
+                out_f32[r0] = v0;
+            } else {
+                out_bf16[r0] = f32_to_bf16(v0);
+            }
+        }
+    }
+}
+
+// Fused GatedOutput (attn_out * sigmoid(gate_pre), rounded to BF16) + Wo GEMV for T=1
+// Block: (128, 1, 1) = 4 Wave32 warps x 2 rows/warp = 8 rows/block. K <= 4096.
+extern "C" __global__ void gemv_gated_wo_t1(
+    const u16* __restrict__ attn_out, // [K]
+    const u16* __restrict__ gate_pre, // [K]
+    const u16* __restrict__ wo,       // [D, K]
+    u16* __restrict__ out_bf16,       // [D]
+    u32 D,
+    u32 K
+) {
+    __shared__ __align__(16) u16 s_x[4096];
+    for (u32 k = threadIdx.x; k < K; k += blockDim.x) {
+        float a = bf16_to_f32(attn_out[k]);
+        float g = bf16_to_f32(gate_pre[k]);
+        float s = 1.0f / (1.0f + expf(-g));
+        s_x[k] = f32_to_bf16(a * s);
+    }
+    __syncthreads();
+
+    const u32 wid = threadIdx.x >> 5;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 r0 = blockIdx.x * 8u + wid * 2u;
+    if (r0 >= D) return;
+
+    if (r0 + 1u < D) {
+        float v0, v1;
+        dot_bf16_2rows_warp32(s_x, wo + (u64)r0 * K, wo + (u64)(r0 + 1u) * K, K, lane, v0, v1);
+        if (lane == 0u) {
+            out_bf16[r0] = f32_to_bf16(v0);
+            out_bf16[r0 + 1u] = f32_to_bf16(v1);
+        }
+    } else {
+        float v0 = dot_bf16_1row_warp32(s_x, wo + (u64)r0 * K, K, lane);
+        if (lane == 0u) {
+            out_bf16[r0] = f32_to_bf16(v0);
+        }
+    }
+}
+
+// High-bandwidth 4-rows/warp Wave32 BF16 -> FP32 LM Head GEMV + fused tanh softcap
+// Block: (256, 1, 1) = 8 Wave32 warps x 4 rows/warp = 32 rows/block. D <= 4096.
+extern "C" __global__ void gemv_lm_head_t1(
+    const u16* __restrict__ x,      // [D]
+    const u16* __restrict__ w,      // [V, D]
+    float* __restrict__ out_f32,    // [V]
+    u32 V,
+    u32 D,
+    float softcap
+) {
+    __shared__ __align__(16) u16 s_x[4096];
+    load_x_to_lds(x, s_x, D);
+    __syncthreads();
+
+    const u32 wid = threadIdx.x >> 5;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 r0 = blockIdx.x * 32u + wid * 4u;
+    if (r0 >= V) return;
+
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    if (r0 + 3u < V) {
+        float v0, v1, v2, v3;
+        dot_bf16_4rows_warp32(
+            s_x,
+            w + (u64)r0 * D,
+            w + (u64)(r0 + 1u) * D,
+            w + (u64)(r0 + 2u) * D,
+            w + (u64)(r0 + 3u) * D,
+            D, lane, v0, v1, v2, v3
+        );
+        if (lane == 0u) {
+            if (softcap > 0.0f) {
+                v0 = softcap * tanhf(v0 * inv_cap);
+                v1 = softcap * tanhf(v1 * inv_cap);
+                v2 = softcap * tanhf(v2 * inv_cap);
+                v3 = softcap * tanhf(v3 * inv_cap);
+            }
+            out_f32[r0]      = v0;
+            out_f32[r0 + 1u] = v1;
+            out_f32[r0 + 2u] = v2;
+            out_f32[r0 + 3u] = v3;
+        }
+    } else {
+        for (u32 j = 0u; j < 4u && (r0 + j) < V; ++j) {
+            float v = dot_bf16_1row_warp32(s_x, w + (u64)(r0 + j) * D, D, lane);
+            if (lane == 0u) {
+                if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
+                out_f32[r0 + j] = v;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Exact Deterministic GPU Greedy Argmax + LogProb (-log(sum_exp))
+//    Matches applyLoopCDAndSample() for temperature <= 1e-6 (ties -> smallest idx)
+// ============================================================================
+
+__device__ __forceinline__ bool better_max_idx(float va, u32 ia, float vb, u32 ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+extern "C" __global__ void logits_greedy_stage1(
+    const float* __restrict__ logits,
+    float* __restrict__ part_max,
+    u32* __restrict__ part_idx,
+    double* __restrict__ part_sum,
+    u32 V
+) {
+    const u32 tid = threadIdx.x;
+    const u32 n_blocks = gridDim.x;
+    const u32 chunk = (V + n_blocks - 1u) / n_blocks;
+    const u32 start = blockIdx.x * chunk;
+    const u32 end = (start + chunk < V) ? (start + chunk) : V;
+
+    const float NEG_INF = __uint_as_float(0xFF800000u);
+    float my_max = NEG_INF;
+    u32 my_idx = 0xFFFFFFFFu;
+
+    for (u32 i = start + tid; i < end; i += 256u) {
+        float v = logits[i];
+        if (better_max_idx(v, i, my_max, my_idx)) {
+            my_max = v;
+            my_idx = i;
+        }
+    }
+
+    __shared__ float s_max[256];
+    __shared__ u32 s_idx[256];
+    s_max[tid] = my_max;
+    s_idx[tid] = my_idx;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            float ov = s_max[tid + stride];
+            u32 oi = s_idx[tid + stride];
+            if (better_max_idx(ov, oi, s_max[tid], s_idx[tid])) {
+                s_max[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float blk_max = s_max[0];
+    const u32 blk_idx = s_idx[0];
+
+    double my_sum = 0.0;
+    if (blk_max > -1e20f) {
+        for (u32 i = start + tid; i < end; i += 256u) {
+            float v = logits[i];
+            if (v > -1e20f) {
+                my_sum += exp((double)v - (double)blk_max);
+            }
+        }
+    }
+
+    __shared__ double s_sum[256];
+    s_sum[tid] = my_sum;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        part_max[blockIdx.x] = blk_max;
+        part_idx[blockIdx.x] = blk_idx;
+        part_sum[blockIdx.x] = s_sum[0];
+    }
+}
+
+extern "C" __global__ void logits_greedy_stage2(
+    const float* __restrict__ part_max,
+    const u32* __restrict__ part_idx,
+    const double* __restrict__ part_sum,
+    u32* __restrict__ out_pair, // [0] = token (u32), [1] = __float_as_uint(logprob)
+    u32 n_parts
+) {
+    const u32 tid = threadIdx.x;
+    const float NEG_INF = __uint_as_float(0xFF800000u);
+
+    float my_max = (tid < n_parts) ? part_max[tid] : NEG_INF;
+    u32 my_idx = (tid < n_parts) ? part_idx[tid] : 0xFFFFFFFFu;
+
+    __shared__ float s_max[256];
+    __shared__ u32 s_idx[256];
+    s_max[tid] = my_max;
+    s_idx[tid] = my_idx;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            float ov = s_max[tid + stride];
+            u32 oi = s_idx[tid + stride];
+            if (better_max_idx(ov, oi, s_max[tid], s_idx[tid])) {
+                s_max[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_max = s_max[0];
+    const u32 g_idx = (s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0];
+
+    double my_sum = 0.0;
+    if (tid < n_parts && part_max[tid] > -1e20f && g_max > -1e20f) {
+        my_sum = part_sum[tid] * exp((double)part_max[tid] - (double)g_max);
+    }
+
+    __shared__ double s_sum[256];
+    s_sum[tid] = my_sum;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        double sum_clamped = (s_sum[0] > 1e-30) ? s_sum[0] : 1e-30;
+        double lse = (double)g_max + log(sum_clamped);
+        float logprob = (float)((double)g_max - lse);
+        out_pair[0] = g_idx;
+        out_pair[1] = __float_as_uint(logprob);
+    }
+}
