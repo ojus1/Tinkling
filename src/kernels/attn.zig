@@ -229,13 +229,16 @@ pub const AttnKernels = struct {
     fn_fa_fwd: hip.hipFunction_t,
     fn_fa_fwd_global_d128_r16: hip.hipFunction_t,
     fn_fa_fwd_swa_d128_r16: hip.hipFunction_t,
+    fn_fa_fwd_smallt_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_preprocess: hip.hipFunction_t,
     fn_fa_bwd_dkv: hip.hipFunction_t,
     fn_fa_bwd_dkv_global_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_dkv_swa_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dkv_smallt_gqa3_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_dq: hip.hipFunction_t,
     fn_fa_bwd_dq_global_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_dq_swa_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dq_smallt_d128_r16: hip.hipFunction_t,
     fn_fa_decode: hip.hipFunction_t,
     fn_fa_decode_splitk_gqa3_d128: hip.hipFunction_t,
     fn_fa_decode_reduce: hip.hipFunction_t,
@@ -300,13 +303,16 @@ pub const AttnKernels = struct {
             .fn_fa_fwd = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd"),
             .fn_fa_fwd_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_global_d128_r16"),
             .fn_fa_fwd_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_swa_d128_r16"),
+            .fn_fa_fwd_smallt_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_smallt_d128_r16"),
             .fn_fa_bwd_preprocess = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_preprocess"),
             .fn_fa_bwd_dkv = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv"),
             .fn_fa_bwd_dkv_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_global_d128_r16"),
             .fn_fa_bwd_dkv_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_swa_d128_r16"),
+            .fn_fa_bwd_dkv_smallt_gqa3_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_smallt_gqa3_d128_r16"),
             .fn_fa_bwd_dq = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq"),
             .fn_fa_bwd_dq_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_global_d128_r16"),
             .fn_fa_bwd_dq_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_swa_d128_r16"),
+            .fn_fa_bwd_dq_smallt_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_smallt_d128_r16"),
             .fn_fa_decode = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_inkling"),
             .fn_fa_decode_splitk_gqa3_d128 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_splitk_gqa3_d128"),
             .fn_fa_decode_reduce = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_reduce"),
@@ -907,18 +913,23 @@ pub const AttnKernels = struct {
         var a_lse = bufs.lse;
         var a_T = cfg.T;
         var a_Hq = cfg.H_q;
+        // When T <= sliding_window, every causal pair (j <= i) satisfies (i - j) < sliding_window,
+        // so sliding_window and pinned_prefix_len are exact mathematical no-ops (pure causal).
+        const eff_sw: u32 = if (cfg.sliding_window == 0 or cfg.T <= cfg.sliding_window) 0 else cfg.sliding_window;
+        const eff_pin: u32 = if (eff_sw == 0) 0 else cfg.pinned_prefix_len;
+
         var a_Hkv = cfg.H_kv;
         var a_D = cfg.D;
         var a_re = cfg.rel_extent;
         var a_dr = cfg.d_rel;
-        var a_sw = cfg.sliding_window;
-        var a_pp = cfg.pinned_prefix_len;
+        var a_sw = eff_sw;
+        var a_pp = eff_pin;
         var a_sc = cfg.effectiveScale();
 
         const q_blocks = ceilDiv(cfg.T, 128);
         const fast_d128_r16 =
             (cfg.D == 128) and
-            (cfg.pinned_prefix_len == 0) and
+            (eff_pin == 0) and
             (bufs.rel_logits == null) and
             (bufs.rel_states != null) and
             (bufs.rel_proj != null) and
@@ -928,6 +939,27 @@ pub const AttnKernels = struct {
             ((@intFromPtr(bufs.k) & 15) == 0) and
             ((@intFromPtr(bufs.v) & 15) == 0) and
             ((@intFromPtr(bufs.rel_states.?) & 15) == 0);
+
+        if (fast_d128_r16 and eff_sw == 0 and cfg.T <= 512) {
+            var params_st = [_]?*anyopaque{
+                @ptrCast(&a_q),
+                @ptrCast(&a_k),
+                @ptrCast(&a_v),
+                @ptrCast(&a_rs),
+                @ptrCast(&a_rp),
+                @ptrCast(&a_sk),
+                @ptrCast(&a_o),
+                @ptrCast(&a_lse),
+                @ptrCast(&a_T),
+                @ptrCast(&a_Hq),
+                @ptrCast(&a_Hkv),
+                @ptrCast(&a_re),
+                @ptrCast(&a_sc),
+            };
+            const q_blocks_st = ceilDiv(cfg.T, 32);
+            try self.hip_ctx.launchKernel(self.fn_fa_fwd_smallt_d128_r16, .{ cfg.H_q, q_blocks_st, 1 }, .{ 64, 1, 1 }, 0, stream, &params_st);
+            return;
+        }
 
         if (fast_d128_r16) {
             var params_fast = [_]?*anyopaque{
@@ -946,7 +978,7 @@ pub const AttnKernels = struct {
                 @ptrCast(&a_sw),
                 @ptrCast(&a_sc),
             };
-            const func = if (cfg.sliding_window == 0) self.fn_fa_fwd_global_d128_r16 else self.fn_fa_fwd_swa_d128_r16;
+            const func = if (eff_sw == 0) self.fn_fa_fwd_global_d128_r16 else self.fn_fa_fwd_swa_d128_r16;
             try self.hip_ctx.launchKernel(func, .{ cfg.H_q, q_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
             return;
         }
@@ -1017,9 +1049,12 @@ pub const AttnKernels = struct {
             try self.hip_ctx.launchKernel(self.fn_fa_bwd_preprocess, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
 
+        const eff_sw: u32 = if (cfg.sliding_window == 0 or cfg.T <= cfg.sliding_window) 0 else cfg.sliding_window;
+        const eff_pin: u32 = if (eff_sw == 0) 0 else cfg.pinned_prefix_len;
+
         const fast_bwd_d128_r16 =
             (cfg.D == 128) and
-            (cfg.pinned_prefix_len == 0) and
+            (eff_pin == 0) and
             (bufs.rel_logits == null) and
             (bufs.d_rel_logits == null) and
             (bufs.rel_states != null) and
@@ -1051,11 +1086,31 @@ pub const AttnKernels = struct {
             var a_D = cfg.D;
             var a_re = cfg.rel_extent;
             var a_dr = cfg.d_rel;
-            var a_sw = cfg.sliding_window;
-            var a_pp = cfg.pinned_prefix_len;
+            var a_sw = eff_sw;
+            var a_pp = eff_pin;
             var a_sc = eff_scale;
             const k_blocks = ceilDiv(cfg.T, 128);
-            if (fast_bwd_d128_r16) {
+            if (fast_bwd_d128_r16 and eff_sw == 0 and cfg.T <= 512 and cfg.H_q == cfg.H_kv * 3) {
+                var params_st = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_do),
+                    @ptrCast(&a_lse),
+                    @ptrCast(&a_db),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_dk),
+                    @ptrCast(&a_dv),
+                    @ptrCast(&a_T),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_sc),
+                };
+                const k_blocks_st = ceilDiv(cfg.T, 16);
+                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv_smallt_gqa3_d128_r16, .{ cfg.H_kv, k_blocks_st, 1 }, .{ 96, 1, 1 }, 0, stream, &params_st);
+            } else if (fast_bwd_d128_r16) {
                 var params_fast = [_]?*anyopaque{
                     @ptrCast(&a_q),
                     @ptrCast(&a_k),
@@ -1074,7 +1129,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_sw),
                     @ptrCast(&a_sc),
                 };
-                const func = if (cfg.sliding_window == 0) self.fn_fa_bwd_dkv_global_d128_r16 else self.fn_fa_bwd_dkv_swa_d128_r16;
+                const func = if (eff_sw == 0) self.fn_fa_bwd_dkv_global_d128_r16 else self.fn_fa_bwd_dkv_swa_d128_r16;
                 try self.hip_ctx.launchKernel(func, .{ cfg.H_kv, k_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
             } else {
                 var params = [_]?*anyopaque{
@@ -1123,11 +1178,31 @@ pub const AttnKernels = struct {
             var a_D = cfg.D;
             var a_re = cfg.rel_extent;
             var a_dr = cfg.d_rel;
-            var a_sw = cfg.sliding_window;
-            var a_pp = cfg.pinned_prefix_len;
+            var a_sw = eff_sw;
+            var a_pp = eff_pin;
             var a_sc = eff_scale;
             const q_blocks = ceilDiv(cfg.T, 128);
-            if (fast_bwd_d128_r16) {
+            if (fast_bwd_d128_r16 and eff_sw == 0 and cfg.T <= 512) {
+                var params_st = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_do),
+                    @ptrCast(&a_lse),
+                    @ptrCast(&a_db),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_dq),
+                    @ptrCast(&a_drs),
+                    @ptrCast(&a_T),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_sc),
+                };
+                const q_blocks_st = ceilDiv(cfg.T, 32);
+                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq_smallt_d128_r16, .{ cfg.H_q, q_blocks_st, 1 }, .{ 64, 1, 1 }, 0, stream, &params_st);
+            } else if (fast_bwd_d128_r16) {
                 var params_fast = [_]?*anyopaque{
                     @ptrCast(&a_q),
                     @ptrCast(&a_k),
@@ -1146,7 +1221,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_sw),
                     @ptrCast(&a_sc),
                 };
-                const func = if (cfg.sliding_window == 0) self.fn_fa_bwd_dq_global_d128_r16 else self.fn_fa_bwd_dq_swa_d128_r16;
+                const func = if (eff_sw == 0) self.fn_fa_bwd_dq_global_d128_r16 else self.fn_fa_bwd_dq_swa_d128_r16;
                 try self.hip_ctx.launchKernel(func, .{ cfg.H_q, q_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
             } else {
                 var params = [_]?*anyopaque{
