@@ -204,19 +204,21 @@ def write_leaderboard() -> None:
     runs = [e for e in entries if e.get("type") == "run"]
     lines = [
         "# Inkling-2-Mini Auto-Research Leaderboard\n",
-        "| # | Seg | Status | Commit | Score | Delta % | Decode (tok/s) | 64K DecAttn (ms) | 12K Train P=3 (s / tok/s) | VRAM (GiB) | Description |",
-        "|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| # | Seg | Status | Commit | Score | Delta % | E2E RL Step (ms) | GRPO G=4 (ms) | Decode (tok/s) | 64K DecAttn (ms) | 12K Train P=3 (s / tok/s) | VRAM (GiB) | Description |",
+        "|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for i, r in enumerate(runs, 1):
         m = r.get("metrics", {})
         sc = f"{m[PRIMARY_METRIC]:.2f}" if PRIMARY_METRIC in m else "—"
         dp = f"{r['delta_pct']:+.2f}%" if r.get("delta_pct") is not None else "—"
+        e2e = f"{m['e2e_rl_step_ms']:.0f}" if "e2e_rl_step_ms" in m else "—"
+        grpo = f"{m['e2e_grpo_ms']:.0f}" if "e2e_grpo_ms" in m else "—"
         dec = f"{m['decode_tok_s']:.2f}" if "decode_tok_s" in m else "—"
         dka = f"{m['dk_64k_48pass_ms']:.2f}" if "dk_64k_48pass_ms" in m else "—"
         tr = f"{m['train_p3_step_s']:.2f}s / {m['train_p3_tok_s']:.0f}" if "train_p3_step_s" in m else "—"
         vr = f"{m['peak_vram_gib']:.2f}" if "peak_vram_gib" in m else "—"
         lines.append(
-            f"| {i} | {r.get('segment', 0)} | **{r['status']}** | `{r.get('commit', '?')}` | {sc} | {dp} | {dec} | {dka} | {tr} | {vr} | {r.get('description', '')} |"
+            f"| {i} | {r.get('segment', 0)} | **{r['status']}** | `{r.get('commit', '?')}` | {sc} | {dp} | {e2e} | {grpo} | {dec} | {dka} | {tr} | {vr} | {r.get('description', '')} |"
         )
     LEADERBOARD_PATH.write_text("\n".join(lines) + "\n")
 
@@ -453,6 +455,12 @@ def cmd_status(_args: argparse.Namespace) -> int:
         return 0
     m = best["metrics"]
     print(f"Best ({best['status']} @ `{best['commit']}`): {PRIMARY_METRIC}={m[PRIMARY_METRIC]:.4f} | {best['description']}")
+    if "e2e_rl_step_ms" in m:
+        print(
+            f"  E2E RL Step: {m.get('e2e_rl_step_ms', 0):.1f} ms "
+            f"(GRPO G=4: {m.get('e2e_grpo_ms', 0):.1f} ms | FwdOnly: {m.get('e2e_fwd_only_ms', 0):.1f} ms | "
+            f"ELM FwdBwd: {m.get('real_fwdbwd_ms', 0):.1f} ms)"
+        )
     print(
         f"  Decode: {m.get('decode_tok_s', 0):.2f} tok/s ({m.get('decode_ms_tok', 0):.2f} ms/tok, {m.get('roofline_decode_bw_pct', 0):.2f}% of 960 GB/s) | "
         f"Prefill: {m.get('prefill_tok_s', 0):.1f} tok/s | 64K DecAttn: {m.get('dk_64k_48pass_ms', 0):.2f} ms"

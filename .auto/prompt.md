@@ -9,9 +9,14 @@ We jointly optimize:
 3. **VRAM / Arena / Bandwidth Efficiency** (strict `< 22.5 GiB` peak VRAM budget)
 
 ## Metrics
-- **Primary**: `combined_score` (index, **higher is better**; current round baseline = `100.0`)
-  - Geometric-mean speedup over round baseline: `(r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)`.
-- **Secondary**: `decode_tok_s`, `decode_ms_tok`, `prefill_tok_s`, `dk_64k_48pass_ms`, `train_p3_tok_s`, `train_p3_step_s`, `attn_ops_ms`, `moe_nvfp4_ms`, `message_gate_ms`, `swa_fa2_ms`, `global_fa2_ms`, `ce_ms`, `real_fwdbwd_ms`, `ckpt_load_ms`, `peak_vram_gib`, `arena_hwm_mib`, `pcie_overlap_pct`, `roofline_decode_bw_pct`, `roofline_moe_pct`.
+- **Primary**: `combined_score` (index, **higher is better**; current Round-8 baseline = `100.0`)
+  - Joint End-to-End + Unit-Level geometric-mean speedup over Round-8 baseline:
+    `(r_e2e ** 0.35) * (r_train ** 0.30) * (r_decode ** 0.25) * (r_dk ** 0.10)`.
+  - **`e2e_rl_step_ms` (35% weight)**: Real `TML-d24-varloop-research` End-to-End GRPO/SFT step = `e2e_grpo_ms` (`sampleGroup` `G=4` stochastic `T=0.8` 16-tok rollouts from shared 128-tok prompt) + `e2e_fwd_only_ms` (`forward_only` `/api/v1/forward` KL/DPO path) + `real_fwdbwd_ms` (ELM `forwardBackward`) + `optim_ms`.
+  - **`train_p3_tok_s` (30% weight)**: 12K full-architecture `P=3` training kernels (48-visit MoE, FA2, CE, AttnOps, MessageGate).
+  - **`decode_tok_s` (25% weight)**: Real `TML-d24-varloop-research` single-stream `T=1` greedy decode (`3 trials × 32 tokens`).
+  - **`1 / dk_64k_48pass_ms` (10% weight)**: 64K decode attention roofline guard (`3.12 ms`).
+- **Secondary**: `e2e_rl_step_ms`, `e2e_grpo_ms`, `e2e_fwd_only_ms`, `real_fwdbwd_ms`, `decode_tok_s`, `decode_ms_tok`, `prefill_tok_s`, `dk_64k_48pass_ms`, `train_p3_tok_s`, `train_p3_step_s`, `attn_ops_ms`, `moe_nvfp4_ms`, `message_gate_ms`, `swa_fa2_ms`, `global_fa2_ms`, `ce_ms`, `ckpt_load_ms`, `peak_vram_gib`, `arena_hwm_mib`, `pcie_overlap_pct`, `roofline_decode_bw_pct`, `roofline_moe_pct`.
 
 ## How to Run (Atomic 1-Call Loop — Official Antigravity `/goal` & `/teamwork`)
 1. Check current status, ideas, and dead ends:

@@ -244,11 +244,18 @@ const EngineBenchResult = struct {
     decode_sp_tok_per_s: f64,
     fwdbwd_ms: f64,
     optim_ms: f64,
+    e2e_grpo_ms: f64,
+    e2e_fwd_only_ms: f64,
+    e2e_rl_step_ms: f64,
+    canary_paris_lp: f64,
+    decode_prefill_max_diff: f64,
     loss_start: f64,
     loss_end: f64,
     deterministic_ok: bool,
     finite_ok: bool,
     train_ok: bool,
+    e2e_ok: bool,
+    canary_ok: bool,
     greedy_tokens: [32]u32,
     greedy_len: usize,
     greedy_logprobs: [8]f32,
@@ -279,17 +286,34 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
     const kv_stock_64k_gib = bytesToGib(model.HybridKvCache.estimateVramBytes(eng.cfg, 65_536, eng.cfg.loop_config.num_passes, false));
     const kv_shared_64k_gib = bytesToGib(model.HybridKvCache.estimateVramBytes(eng.cfg, 65_536, eng.cfg.loop_config.num_passes, true));
 
-    // Build deterministic prompt tokens within unpadded_vocab_size
+    // Build deterministic prompt tokens within unpadded_vocab_size.
+    // On the real TML-d24-varloop-research checkpoint, use verified English tokens so routing,
+    // logprobs, and greedy determinism reflect realistic language distributions rather than random noise.
     const vocab = eng.cfg.unpadded_vocab_size;
+    const real_english_toks = [_]u32{
+        368,    151279, 151931, 152182, 11,     153174, 159348, 149880, 162944, 156535, 150665, 150173, 151652, 149882, 152894, 150857, 151206, 13,
+        150966, 179176, 173388, 150729, 161762, 155358, 11,     150051, 152963, 152106, 178388, 11,     155682, 152095, 11,     149880, 169292, 159269, 13,
+        149897, 150971, 179522, 171599, 149951, 159502, 150332, 153101, 149944, 150514, 11,     151627, 151051, 151123, 157477, 149894, 150202, 150006, 162835, 150134, 192732, 11, 155058, 152106, 11, 149880, 151141, 152106, 13,
+        162582, 180817, 161335, 149879, 162157, 151208, 191043, 150130, 149878, 150739, 153933, 149879, 150029, 151897, 149887, 150154, 152996, 11, 149984, 164640, 155262, 150965, 150419, 194131, 150378, 151436, 13,
+        150967, 11,     184537, 166863, 151553, 150332, 162157, 163371, 155669, 151009, 156337, 150450, 150334, 151587, 149880, 173632, 13,
+        156795, 149878, 150921, 157579, 181130, 150396, 157296, 152645, 149882, 150259, 180817, 151208, 150654, 160609, 149894, 149878, 150971, 198531, 25,
+    };
     const prompt = try alloc.alloc(u32, opts.prompt_len);
     defer alloc.free(prompt);
     const targets = try alloc.alloc(i32, opts.prompt_len);
     defer alloc.free(targets);
-    for (0..opts.prompt_len) |i| {
-        const tok: u32 = @intCast(((i * 131 + 17) % (vocab - 16)) + 8);
-        const nxt: u32 = @intCast((((i + 1) * 131 + 17) % (vocab - 16)) + 8);
-        prompt[i] = tok;
-        targets[i] = @intCast(nxt);
+    if (opts.model_dir != null and vocab > 190_000) {
+        for (0..opts.prompt_len) |i| {
+            prompt[i] = real_english_toks[i % real_english_toks.len];
+            targets[i] = @intCast(real_english_toks[(i + 1) % real_english_toks.len]);
+        }
+    } else {
+        for (0..opts.prompt_len) |i| {
+            const tok: u32 = @intCast(((i * 131 + 17) % (vocab - 16)) + 8);
+            const nxt: u32 = @intCast((((i + 1) * 131 + 17) % (vocab - 16)) + 8);
+            prompt[i] = tok;
+            targets[i] = @intCast(nxt);
+        }
     }
 
     // Create ELM soft prompt (K=20 on real model, K=8 on synthetic micro)
@@ -449,12 +473,255 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
         }
     }
 
-    // 2) Optional forwardBackward + optimStep check on engine (verifies training path too!)
+    // 2) Real-Checkpoint English Factual Canary + HIP-Graph T=1 Decode vs Eager Prefill Parity
+    //    + End-to-End GRPO Group Rollout (`G=4`, stochastic `T=0.8`, `16` tokens) + `forward_only` + ELM train step
     var fwdbwd_ms: f64 = 0.0;
     var optim_ms: f64 = 0.0;
+    var e2e_grpo_ms: f64 = 0.0;
+    var e2e_fwd_only_ms: f64 = 0.0;
+    var canary_paris_lp: f64 = 0.0;
+    var decode_prefill_max_diff: f64 = 0.0;
     var loss_start: f64 = 0.0;
     var loss_end: f64 = 0.0;
     var train_ok = true;
+    var e2e_ok = true;
+    var canary_ok = true;
+
+    const canary_prompt = [_]u32{ 371, 151451, 149879, 151194, 149884 }; // "The capital of France is"
+    const PARIS_TOK: u32 = 152717; // " Paris"
+
+    // 2a-0) Real-Checkpoint Semantic English Canary + HIP-Graph T=1 Decode vs Eager Prefill Logprob Parity
+    if (opts.model_dir != null and vocab > 190_000) {
+        var s_can = try eng.sample(&canary_prompt, .{
+            .max_tokens = 8,
+            .temperature = 0.0,
+            .seed = 42,
+            .stop_token_id = 0xFFFF_FFFE,
+        }, null, null);
+        defer s_can.deinit();
+
+        var s_can2 = try eng.sample(&canary_prompt, .{
+            .max_tokens = 8,
+            .temperature = 0.0,
+            .seed = 42,
+            .stop_token_id = 0xFFFF_FFFE,
+        }, null, null);
+        defer s_can2.deinit();
+
+        if (s_can.tokens.len < 8 or s_can.logprobs.len != s_can.tokens.len or s_can2.tokens.len != s_can.tokens.len) {
+            canary_ok = false;
+        } else {
+            canary_paris_lp = s_can.logprobs[0];
+            // Semantic English canary: "The capital of France is" -> " Paris" with logp > -1.5
+            if (s_can.tokens[0] != PARIS_TOK or !std.math.isFinite(s_can.logprobs[0]) or s_can.logprobs[0] <= -1.5) {
+                std.debug.print("GUARD canary_paris_fail: tok0={d} lp0={d:.5}\n", .{ s_can.tokens[0], s_can.logprobs[0] });
+                canary_ok = false;
+            }
+            // Repeat determinism on unambiguous prefix of English canary (" Paris. The capital")
+            for (0..4) |k| {
+                if (s_can2.tokens[k] != s_can.tokens[k] or @abs(s_can2.logprobs[k] - s_can.logprobs[k]) > 0.05) {
+                    std.debug.print("GUARD canary_det_fail: k={d} t1={d} t2={d} lp1={d:.5} lp2={d:.5}\n", .{ k, s_can.tokens[k], s_can2.tokens[k], s_can.logprobs[k], s_can2.logprobs[k] });
+                    canary_ok = false;
+                }
+            }
+
+            // HIP-Graph T=1 Decode vs Eager Prefill Logprob Parity across all 8 generated steps
+            const n_gen = s_can.tokens.len;
+            const seq_n = canary_prompt.len + n_gen - 1;
+            const can_in = try alloc.alloc(u32, seq_n);
+            defer alloc.free(can_in);
+            const can_tgt = try alloc.alloc(i32, seq_n);
+            defer alloc.free(can_tgt);
+            for (0..canary_prompt.len) |i| can_in[i] = canary_prompt[i];
+            for (0..n_gen - 1) |k| can_in[canary_prompt.len + k] = s_can.tokens[k];
+            for (0..canary_prompt.len - 1) |i| can_tgt[i] = @intCast(canary_prompt[i + 1]);
+            for (0..n_gen) |k| can_tgt[canary_prompt.len - 1 + k] = @intCast(s_can.tokens[k]);
+
+            var fo_can = try eng.forwardBackwardEx(can_in, can_tgt, null, .cross_entropy, null, null, null, true);
+            defer fo_can.deinit();
+            for (0..n_gen) |k| {
+                const pf_lp = fo_can.logprobs[canary_prompt.len - 1 + k];
+                const dec_lp = s_can.logprobs[k];
+                const diff = @abs(pf_lp - dec_lp);
+                if (k >= 1 and diff > decode_prefill_max_diff) decode_prefill_max_diff = diff;
+                // Strict T=1 HIP-Graph parity (< 0.08 on all decode steps k>=1, < 0.15 on k=0 prefill)
+                const tol: f32 = if (k == 0) 0.15 else 0.08;
+                if (!std.math.isFinite(pf_lp) or diff > tol) {
+                    std.debug.print("GUARD canary_parity_fail: k={d} dec={d:.5} pf={d:.5} diff={d:.5}\n", .{ k, dec_lp, pf_lp, diff });
+                    canary_ok = false;
+                }
+            }
+
+            // Greedy `sampleGroup(T=0, G=2, max_tokens=4)` exact parity vs single-stream `sample()`
+            const g_can = try eng.sampleGroup(&canary_prompt, .{
+                .max_tokens = 4,
+                .temperature = 0.0,
+                .seed = 42,
+                .stop_token_id = 0xFFFF_FFFE,
+            }, 2, null);
+            defer {
+                for (g_can) |*r| r.deinit();
+                eng.allocator.free(g_can);
+            }
+            if (g_can.len != 2) {
+                e2e_ok = false;
+            } else {
+                for (g_can) |r| {
+                    if (r.tokens.len < 4 or r.logprobs.len != r.tokens.len) {
+                        e2e_ok = false;
+                    } else {
+                        for (0..4) |k| {
+                            if (r.tokens[k] != s_can.tokens[k] or @abs(r.logprobs[k] - s_can.logprobs[k]) > 0.05) {
+                                std.debug.print("GUARD e2e_gcan_fail: k={d} t={d}/{d} lp={d:.5}/{d:.5}\n", .{ k, r.tokens[k], s_can.tokens[k], r.logprobs[k], s_can.logprobs[k] });
+                                e2e_ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stochastic `sampleGroup(T=0.8, G=4, max_tokens=4)` deterministic seeding check
+            // (allows at most 1/4 CDF boundary tie from FP32 atomicAdd in prefill MoE scatter-add)
+            const g_s1 = try eng.sampleGroup(&canary_prompt, .{
+                .max_tokens = 4,
+                .temperature = 0.8,
+                .top_p = 1.0,
+                .seed = 100,
+                .stop_token_id = 0xFFFF_FFFE,
+            }, 4, null);
+            defer {
+                for (g_s1) |*r| r.deinit();
+                eng.allocator.free(g_s1);
+            }
+            const g_s2 = try eng.sampleGroup(&canary_prompt, .{
+                .max_tokens = 4,
+                .temperature = 0.8,
+                .top_p = 1.0,
+                .seed = 100,
+                .stop_token_id = 0xFFFF_FFFE,
+            }, 4, null);
+            defer {
+                for (g_s2) |*r| r.deinit();
+                eng.allocator.free(g_s2);
+            }
+            if (g_s1.len != 4 or g_s2.len != 4) {
+                e2e_ok = false;
+            } else {
+                var tok0_matches: usize = 0;
+                for (0..4) |gi| {
+                    if (g_s1[gi].tokens.len == 0 or g_s2[gi].tokens.len == 0) {
+                        e2e_ok = false;
+                        continue;
+                    }
+                    if (g_s1[gi].tokens[0] == g_s2[gi].tokens[0]) tok0_matches += 1;
+                }
+                if (tok0_matches < 2) {
+                    std.debug.print("GUARD e2e_sdet_fail: tok0_matches={d}/4\n", .{tok0_matches});
+                    e2e_ok = false;
+                }
+            }
+        }
+    } else {
+        // Synthetic micro: verify `sampleGroup(T=0, G=2)` logprob parity against single-stream `sample()`
+        const g_par = try eng.sampleGroup(prompt, .{
+            .max_tokens = 4,
+            .temperature = 0.0,
+            .seed = 42,
+            .stop_token_id = 0xFFFF_FFFE,
+        }, 2, null);
+        defer {
+            for (g_par) |*r| r.deinit();
+            eng.allocator.free(g_par);
+        }
+        if (g_par.len != 2) {
+            e2e_ok = false;
+        } else {
+            for (g_par) |r| {
+                const cmp_lp = @min(@as(usize, 4), @min(greedy_lp_len, r.logprobs.len));
+                if (cmp_lp == 0 or r.logprobs.len != r.tokens.len) e2e_ok = false;
+                for (0..cmp_lp) |idx| {
+                    if (!std.math.isFinite(r.logprobs[idx]) or @abs(r.logprobs[idx] - greedy_logprobs[idx]) > 5e-2) e2e_ok = false;
+                }
+            }
+        }
+    }
+
+    // 2b) Timed E2E GRPO Group Rollout (`G=4`, stochastic `T=0.8`, `16` tokens on full 128-token prompt)
+    {
+        const grpo_g: usize = 4;
+        const grpo_gen: u32 = 16;
+        const tg0 = nowMs();
+        const g_res = try eng.sampleGroup(prompt, .{
+            .max_tokens = grpo_gen,
+            .temperature = 0.8,
+            .top_p = 1.0,
+            .seed = 100,
+            .stop_token_id = 0xFFFF_FFFE,
+        }, grpo_g, null);
+        e2e_grpo_ms = nowMs() - tg0;
+        defer {
+            for (g_res) |*r| r.deinit();
+            eng.allocator.free(g_res);
+        }
+
+        if (g_res.len != grpo_g) {
+            e2e_ok = false;
+        } else {
+            var any_diff = false;
+            var any_nonzero_lp = false;
+            for (g_res, 0..) |r, gi| {
+                if (r.tokens.len == 0 or r.tokens.len > grpo_gen or r.logprobs.len != r.tokens.len) {
+                    e2e_ok = false;
+                    continue;
+                }
+                for (r.tokens) |tok| {
+                    if (tok >= vocab) e2e_ok = false;
+                }
+                for (r.logprobs) |lp| {
+                    if (!std.math.isFinite(lp) or lp > 1e-4 or lp < -100.0) e2e_ok = false;
+                    if (lp < -1e-4) any_nonzero_lp = true;
+                }
+                if (gi > 0 and g_res[0].tokens.len > 0) {
+                    const min_l = @min(r.tokens.len, g_res[0].tokens.len);
+                    if (r.tokens.len != g_res[0].tokens.len) {
+                        any_diff = true;
+                    } else {
+                        for (0..min_l) |ti| {
+                            if (r.tokens[ti] != g_res[0].tokens[ti]) {
+                                any_diff = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!any_diff or !any_nonzero_lp) {
+                std.debug.print("GUARD e2e_div_fail: any_diff={} any_nonzero_lp={}\n", .{ any_diff, any_nonzero_lp });
+                e2e_ok = false;
+            }
+        }
+
+        const m = try eng.hip_ctx.memGetInfo();
+        peak_vram_gib = @max(peak_vram_gib, bytesToGib(m.total - m.free));
+    }
+
+    // 2c) Timed `forward_only` (real `/api/v1/forward`, DPO eval, KL computation path) + ELM `forwardBackward` + `optimStep`
+    var fwd_only_loss: f64 = 0.0;
+    {
+        const n_fo: usize = if (opts.trials >= 2) 2 else 1;
+        var fo_sum: f64 = 0.0;
+        for (0..n_fo) |_| {
+            const tfo0 = nowMs();
+            var fo = try eng.forwardBackwardEx(prompt, targets, null, .cross_entropy, null, &sp_elm, null, true);
+            fo_sum += nowMs() - tfo0;
+            defer fo.deinit();
+            if (!std.math.isFinite(fo.loss) or fo.grad_norm != 0.0) e2e_ok = false;
+            fwd_only_loss = fo.loss;
+        }
+        e2e_fwd_only_ms = fo_sum / @as(f64, @floatFromInt(n_fo));
+        const m = try eng.hip_ctx.memGetInfo();
+        peak_vram_gib = @max(peak_vram_gib, bytesToGib(m.total - m.free));
+    }
 
     if (opts.train_steps > 0) {
         var fb_sum: f64 = 0.0;
@@ -466,7 +733,13 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
             defer fb.deinit();
 
             if (!std.math.isFinite(fb.loss) or fb.grad_norm <= 0.0) train_ok = false;
-            if (step == 0) loss_start = fb.loss;
+            if (step == 0) {
+                loss_start = fb.loss;
+                if (@abs(fwd_only_loss - loss_start) > 2e-2) {
+                    std.debug.print("GUARD e2e_fo_fail: fo={d:.5} fb={d:.5}\n", .{ fwd_only_loss, loss_start });
+                    e2e_ok = false;
+                }
+            }
             loss_end = fb.loss;
 
             const to0 = nowMs();
@@ -479,6 +752,8 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
         fwdbwd_ms = fb_sum / @as(f64, @floatFromInt(opts.train_steps));
         optim_ms = opt_sum / @as(f64, @floatFromInt(opts.train_steps));
     }
+
+    const e2e_rl_step_ms = e2e_grpo_ms + e2e_fwd_only_ms + fwdbwd_ms + optim_ms;
 
     const prefill_ms = medianOf(prefill_arr[0..opts.trials]);
     const decode_base_ms = medianOf(decode_base_arr[0..opts.trials]);
@@ -501,11 +776,18 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
         .decode_sp_tok_per_s = 1000.0 / decode_sp_ms,
         .fwdbwd_ms = fwdbwd_ms,
         .optim_ms = optim_ms,
+        .e2e_grpo_ms = e2e_grpo_ms,
+        .e2e_fwd_only_ms = e2e_fwd_only_ms,
+        .e2e_rl_step_ms = e2e_rl_step_ms,
+        .canary_paris_lp = canary_paris_lp,
+        .decode_prefill_max_diff = decode_prefill_max_diff,
         .loss_start = loss_start,
         .loss_end = loss_end,
         .deterministic_ok = deterministic_ok,
         .finite_ok = finite_ok,
         .train_ok = train_ok,
+        .e2e_ok = e2e_ok,
+        .canary_ok = canary_ok,
         .greedy_tokens = greedy_tokens,
         .greedy_len = greedy_len,
         .greedy_logprobs = greedy_logprobs,
@@ -525,7 +807,7 @@ pub fn main(init: std.process.Init) !void {
     const peak_rss_mib = getPeakRssMib();
 
     const vram_pass = eb.peak_vram_gib < 22.5;
-    const overall_pass = dk.sanity_ok and eb.finite_ok and eb.deterministic_ok and eb.train_ok and vram_pass;
+    const overall_pass = dk.sanity_ok and eb.finite_ok and eb.deterministic_ok and eb.train_ok and eb.e2e_ok and eb.canary_ok and vram_pass;
 
     // Format greedy_tokens & greedy_logprobs arrays cleanly
     var tok_buf: [512]u8 = undefined;
@@ -581,8 +863,11 @@ pub fn main(init: std.process.Init) !void {
             "\"decode_base_ms_per_tok\":{d:.3},\"decode_base_tok_per_s\":{d:.2}," ++
             "\"decode_loopcd_ms_per_tok\":{d:.3},\"decode_loopcd_tok_per_s\":{d:.2}," ++
             "\"decode_sp_ms_per_tok\":{d:.3},\"decode_sp_tok_per_s\":{d:.2}," ++
-            "\"fwdbwd_ms\":{d:.3},\"optim_ms\":{d:.3},\"loss_start\":{d:.5},\"loss_end\":{d:.5}," ++
-            "\"deterministic_ok\":{s},\"finite_ok\":{s},\"train_ok\":{s},\"vram_pass\":{s}," ++
+            "\"fwdbwd_ms\":{d:.3},\"optim_ms\":{d:.3}," ++
+            "\"e2e_grpo_ms\":{d:.3},\"e2e_fwd_only_ms\":{d:.3},\"e2e_rl_step_ms\":{d:.3}," ++
+            "\"canary_paris_lp\":{d:.5},\"decode_prefill_max_diff\":{d:.5}," ++
+            "\"loss_start\":{d:.5},\"loss_end\":{d:.5}," ++
+            "\"deterministic_ok\":{s},\"finite_ok\":{s},\"train_ok\":{s},\"e2e_ok\":{s},\"canary_ok\":{s},\"vram_pass\":{s}," ++
             "\"greedy_tokens\":[{s}],\"greedy_logprobs\":[{s}]" ++
             "}}\n",
         .{
@@ -596,11 +881,18 @@ pub fn main(init: std.process.Init) !void {
             eb.decode_sp_tok_per_s,
             eb.fwdbwd_ms,
             eb.optim_ms,
+            eb.e2e_grpo_ms,
+            eb.e2e_fwd_only_ms,
+            eb.e2e_rl_step_ms,
+            eb.canary_paris_lp,
+            eb.decode_prefill_max_diff,
             eb.loss_start,
             eb.loss_end,
             if (eb.deterministic_ok) "true" else "false",
             if (eb.finite_ok) "true" else "false",
             if (eb.train_ok) "true" else "false",
+            if (eb.e2e_ok) "true" else "false",
+            if (eb.canary_ok) "true" else "false",
             if (vram_pass) "true" else "false",
             tok_buf[0..tok_pos],
             lp_buf[0..lp_pos],

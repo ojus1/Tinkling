@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("tinker_types.zig");
+const tok_mod = @import("tokenizer.zig");
 
 /// Pluggable execution backend driven exclusively from the Scheduler's single
 /// dedicated GPU worker thread (never concurrently from multiple threads).
@@ -214,6 +215,8 @@ pub const SchedulerConfig = struct {
     synthetic_test: bool = false,
     enable_igpu: bool = false,
     retry_after_ms: u32 = 200,
+    tokenizer: ?*const tok_mod.Tokenizer = null,
+    default_model_name: []const u8 = "thinkingmachines/TML-d24-varloop-research",
 };
 
 /// Thread-safe FIFO GPU job scheduler + Future & session registry.
@@ -914,7 +917,7 @@ pub const Scheduler = struct {
         self.done_cond.broadcast(self.io);
     }
 
-    fn lookupModelSpec(self: *Scheduler, model_id: []const u8) ?types.SoftPromptSpec {
+    pub fn lookupModelSpec(self: *Scheduler, model_id: []const u8) ?types.SoftPromptSpec {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const m = self.models.get(model_id) orelse return null;

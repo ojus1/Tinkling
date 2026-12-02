@@ -76,18 +76,21 @@ if float(d["decode_base_tok_per_s"]) > max_sane_decode or float(d["decode_base_m
     print(f"TIMING SANITY GUARD FAILED: bogus decode_tok_s={d['decode_base_tok_per_s']} (likely first-call prefill stall inflating pf_ms)", file=sys.stderr)
     sys.exit(1)
 
-# Round-7 Baseline anchors (RX 7900 XTX post-Round-6 merged baseline -> combined_score = 100.0)
-BASE_TRAIN_TOK_S = 1797.0
-BASE_DECODE_TOK_S = 83.19 if d["mode"] == "real_checkpoint" else 2110.0
-BASE_DK_48PASS_MS = 3.10
+# Round-8 Baseline anchors (RX 7900 XTX joint E2E RL/SFT + Unit baseline -> combined_score = 100.0)
+BASE_E2E_MS = 4460.0 if d["mode"] == "real_checkpoint" else 220.0
+BASE_TRAIN_TOK_S = 1823.0
+BASE_DECODE_TOK_S = 81.00 if d["mode"] == "real_checkpoint" else 2110.0
+BASE_DK_48PASS_MS = 3.12
 
+e2e_rl_ms = max(float(d.get("e2e_rl_step_ms", BASE_E2E_MS)), 1.0)
+r_e2e = max(BASE_E2E_MS / e2e_rl_ms, 1e-6)
 r_train = max(float(t["p3_tok_per_s"]) / BASE_TRAIN_TOK_S, 1e-6)
 r_decode = max(float(d["decode_base_tok_per_s"]) / BASE_DECODE_TOK_S, 1e-6)
 r_dk = max(BASE_DK_48PASS_MS / max(float(d["dk_proj_48pass_ms"]), 1e-6), 1e-6)
 
-# Geometric-mean composite score (higher is better; 100.0 = Round-7 baseline)
-# Balanced so both Training (45%) and Decode (45%) carry strong leverage while 64K DecAttn (10%) prevents regression.
-combined_score = 100.0 * (r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)
+# Geometric-mean composite score (higher is better; 100.0 = Round-8 baseline)
+# Balances real E2E GRPO+SFT RL step (35%), 12K training kernels (30%), single-stream real decode (25%), and 64K DecAttn (10%).
+combined_score = 100.0 * (r_e2e ** 0.35) * (r_train ** 0.30) * (r_decode ** 0.25) * (r_dk ** 0.10)
 
 # RX 7900 XTX Roofline Diagnostics (960 GB/s GDDR6, ~122 TFLOP/s BF16 WMMA)
 # Exact active weights read per T=1 token across 48 visits on TML-d24-varloop-research:
@@ -115,11 +118,15 @@ print(f"  Train P=3 ({p3_s:.2f}s, {t['p3_tok_per_s']:.1f} tok/s) top breakdown:"
 for name, sec in sorted(parts, key=lambda x: -x[1]):
     print(f"    - {name:25s}: {sec:6.2f}s ({100.0*sec/max(p3_s,1e-6):4.1f}%)")
 print(f"  Real ckpt: load={d['ckpt_load_ms']:.0f}ms | prefill={d['prefill_tok_per_s']:.1f} tok/s | decode={d['decode_base_tok_per_s']:.2f} tok/s | ELM fwdbwd={d['fwdbwd_ms']:.1f}ms (loss {d['loss_start']:.3f}->{d['loss_end']:.3f})")
+print(f"  E2E RL Step: {e2e_rl_ms:.1f}ms (GRPO G=4={d.get('e2e_grpo_ms', 0):.1f}ms | FwdOnly={d.get('e2e_fwd_only_ms', 0):.1f}ms | ELM FwdBwd={d['fwdbwd_ms']:.1f}ms) | Canary Paris lp={d.get('canary_paris_lp', 0):.3f}, T=1-vs-PF max_diff={d.get('decode_prefill_max_diff', 0):.4f}")
 print(f"  Resources: peak_vram={peak_vram:.3f} GiB (<22.5) | arena_hwm={t['arena_hwm_mib']:.1f} MiB | pcie_overlap={t['pcie_overlap_ratio']*100:.1f}%")
 
 # Structured METRIC lines parsed by pi-autoresearch
 metrics = [
     ("combined_score", round(combined_score, 4)),
+    ("e2e_rl_step_ms", round(e2e_rl_ms, 2)),
+    ("e2e_grpo_ms", round(float(d.get("e2e_grpo_ms", 0.0)), 2)),
+    ("e2e_fwd_only_ms", round(float(d.get("e2e_fwd_only_ms", 0.0)), 2)),
     ("decode_tok_s", round(float(d["decode_base_tok_per_s"]), 3)),
     ("decode_ms_tok", round(float(d["decode_base_ms_per_tok"]), 3)),
     ("prefill_tok_s", round(float(d["prefill_tok_per_s"]), 2)),

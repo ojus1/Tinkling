@@ -4,6 +4,7 @@ const http = std.http;
 const types = @import("tinker_types.zig");
 const sched_mod = @import("scheduler.zig");
 const Scheduler = sched_mod.Scheduler;
+const chat_api = @import("chat_api.zig");
 
 pub const RouteResponse = struct {
     status: http.Status = .ok,
@@ -56,6 +57,9 @@ pub fn dispatch(
         if (std.mem.eql(u8, path, "/api/v1/healthz") or std.mem.eql(u8, path, "/healthz")) {
             return jsonOk(allocator, types.HealthResponse{});
         }
+        if (std.mem.eql(u8, path, "/v1/models")) {
+            return chat_api.handleOpenAiModels(allocator, scheduler);
+        }
         if (std.mem.eql(u8, path, "/api/v1/get_server_capabilities")) {
             const models = [_]types.SupportedModel{
                 .{
@@ -103,6 +107,12 @@ pub fn dispatch(
     // POST endpoints
     // -----------------------------------------------------------------------
     if (method == .POST) {
+        if (std.mem.eql(u8, path, "/v1/chat/completions")) {
+            return chat_api.handleOpenAiChatCompletions(allocator, scheduler, body);
+        }
+        if (std.mem.eql(u8, path, "/v1/messages")) {
+            return chat_api.handleAnthropicMessages(allocator, scheduler, body);
+        }
         if (std.mem.eql(u8, path, "/api/v1/client/config")) {
             return jsonOk(allocator, types.ClientConfigResponse{});
         }

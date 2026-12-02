@@ -2,6 +2,7 @@ pub const config = @import("config.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const soft_prompt = @import("soft_prompt.zig");
 pub const kv_cache = @import("kv_cache.zig");
+pub const grammar = @import("grammar.zig");
 pub const inkling2 = @import("inkling2.zig");
 
 pub const ModelConfig = config.ModelConfig;
@@ -11,6 +12,9 @@ pub const LoopCDConfig = config.LoopCDConfig;
 pub const LoopCDMode = config.LoopCDMode;
 pub const SoftPromptState = soft_prompt.SoftPromptState;
 pub const HybridKvCache = kv_cache.HybridKvCache;
+pub const GrammarMatcher = grammar.GrammarMatcher;
+pub const GrammarSpec = grammar.GrammarSpec;
+pub const VocabView = grammar.VocabView;
 pub const Inkling2Engine = inkling2.Inkling2Engine;
 pub const SamplingParams = inkling2.SamplingParams;
 pub const SampleResult = inkling2.SampleResult;

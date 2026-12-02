@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("decode-fuse-r7" "moe-train-r7" "fa2-bwd-r7")
+LANES=("e2e-grpo-r8" "moe-ragged-r8" "fa2-loop-r8")
 
 lane_files() {
   case "$1" in
-    decode-fuse-r7) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
-    moe-train-r7)   echo "kernels/moe_quant.hip src/rocm/hipblaslt.zig kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
-    fa2-bwd-r7)     echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip" ;;
+    e2e-grpo-r8)   echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig src/main.zig" ;;
+    moe-ragged-r8) echo "kernels/moe_quant.hip src/rocm/hipblaslt.zig kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
+    fa2-loop-r8)   echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    decode-fuse-r7) echo "real" ;;
-    moe-train-r7)   echo "real" ;;
-    fa2-bwd-r7)     echo "real" ;;
+    e2e-grpo-r8)   echo "real" ;;
+    moe-ragged-r8) echo "real" ;;
+    fa2-loop-r8)   echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    decode-fuse-r7)
-      echo "STRUCTURAL KERNEL FUSION FOR REAL T=1 DECODE (currently 83.2 tok/s = 12.0 ms/tok; micro-tweaking single GEMVs hit a wall in R6 -> go STRUCTURAL!). Inside the captured HIP Graph, each of 48 layers runs ~14 serial kernels = ~670 pipeline-drain barriers (~2.5-3.0 ms/tok of pure bubbles!). Slash kernel count per layer: (1) fuse sconv_static_res_t1 + block_attn_res_t1 + rmsnorm_f32_to_bf16_t1 (or gemv_gated_wo_t1 + sconv_static_res_t1); (2) fuse moe_router_gemv_t1 + moe_router_topk_t1 into ONE kernel; (3) upgrade flash_attn_decode_graph_t1 from 24 blocks -> GQA=3 grouped multi-warp/Split-K; (4) fuse msg_gate_mix_t1 + rmsnorm_f32_to_bf16_t1. Target: 83.2 -> 95-110+ tok/s!"
+    e2e-grpo-r8)
+      echo "SKYRL-TX E2E GRPO/RL ROLLOUT + STOCHASTIC GRAPH ENGINE (35% e2e_rl_step_ms + 25% decode_tok_s!). Right now sampleGroup(G=4, T=0.8, 16 tokens) is MASSIVELY bottlenecked because: (1) temperature > 0 falls OFF HIP Graph and copies 804 KB of FP32 logits D2H + CPU-scans 201,024 floats every token! Implement exact GPU-side stochastic sampling (e.g. Gumbel-Max or CDF with deterministic per-step seed + FP64-accumulated LSE for exact log_softmax(z/T) logprob) inside the HIP Graph (passing pos + seed + inv_temp in decode_graph_io_gpu)! (2) sampleGroup() currently runs 4 separate 128-token prefills AND reads 5.38 GB weights 4x per decode token! Implement shared-prefix prefill (prefill prompt ONCE, clone/snapshot KV+SConv state to G slots, or batched B=4 decode reading weights ONCE per step!). MUST pass ALL e2e_ok guards: greedy sampleGroup(T=0) matches sample(T=0) tokens+logprobs, G=4 stochastic rollouts are diverse, finite, deterministic for same seed, and peak VRAM < 22.5 GiB! Also keep T=1 greedy decode fast or faster!"
       ;;
-    moe-train-r7)
-      echo "STRUCTURAL OPTIMIZATION FOR #1 TRAINING BOTTLENECK (48x MoE-128 Chunk-16 = 3.46-3.53s = 50.7% of 12K train! AND 15.5s of 64K!) + T=1 MoE DECODE! (1) Vectorize moe_scatter_add_bwd_kernel (currently scalar 1-elem/iter!) with u32x4 8x-BF16 loads/stores, fuse moe_chunk_build_map (3 launches -> 1 single-block/multi-block kernel), and optimize moe_gather_bwd_add / moe_scatter_add_fwd; (2) test HIPBLAS_COMPUTE_32F_FAST_16BF or expanded autotune (e.g. checking if any MoE backward GEMMs are skipped) in src/rocm/hipblaslt.zig (MUST pass all 7/7 FP64 guards!); (3) fuse gate+up 2-row/warp sharing s_x/o_scale with LDS E2M1 LUT in moe_decode_w13_swiglu_t1 (keeping exact OCP [1,32] MXFP8 scales!)."
+    moe-ragged-r8)
+      echo "SKYRL-TX RAGGED/GROUPED MoE + #1 TRAINING & REAL-MODEL BOTTLENECK (48x MoE-128 = 51% of 12K train AND huge share of real e2e_fwd_only_ms + real_fwdbwd_ms!). Attack BOTH real T=128 forward/backward AND 12K training: (1) For small-T (T<=256, i.e. prefill, e2e_fwd_only_ms, real_fwdbwd_ms), 128*8/128 = ~8 tokens/expert! Currently we dequantize ALL 128 experts + do 8 hipStreamSynchronize D2H stalls + launch 128 tiny hipBLASLt GEMMs per layer (384 host syncs / 6144 tiny GEMMs per forward!). Build a GPU-driven small-batch direct NVFP4/MXFP8 MoE kernel (zero host sync, reads only active experts!) OR eliminate per-chunk hipStreamSynchronize across all T by copying all 129 expert offsets once per layer (or GPU-side grouped GEMM)! (2) Optimize 12K MoE kernels (moe_scatter_add_bwd, moe_gather_bwd_add, moe_chunk_build_map, moe_dequant, T=1 MoE decode). MUST pass all 7/7 FP64 guards-oracle checks!"
       ;;
-    fa2-bwd-r7)
-      echo "Build on Round 6's confirmed 1cf440a win (-78ms/layer = -4.5% on 64K global_bwd, 47.75s -> 47.20s!). Global FA2 bwd (1662ms @ 64K) is still 3.25x slower than fwd (512ms), and SWA+Global FA2 is 23.7% of 12K. Attack kernels/flash_attn_inkling.hip (WITHOUT regressing SWA like unioned-LDS did!): (1) fast exp2f (LOG2E * score) softmax recomputation in bwd_dkdv & bwd_dq; (2) register-cached LSE/D and instruction-level pipelining in bwd_dkdv & bwd_dq; (3) optimize block_attn_res_fwd/bwd in kernels/loop_res.hip."
+    fa2-loop-r8)
+      echo "FLASHATTENTION-2 (12K/64K + T=128 REAL E2E) + BLOCK ATTNRES / MESSAGEGATE + 64K DECODING! Attack (1) Global & SWA FA2 backward in kernels/flash_attn_inkling.hip (fast exp2f LOG2E softmax recompute, register-cached LSE/D, ILP pipelining — DO NOT use unioned LDS which regressed SWA!); (2) Small-T (T=128) FA2 fwd/bwd & BlockAttnRes/MessageGate in kernels/loop_res.hip to speed up real e2e_fwd_only_ms, real_fwdbwd_ms, and prefill_tok_s (avoid low CU occupancy on T=128!); (3) 64K decode attention (dk_64k_48pass_ms) Split-K / GQA-3 sharing. MUST pass all 7/7 FP64 guards-oracle checks!"
       ;;
   esac
 }

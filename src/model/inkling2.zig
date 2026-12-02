@@ -8,6 +8,7 @@ const config = @import("config.zig");
 const safetensors = @import("safetensors.zig");
 const soft_prompt_mod = @import("soft_prompt.zig");
 const kv_cache_mod = @import("kv_cache.zig");
+const grammar_mod = @import("grammar.zig");
 
 pub const ModelConfig = config.ModelConfig;
 pub const SoftPromptConfig = config.SoftPromptConfig;
@@ -1597,12 +1598,15 @@ pub const SamplingParams = struct {
     top_k: u32 = 0,
     seed: u64 = 42,
     stop_token_id: ?u32 = null,
+    extra_stop_tokens: []const u32 = &.{},
     /// Optional per-request pass override (validated against `is_varloop`).
     num_passes: ?u32 = null,
     /// Optional per-request shared KV override (validated against `is_varloop`).
     loop_share_cache: ?bool = null,
     /// Optional LoopCD configuration.
     loopcd: LoopCDConfig = .{},
+    /// Optional incremental grammar / JSON-schema / regex constrained decoder.
+    grammar: ?*grammar_mod.GrammarMatcher = null,
 };
 
 pub const SampleResult = struct {
@@ -4203,6 +4207,7 @@ pub const Inkling2Engine = struct {
         const V: usize = self.cfg.unpadded_vocab_size;
         const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
         const use_gpu_greedy = (prefill_len > 0) and (params.temperature <= 1e-6) and
+            (params.grammar == null) and
             !(params.loopcd.enabled and params.loopcd.mode == .logits) and
             (self.cfg.hidden_size <= 4096);
 
@@ -4242,14 +4247,31 @@ pub const Inkling2Engine = struct {
         // Autoregressive decode loop
         var gen: u32 = 0;
         while (gen < params.max_tokens) : (gen += 1) {
+            if (!use_gpu_greedy) {
+                if (params.grammar) |gm| {
+                    gm.maskLogits(logits_expert);
+                }
+            }
             const pick = if (use_gpu_greedy) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
             try out_tokens.append(self.allocator, pick.token);
             try out_logprobs.append(self.allocator, pick.logprob);
+
+            if (params.grammar) |gm| {
+                gm.advance(pick.token);
+            }
 
             if (pick.token == self.cfg.eos_token_id) break;
             if (params.stop_token_id) |st| {
                 if (pick.token == st) break;
             }
+            var hit_extra_stop = false;
+            for (params.extra_stop_tokens) |est| {
+                if (pick.token == est) {
+                    hit_extra_stop = true;
+                    break;
+                }
+            }
+            if (hit_extra_stop) break;
             if (gen + 1 >= params.max_tokens) break;
 
             const single = [_]u32{pick.token};
@@ -4276,6 +4298,32 @@ pub const Inkling2Engine = struct {
             .loop_share_cache = share_kv,
             .loopcd_applied = loopcd_applied,
         };
+    }
+
+    /// Sample a group of `num_samples` completions from a shared prompt (e.g., GRPO/RL rollouts).
+    /// Sequence `i` uses deterministic seed `params.seed +% @as(u64, @intCast(i)) *% 1009`.
+    /// Caller owns the returned slice (`self.allocator.free(res)`) and must call `.deinit()` on each element.
+    pub fn sampleGroup(
+        self: *Inkling2Engine,
+        prompt_tokens: []const u32,
+        params: SamplingParams,
+        num_samples: usize,
+        soft_prompt: ?*const SoftPromptState,
+    ) ![]SampleResult {
+        const n = @max(num_samples, 1);
+        const results = try self.allocator.alloc(SampleResult, n);
+        var built: usize = 0;
+        errdefer {
+            for (results[0..built]) |*r| r.deinit();
+            self.allocator.free(results);
+        }
+        for (0..n) |i| {
+            var p = params;
+            p.seed = params.seed +% @as(u64, @intCast(i)) *% 1009;
+            results[i] = try self.sample(prompt_tokens, p, soft_prompt, null);
+            built += 1;
+        }
+        return results;
     }
 
     /// Runs Prelude -> Loop Core (P passes, capturing amateur state if LoopCD enabled) -> Coda -> LM Head

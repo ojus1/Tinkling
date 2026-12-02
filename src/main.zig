@@ -125,6 +125,7 @@ const GpuEngineAdapter = struct {
     allocator: Allocator,
     io: std.Io,
     engine: *model.Inkling2Engine,
+    tokenizer: *const server.tokenizer.Tokenizer,
     opts: CliOptions,
     soft_prompts: std.StringHashMapUnmanaged(model.SoftPromptState) = .empty,
     /// Maps `tinker://...` checkpoint paths to stored memory IDs in `engine.memory_pool`.
@@ -133,11 +134,18 @@ const GpuEngineAdapter = struct {
     next_mem_seq: u64 = 1,
     next_sample_seed: u64 = 0x517cc1b727220a95,
 
-    fn init(allocator: Allocator, io: std.Io, engine: *model.Inkling2Engine, opts: CliOptions) GpuEngineAdapter {
+    fn init(
+        allocator: Allocator,
+        io: std.Io,
+        engine: *model.Inkling2Engine,
+        tokenizer: *const server.tokenizer.Tokenizer,
+        opts: CliOptions,
+    ) GpuEngineAdapter {
         return .{
             .allocator = allocator,
             .io = io,
             .engine = engine,
+            .tokenizer = tokenizer,
             .opts = opts,
         };
     }
@@ -527,26 +535,45 @@ const GpuEngineAdapter = struct {
             break :blk self.next_sample_seed;
         };
         const stop_tok: ?u32 = if (req.stop_tokens.len > 0) self.clampToken(req.stop_tokens[0]) else null;
+        const extra_stops: []const u32 = if (req.stop_tokens.len > 1) req.stop_tokens[1..] else &.{};
 
-        for (0..n_samples) |i| {
-            var res = try self.engine.sample(
-                prompt_toks,
-                .{
-                    .max_tokens = req.max_tokens,
-                    .temperature = req.temperature,
-                    .top_p = req.top_p,
-                    .top_k = if (req.top_k > 0) @intCast(req.top_k) else 0,
-                    .seed = base_seed +% @as(u64, @intCast(i)) *% 1009,
-                    .stop_token_id = stop_tok,
-                    .num_passes = req_passes,
-                    .loop_share_cache = share_cache,
-                    .loopcd = loopcd_cfg,
-                },
-                sp_ptr,
-                null,
-            );
-            defer res.deinit();
+        var gm_opt: ?model.GrammarMatcher = null;
+        defer if (gm_opt) |*gm| gm.deinit();
+        if (req.grammar_kind != .none) {
+            const gm_spec: model.GrammarSpec = switch (req.grammar_kind) {
+                .json_object => .json_object,
+                .json_schema => .{ .json_schema = req.grammar_spec orelse "{}" },
+                .regex => .{ .regex = req.grammar_spec orelse ".*" },
+                .none => unreachable,
+            };
+            const vview = self.tokenizer.vocabView(req.stop_tokens, req.grammar_trigger_token);
+            gm_opt = try model.GrammarMatcher.init(self.allocator, gm_spec, vview);
+        }
 
+        const group_res = try self.engine.sampleGroup(
+            prompt_toks,
+            .{
+                .max_tokens = req.max_tokens,
+                .temperature = req.temperature,
+                .top_p = req.top_p,
+                .top_k = if (req.top_k > 0) @intCast(req.top_k) else 0,
+                .seed = base_seed,
+                .stop_token_id = stop_tok,
+                .extra_stop_tokens = extra_stops,
+                .num_passes = req_passes,
+                .loop_share_cache = share_cache,
+                .loopcd = loopcd_cfg,
+                .grammar = if (gm_opt) |*gm| gm else null,
+            },
+            n_samples,
+            sp_ptr,
+        );
+        defer {
+            for (group_res) |*r| r.deinit();
+            self.engine.allocator.free(group_res);
+        }
+
+        for (group_res, 0..) |res, i| {
             used_loopcd = used_loopcd or res.loopcd_applied;
             active_passes = res.active_passes;
 
@@ -879,7 +906,20 @@ pub fn main(init: std.process.Init) !void {
     }
     defer engine.deinit();
 
-    var adapter = GpuEngineAdapter.init(gpa, io, engine, opts);
+    // Load native Zig ByteLevel BPE tokenizer (`tokenizer.json` from --model-dir, or ASCII fallback in synthetic mode)
+    var tok: server.tokenizer.Tokenizer = undefined;
+    if (!opts.synthetic_test and opts.model_dir != null) {
+        std.log.info("Loading tokenizer.json from '{s}'...", .{opts.model_dir.?});
+        tok = server.tokenizer.Tokenizer.loadFromModelDir(gpa, io, opts.model_dir.?) catch |err| blk: {
+            std.log.warn("Failed loading tokenizer.json ({s}); falling back to synthetic ASCII tokenizer", .{@errorName(err)});
+            break :blk try server.tokenizer.Tokenizer.initSynthetic(gpa, engine.cfg.unpadded_vocab_size);
+        };
+    } else {
+        tok = try server.tokenizer.Tokenizer.initSynthetic(gpa, engine.cfg.unpadded_vocab_size);
+    }
+    defer tok.deinit();
+
+    var adapter = GpuEngineAdapter.init(gpa, io, engine, &tok, opts);
     defer adapter.deinit();
 
     const sched = try sched_mod.Scheduler.init(gpa, io, adapter.backend(), .{
@@ -887,6 +927,7 @@ pub fn main(init: std.process.Init) !void {
         .default_loopcd = opts.loopcd_enabled,
         .synthetic_test = opts.synthetic_test,
         .enable_igpu = opts.enable_igpu,
+        .tokenizer = &tok,
     });
     defer sched.deinit();
 

@@ -430,6 +430,13 @@ pub const LoopCDParams = struct {
     omega_max: f32 = 0.6,
 };
 
+pub const GrammarKind = enum {
+    none,
+    json_object,
+    json_schema,
+    regex,
+};
+
 pub const ParsedSampleRequest = struct {
     sampling_session_id: ?[]u8 = null,
     model_path: ?[]u8 = null,
@@ -448,12 +455,16 @@ pub const ParsedSampleRequest = struct {
     loopcd: LoopCDParams = .{},
     num_passes: u32 = 0, // 0 => model default
     loop_share_cache: ?bool = null,
+    grammar_kind: GrammarKind = .none,
+    grammar_spec: ?[]u8 = null,
+    grammar_trigger_token: ?u32 = null,
 
     pub fn deinit(self: *ParsedSampleRequest, allocator: Allocator) void {
         if (self.sampling_session_id) |s| allocator.free(s);
         if (self.model_path) |s| allocator.free(s);
         if (self.base_model) |s| allocator.free(s);
         if (self.model_id) |s| allocator.free(s);
+        if (self.grammar_spec) |s| allocator.free(s);
         allocator.free(self.prompt_tokens);
         allocator.free(self.stop_tokens);
     }
