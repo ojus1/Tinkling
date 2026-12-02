@@ -16,6 +16,18 @@ const MSG_GATE_BLAS_MIN_D: usize = 512;
 const MSG_GATE_BLAS_MIN_R: usize = 16;
 const MSG_GATE_CHUNK_T: usize = 4096;
 const MSG_GATE_BLAS_WS_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MSG_GATE_SPLITD_MAX_SLOTS: usize = 128;
+const MSG_GATE_SPLITD_SCRATCH_BYTES: usize = MSG_GATE_SPLITD_MAX_SLOTS * 3104 * @sizeOf(f32); // ~1.52 MiB
+
+inline fn selectMsgGateSplitD(n_t: u32) u32 {
+    if (n_t <= 2) return 36;
+    if (n_t <= 4) return 18;
+    if (n_t <= 8) return 12;
+    if (n_t <= 12) return 9;
+    if (n_t <= 18) return 6;
+    if (n_t <= 24) return 4;
+    return 3;
+}
 
 const MsgGateBlasState = struct {
     allocator: std.mem.Allocator,
@@ -217,6 +229,20 @@ pub const MoeLossKernels = struct {
     // loop_res.hip
     fn_block_attn_res_fwd: hipFunction_t,
     fn_block_attn_res_bwd: hipFunction_t,
+    fn_bar_fwd_d2304_s4_q1: hipFunction_t,
+    fn_bar_fwd_d2304_s10_q1: hipFunction_t,
+    fn_bar_fwd_d2304_s10_q3: hipFunction_t,
+    fn_bar_fwd_d2304_s10_q4: hipFunction_t,
+    fn_bar_fwd_d2304_s16_q1: hipFunction_t,
+    fn_bar_fwd_d2304_s16_q3: hipFunction_t,
+    fn_bar_fwd_d2304_s16_q4: hipFunction_t,
+    fn_bar_bwd_d2304_s4_q1: hipFunction_t,
+    fn_bar_bwd_d2304_s10_q1: hipFunction_t,
+    fn_bar_bwd_d2304_s10_q3: hipFunction_t,
+    fn_bar_bwd_d2304_s10_q4: hipFunction_t,
+    fn_bar_bwd_d2304_s16_q1: hipFunction_t,
+    fn_bar_bwd_d2304_s16_q3: hipFunction_t,
+    fn_bar_bwd_d2304_s16_q4: hipFunction_t,
     fn_msg_gate_down_fwd: hipFunction_t,
     fn_msg_gate_mix_fwd: hipFunction_t,
     fn_msg_gate_mix_bwd: hipFunction_t,
@@ -227,7 +253,12 @@ pub const MoeLossKernels = struct {
     fn_msg_gate_norm_bwd_add_bf16: hipFunction_t,
     fn_msg_gate_wmma_r64_fwd: hipFunction_t,
     fn_msg_gate_wmma_r64_bwd: hipFunction_t,
+    fn_msg_gate_wmma_r64_fwd_splitd_p1: hipFunction_t,
+    fn_msg_gate_wmma_r64_fwd_splitd_p2: hipFunction_t,
+    fn_msg_gate_wmma_r64_bwd_splitd_p1: hipFunction_t,
+    fn_msg_gate_wmma_r64_bwd_splitd_p2: hipFunction_t,
     fn_msg_gate_fused_small_t_fwd: hipFunction_t,
+    msg_splitd_scratch: ?*anyopaque,
     msg_blas: *MsgGateBlasState,
 
     // loss_optim.hip
@@ -273,6 +304,9 @@ pub const MoeLossKernels = struct {
         errdefer allocator.destroy(msg_blas);
         msg_blas.* = .{ .allocator = allocator };
 
+        const msg_splitd_scratch: ?*anyopaque = hip.malloc(MSG_GATE_SPLITD_SCRATCH_BYTES) catch null;
+        errdefer if (msg_splitd_scratch) |p| hip.free(p) catch {};
+
         return MoeLossKernels{
             .hip = hip,
             .mod_moe_quant = mod_moe,
@@ -308,6 +342,20 @@ pub const MoeLossKernels = struct {
 
             .fn_block_attn_res_fwd = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd"),
             .fn_block_attn_res_bwd = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd"),
+            .fn_bar_fwd_d2304_s4_q1 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s4_q1"),
+            .fn_bar_fwd_d2304_s10_q1 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s10_q1"),
+            .fn_bar_fwd_d2304_s10_q3 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s10_q3"),
+            .fn_bar_fwd_d2304_s10_q4 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s10_q4"),
+            .fn_bar_fwd_d2304_s16_q1 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s16_q1"),
+            .fn_bar_fwd_d2304_s16_q3 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s16_q3"),
+            .fn_bar_fwd_d2304_s16_q4 = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd_d2304_s16_q4"),
+            .fn_bar_bwd_d2304_s4_q1 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s4_q1"),
+            .fn_bar_bwd_d2304_s10_q1 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s10_q1"),
+            .fn_bar_bwd_d2304_s10_q3 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s10_q3"),
+            .fn_bar_bwd_d2304_s10_q4 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s10_q4"),
+            .fn_bar_bwd_d2304_s16_q1 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s16_q1"),
+            .fn_bar_bwd_d2304_s16_q3 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s16_q3"),
+            .fn_bar_bwd_d2304_s16_q4 = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd_d2304_s16_q4"),
             .fn_msg_gate_down_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_down_fwd"),
             .fn_msg_gate_mix_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_mix_fwd"),
             .fn_msg_gate_mix_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_mix_bwd"),
@@ -318,7 +366,12 @@ pub const MoeLossKernels = struct {
             .fn_msg_gate_norm_bwd_add_bf16 = try hip.moduleGetFunction(mod_loop, "message_gate_norm_bwd_add_bf16"),
             .fn_msg_gate_wmma_r64_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_fwd"),
             .fn_msg_gate_wmma_r64_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_bwd"),
+            .fn_msg_gate_wmma_r64_fwd_splitd_p1 = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_fwd_splitd_p1"),
+            .fn_msg_gate_wmma_r64_fwd_splitd_p2 = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_fwd_splitd_p2"),
+            .fn_msg_gate_wmma_r64_bwd_splitd_p1 = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_bwd_splitd_p1"),
+            .fn_msg_gate_wmma_r64_bwd_splitd_p2 = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_bwd_splitd_p2"),
             .fn_msg_gate_fused_small_t_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_fused_small_t_fwd"),
+            .msg_splitd_scratch = msg_splitd_scratch,
             .msg_blas = msg_blas,
 
             .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
@@ -337,6 +390,7 @@ pub const MoeLossKernels = struct {
     }
 
     pub fn deinit(self: *MoeLossKernels) void {
+        if (self.msg_splitd_scratch) |p| self.hip.free(p) catch {};
         const st = self.msg_blas;
         if (st.scratch_lat) |p| self.hip.free(p) catch {};
         if (st.scratch_main) |p| self.hip.free(p) catch {};
@@ -890,10 +944,30 @@ pub const MoeLossKernels = struct {
         var p_out = out_fp32;
         var t_i: i32 = @intCast(T);
         var nb_i: i32 = @intCast(N_blocks);
-        var q_i: i32 = @intCast(Q);
-        var d_i: i32 = @intCast(D);
         var e_f = eps;
 
+        // Exact-FP32 single-pass register-cached path for D=2304 (576 threads = 1 f32x4/thread)
+        if (D == 2304 and (Q == 1 or Q == 3 or Q == 4) and
+            isAligned16(partial_state_fp32) and isAligned16(queries_fp32) and isAligned16(out_fp32) and
+            (N_blocks == 0 or isAligned16(block_states_fp32)))
+        {
+            const S = N_blocks + 1;
+            const func: hipFunction_t = switch (Q) {
+                1 => if (S <= 4) self.fn_bar_fwd_d2304_s4_q1 else if (S <= 10) self.fn_bar_fwd_d2304_s10_q1 else self.fn_bar_fwd_d2304_s16_q1,
+                3 => if (S <= 10) self.fn_bar_fwd_d2304_s10_q3 else self.fn_bar_fwd_d2304_s16_q3,
+                4 => if (S <= 10) self.fn_bar_fwd_d2304_s10_q4 else self.fn_bar_fwd_d2304_s16_q4,
+                else => unreachable,
+            };
+            var params_fast = [_]?*anyopaque{
+                @ptrCast(&p_blk), @ptrCast(&p_part), @ptrCast(&p_q), @ptrCast(&p_out),
+                @ptrCast(&t_i),   @ptrCast(&nb_i),   @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(func, .{ @intCast(T), 1, 1 }, .{ 576, 1, 1 }, 0, stream, &params_fast);
+            return;
+        }
+
+        var q_i: i32 = @intCast(Q);
+        var d_i: i32 = @intCast(D);
         var params = [_]?*anyopaque{
             @ptrCast(&p_blk), @ptrCast(&p_part), @ptrCast(&p_q), @ptrCast(&p_out),
             @ptrCast(&t_i),   @ptrCast(&nb_i),   @ptrCast(&q_i), @ptrCast(&d_i),
@@ -933,11 +1007,33 @@ pub const MoeLossKernels = struct {
         var p_dq = d_queries_fp32;
         var t_i: i32 = @intCast(T);
         var nb_i: i32 = @intCast(N_blocks);
-        var q_i: i32 = @intCast(Q);
-        var d_i: i32 = @intCast(D);
         var e_f = eps;
         var acc_i: i32 = if (accumulate_block_grad) 1 else 0;
 
+        // Exact-FP32 single-pass register-cached backward for D=2304 (576 threads = 1 f32x4/thread)
+        if (D == 2304 and (Q == 1 or Q == 3 or Q == 4) and
+            isAligned16(partial_state_fp32) and isAligned16(queries_fp32) and
+            isAligned16(d_out_fp32) and isAligned16(d_partial_state_fp32) and
+            (N_blocks == 0 or (isAligned16(block_states_fp32) and isAligned16(d_block_states_fp32))))
+        {
+            const S = N_blocks + 1;
+            const func: hipFunction_t = switch (Q) {
+                1 => if (S <= 4) self.fn_bar_bwd_d2304_s4_q1 else if (S <= 10) self.fn_bar_bwd_d2304_s10_q1 else self.fn_bar_bwd_d2304_s16_q1,
+                3 => if (S <= 10) self.fn_bar_bwd_d2304_s10_q3 else self.fn_bar_bwd_d2304_s16_q3,
+                4 => if (S <= 10) self.fn_bar_bwd_d2304_s10_q4 else self.fn_bar_bwd_d2304_s16_q4,
+                else => unreachable,
+            };
+            var params_fast = [_]?*anyopaque{
+                @ptrCast(&p_blk),  @ptrCast(&p_part),  @ptrCast(&p_q),  @ptrCast(&p_do),
+                @ptrCast(&p_dblk), @ptrCast(&p_dpart), @ptrCast(&p_dq), @ptrCast(&t_i),
+                @ptrCast(&nb_i),   @ptrCast(&e_f),     @ptrCast(&acc_i),
+            };
+            try self.hip.launchKernel(func, .{ @intCast(T), 1, 1 }, .{ 576, 1, 1 }, 0, stream, &params_fast);
+            return;
+        }
+
+        var q_i: i32 = @intCast(Q);
+        var d_i: i32 = @intCast(D);
         var params = [_]?*anyopaque{
             @ptrCast(&p_blk),  @ptrCast(&p_part),  @ptrCast(&p_q),   @ptrCast(&p_do),
             @ptrCast(&p_dblk), @ptrCast(&p_dpart), @ptrCast(&p_dq),  @ptrCast(&t_i),
@@ -1200,6 +1296,42 @@ pub const MoeLossKernels = struct {
         if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
         if (T == 0) return;
 
+        if (T >= 9 and T <= 512 and D == 2304 and R == 64 and self.msg_splitd_scratch != null and
+            isAligned16(h_fp32) and isAligned16(m_fp32) and isAligned16(down_w_bf16) and
+            isAligned16(forget_w_bf16) and isAligned16(gain_w_bf16) and isAligned16(g_lat_fp32) and
+            isAligned16(out_fp32))
+        {
+            const n_t = ceilDiv(T, 16);
+            const split_d = selectMsgGateSplitD(n_t);
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_dw = down_w_bf16;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
+            var p_sc = self.msg_splitd_scratch;
+            var p_sc_c: ?*const anyopaque = self.msg_splitd_scratch;
+            var p_gl = g_lat_fp32;
+            var p_out = out_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var sd_i: i32 = @intCast(split_d);
+            var e_f = eps;
+
+            var params_p1 = [_]?*anyopaque{
+                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_dw), @ptrCast(&p_sc),
+                @ptrCast(&t_i),  @ptrCast(&d_i),  @ptrCast(&sd_i),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_wmma_r64_fwd_splitd_p1, .{ n_t, split_d, 1 }, .{ 128, 1, 1 }, 0, stream, &params_p1);
+
+            var params_p2 = [_]?*anyopaque{
+                @ptrCast(&p_h),   @ptrCast(&p_m),    @ptrCast(&p_fw),  @ptrCast(&p_gw),
+                @ptrCast(&p_sc_c), @ptrCast(&p_gl),  @ptrCast(&p_out), @ptrCast(&t_i),
+                @ptrCast(&d_i),   @ptrCast(&sd_i),   @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_wmma_r64_fwd_splitd_p2, .{ n_t, split_d, 1 }, .{ 128, 1, 1 }, 0, stream, &params_p2);
+            return;
+        }
+
         if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and (D % 64) == 0 and R == 64 and
             isAligned16(h_fp32) and isAligned16(m_fp32) and isAligned16(down_w_bf16) and
             isAligned16(forget_w_bf16) and isAligned16(gain_w_bf16) and isAligned16(g_lat_fp32) and
@@ -1287,6 +1419,48 @@ pub const MoeLossKernels = struct {
     ) Error!void {
         if (R == 0 or R > 128 or D > 4096) return Error.InvalidDimension;
         if (T == 0) return;
+
+        if (T >= 9 and T <= 512 and D == 2304 and R == 64 and self.msg_splitd_scratch != null and
+            isAligned16(h_fp32) and isAligned16(m_fp32) and isAligned16(g_lat_fp32) and
+            isAligned16(down_w_bf16) and isAligned16(forget_w_bf16) and isAligned16(gain_w_bf16) and
+            isAligned16(d_out_fp32) and isAligned16(d_g_lat_scratch_fp32) and
+            isAligned16(d_h_fp32) and isAligned16(d_m_fp32))
+        {
+            const n_t = ceilDiv(T, 16);
+            const split_d = selectMsgGateSplitD(n_t);
+            var p_h = h_fp32;
+            var p_m = m_fp32;
+            var p_gl = g_lat_fp32;
+            var p_dw = down_w_bf16;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
+            var p_do = d_out_fp32;
+            var p_sc = self.msg_splitd_scratch;
+            var p_sc_c: ?*const anyopaque = self.msg_splitd_scratch;
+            var p_dgl = d_g_lat_scratch_fp32;
+            var p_dh = d_h_fp32;
+            var p_dm = d_m_fp32;
+            var t_i: i32 = @intCast(T);
+            var d_i: i32 = @intCast(D);
+            var sd_i: i32 = @intCast(split_d);
+            var e_f = eps;
+
+            var params_p1 = [_]?*anyopaque{
+                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_gl), @ptrCast(&p_dw),
+                @ptrCast(&p_fw), @ptrCast(&p_gw), @ptrCast(&p_do), @ptrCast(&p_sc),
+                @ptrCast(&t_i),  @ptrCast(&d_i),  @ptrCast(&sd_i),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_wmma_r64_bwd_splitd_p1, .{ n_t, split_d, 1 }, .{ 128, 1, 1 }, 0, stream, &params_p1);
+
+            var params_p2 = [_]?*anyopaque{
+                @ptrCast(&p_h),    @ptrCast(&p_m),   @ptrCast(&p_gl),  @ptrCast(&p_dw),
+                @ptrCast(&p_fw),   @ptrCast(&p_gw),  @ptrCast(&p_do),  @ptrCast(&p_sc_c),
+                @ptrCast(&p_dgl),  @ptrCast(&p_dh),  @ptrCast(&p_dm),  @ptrCast(&t_i),
+                @ptrCast(&d_i),    @ptrCast(&sd_i),  @ptrCast(&e_f),
+            };
+            try self.hip.launchKernel(self.fn_msg_gate_wmma_r64_bwd_splitd_p2, .{ n_t, split_d, 1 }, .{ 128, 1, 1 }, 0, stream, &params_p2);
+            return;
+        }
 
         if (T >= MSG_GATE_BLAS_MIN_T and D >= MSG_GATE_BLAS_MIN_D and (D % 64) == 0 and R == 64 and
             isAligned16(h_fp32) and isAligned16(m_fp32) and isAligned16(g_lat_fp32) and
