@@ -179,6 +179,34 @@ __device__ __forceinline__ void accum_drs_u32x4(
     }
 }
 
+__device__ __forceinline__ void accum_drs_pair_dot2(
+    float drs_reg[16],
+    u32 ds_pk,
+    u32x4 ra0,
+    u32x4 ra1,
+    u32x4 rb0,
+    u32x4 rb1
+) {
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 a = ra0[w];
+        u32 b = rb0[w];
+        u32 p_lo = (a & 0xffffu) | (b << 16);
+        u32 p_hi = (a >> 16) | (b & 0xffff0000u);
+        drs_reg[2u * w]      = dot2_f32_bf16(ds_pk, p_lo, drs_reg[2u * w]);
+        drs_reg[2u * w + 1u] = dot2_f32_bf16(ds_pk, p_hi, drs_reg[2u * w + 1u]);
+    }
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 a = ra1[w];
+        u32 b = rb1[w];
+        u32 p_lo = (a & 0xffffu) | (b << 16);
+        u32 p_hi = (a >> 16) | (b & 0xffff0000u);
+        drs_reg[8u + 2u * w]      = dot2_f32_bf16(ds_pk, p_lo, drs_reg[8u + 2u * w]);
+        drs_reg[8u + 2u * w + 1u] = dot2_f32_bf16(ds_pk, p_hi, drs_reg[8u + 2u * w + 1u]);
+    }
+}
+
 __device__ __forceinline__ bf16x16 f32x8_to_bf16x16_interleaved(f32x8 v, u32 half) {
     u32 p0 = ((u32)f32_to_bf16_fast(v[0])) | (((u32)f32_to_bf16_fast(v[1])) << 16);
     u32 p1 = ((u32)f32_to_bf16_fast(v[2])) | (((u32)f32_to_bf16_fast(v[3])) << 16);
@@ -1473,17 +1501,27 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
                 for (u32 ks = 0u; ks < 2u; ++ks) {
                     u32 k_sub_off = ks * 16u;
                     #pragma unroll
-                    for (u32 r = 0u; r < 8u; ++r) {
-                        u32 kj = k_sub_off + half + 2u * r;
-                        u32 dd = dist_base - kj;
-                        u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
-                        u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                        float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
-                        float p_ij = exp2f(sc - lse_log2);
-                        float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
-                        ds_sub[ks][r] = ds_ij;
+                    for (u32 p = 0u; p < 4u; ++p) {
+                        u32 r0 = 2u * p;
+                        u32 r1 = r0 + 1u;
+                        u32 kj0 = k_sub_off + half + 4u * p;
+                        u32 dd0 = dist_base - kj0;
+                        u32 dd1 = dd0 - 2u;
+                        u32x4 rp0_a = *reinterpret_cast<const u32x4*>(&sRP[dd0][0]);
+                        u32x4 rp1_a = *reinterpret_cast<const u32x4*>(&sRP[dd0][8]);
+                        u32x4 rp0_b = *reinterpret_cast<const u32x4*>(&sRP[dd1][0]);
+                        u32x4 rp1_b = *reinterpret_cast<const u32x4*>(&sRP[dd1][8]);
+                        float sc0 = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0_a, rp1_a), FA_LOG2E, s_sub[ks][r0] * scale_log2);
+                        float sc1 = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0_b, rp1_b), FA_LOG2E, s_sub[ks][r1] * scale_log2);
+                        float p0 = exp2f(sc0 - lse_log2);
+                        float p1 = exp2f(sc1 - lse_log2);
+                        float ds0 = p0 * (dp_sub[ks][r0] - D_val);
+                        float ds1 = p1 * (dp_sub[ks][r1] - D_val);
+                        ds_sub[ks][r0] = ds0;
+                        ds_sub[ks][r1] = ds1;
                         if (accum_drs) {
-                            accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
+                            u32 ds_pk = ((u32)f32_to_bf16_fast(ds0)) | (((u32)f32_to_bf16_fast(ds1)) << 16);
+                            accum_drs_pair_dot2(drs_reg, ds_pk, rp0_a, rp1_a, rp0_b, rp1_b);
                         }
                     }
                 }
@@ -2589,7 +2627,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
     __shared__ __attribute__((aligned(16))) u16 sK[FA_BWD_TILE_K][FA_D_PAD];
     __shared__ __attribute__((aligned(16))) u16 sK_T[128][FA_BWD_T_PAD];
     __shared__ __attribute__((aligned(16))) u16 sV[FA_BWD_TILE_K][FA_D_PAD];
-    __shared__ __attribute__((aligned(16))) u16 sRP[FA_BWD_BR + FA_BWD_TILE_K][16];
+    __shared__ __attribute__((aligned(16))) u16 sRP[FA_BWD_BR + FA_BWD_TILE_K][24];
 
     u32 col_grp = tid & 15u;
     u32 row_base = tid >> 4;
@@ -2794,17 +2832,27 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
             for (u32 ks = 0u; ks < 2u; ++ks) {
                 u32 k_sub_off = ks * 16u;
                 #pragma unroll
-                for (u32 r = 0u; r < 8u; ++r) {
-                    u32 kj = k_sub_off + half + 2u * r;
-                    u32 dd = dist_base - kj;
-                    u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
-                    u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                    float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, fmaf(s_sub[ks][r], scale_log2, neg_lse_log2));
-                    float p_ij = exp2f(sc);
-                    float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
-                    s_sub[ks][r] = ds_ij;
+                for (u32 p = 0u; p < 4u; ++p) {
+                    u32 r0 = 2u * p;
+                    u32 r1 = r0 + 1u;
+                    u32 kj0 = k_sub_off + half + 4u * p;
+                    u32 dd0 = dist_base - kj0;
+                    u32 dd1 = dd0 - 2u;
+                    u32x4 rp0_a = *reinterpret_cast<const u32x4*>(&sRP[dd0][0]);
+                    u32x4 rp1_a = *reinterpret_cast<const u32x4*>(&sRP[dd0][8]);
+                    u32x4 rp0_b = *reinterpret_cast<const u32x4*>(&sRP[dd1][0]);
+                    u32x4 rp1_b = *reinterpret_cast<const u32x4*>(&sRP[dd1][8]);
+                    float sc0 = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0_a, rp1_a), FA_LOG2E, fmaf(s_sub[ks][r0], scale_log2, neg_lse_log2));
+                    float sc1 = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0_b, rp1_b), FA_LOG2E, fmaf(s_sub[ks][r1], scale_log2, neg_lse_log2));
+                    float p0 = exp2f(sc0);
+                    float p1 = exp2f(sc1);
+                    float ds0 = p0 * (dp_sub[ks][r0] - D_val);
+                    float ds1 = p1 * (dp_sub[ks][r1] - D_val);
+                    s_sub[ks][r0] = ds0;
+                    s_sub[ks][r1] = ds1;
                     if (accum_drs) {
-                        accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
+                        u32 ds_pk = ((u32)f32_to_bf16_fast(ds0)) | (((u32)f32_to_bf16_fast(ds1)) << 16);
+                        accum_drs_pair_dot2(drs_reg, ds_pk, rp0_a, rp1_a, rp0_b, rp1_b);
                     }
                 }
             }
