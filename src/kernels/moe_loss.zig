@@ -254,12 +254,12 @@ pub const MoeLossKernels = struct {
     ) Error!MoeLossKernels {
         const src_moe = try readKernelFile(allocator, kernel_dir, "moe_quant.hip");
         defer allocator.free(src_moe);
-        const mod_moe = try hiprtc.compileAndLoad(hip, allocator, src_moe, "moe_quant.hip", &.{});
+        const mod_moe = try hiprtc.compileAndLoad(hip, allocator, src_moe, "moe_quant.hip", &.{"-munsafe-fp-atomics"});
         errdefer hip.moduleUnload(mod_moe) catch {};
 
         const src_loop = try readKernelFile(allocator, kernel_dir, "loop_res.hip");
         defer allocator.free(src_loop);
-        const mod_loop = try hiprtc.compileAndLoad(hip, allocator, src_loop, "loop_res.hip", &.{});
+        const mod_loop = try hiprtc.compileAndLoad(hip, allocator, src_loop, "loop_res.hip", &.{"-munsafe-fp-atomics"});
         errdefer hip.moduleUnload(mod_loop) catch {};
 
         const src_loss = try readKernelFile(allocator, kernel_dir, "loss_optim.hip");

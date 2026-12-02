@@ -49,6 +49,10 @@ __device__ __forceinline__ float fast_tanh_f32(float x) {
     return (x < 0.0f) ? -t : t;
 }
 
+__device__ __forceinline__ void fast_atomic_add_f32(float* addr, float val) {
+    __builtin_amdgcn_global_atomic_fadd_f32(addr, val);
+}
+
 __device__ __forceinline__ float warp_reduce_sum_32(float val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         val += __shfl_xor(val, offset, 32);
@@ -394,10 +398,10 @@ extern "C" __global__ void block_attn_res_bwd(
                     dv.w = fmaf(p, dov.w, fmaf(ds, qv.w, dv.w));
                     if (d_queries != nullptr) {
                         float* dq_row = d_queries + (long long)q * D + (i << 2);
-                        atomicAdd(&dq_row[0], ds * vv.x);
-                        atomicAdd(&dq_row[1], ds * vv.y);
-                        atomicAdd(&dq_row[2], ds * vv.z);
-                        atomicAdd(&dq_row[3], ds * vv.w);
+                        fast_atomic_add_f32(&dq_row[0], ds * vv.x);
+                        fast_atomic_add_f32(&dq_row[1], ds * vv.y);
+                        fast_atomic_add_f32(&dq_row[2], ds * vv.z);
+                        fast_atomic_add_f32(&dq_row[3], ds * vv.w);
                     }
                 }
                 reg_v[k]  = vv;
@@ -434,7 +438,7 @@ extern "C" __global__ void block_attn_res_bwd(
                     float q_val  = queries[(long long)q * D + d];
                     dv += sh_probs[q][s] * do_val + sh_dscore[q][s] * q_val;
                     if (d_queries != nullptr) {
-                        atomicAdd(&d_queries[(long long)q * D + d], sh_dscore[q][s] * v);
+                        fast_atomic_add_f32(&d_queries[(long long)q * D + d], sh_dscore[q][s] * v);
                     }
                 }
                 dot_dv_v += dv * v;

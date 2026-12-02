@@ -31,6 +31,18 @@ __device__ __forceinline__ unsigned int pack_bf16x2(float f0, float f1) {
     return (unsigned int)f32_to_bf16(f0) | ((unsigned int)f32_to_bf16(f1) << 16);
 }
 
+// Native RDNA3 (gfx1100) hardware fire-and-forget FP32 global atomic add (eliminates CAS loop)
+__device__ __forceinline__ void fast_atomic_add_f32(float* addr, float val) {
+    __builtin_amdgcn_global_atomic_fadd_f32(addr, val);
+}
+
+// Native RDNA3 (gfx1100) packed BF16x2 -> FP32 dot product accumulate
+__device__ __forceinline__ float dot2_f32_bf16(unsigned int a, unsigned int b, float c) {
+    float out;
+    asm("v_dot2_f32_bf16 %0, %1, %2, %3" : "=v"(out) : "v"(a), "v"(b), "v"(c));
+    return out;
+}
+
 // Fast hardware exp2f-based tanh & sigmoid (< 2e-7 max error, ~4-5x faster than libm on gfx1100)
 __device__ __forceinline__ float fast_tanh_f32(float x) {
     const float ax = fabsf(x);
@@ -678,15 +690,15 @@ extern "C" __global__ void moe_gather_bwd_add_kernel(
         unsigned short b6 = src[tid + 1536];
         unsigned short b7 = src[tid + 1792];
         unsigned short b8 = src[tid + 2048];
-        atomicAdd(&dst[tid],        bf16_to_f32(b0));
-        atomicAdd(&dst[tid + 256],  bf16_to_f32(b1));
-        atomicAdd(&dst[tid + 512],  bf16_to_f32(b2));
-        atomicAdd(&dst[tid + 768],  bf16_to_f32(b3));
-        atomicAdd(&dst[tid + 1024], bf16_to_f32(b4));
-        atomicAdd(&dst[tid + 1280], bf16_to_f32(b5));
-        atomicAdd(&dst[tid + 1536], bf16_to_f32(b6));
-        atomicAdd(&dst[tid + 1792], bf16_to_f32(b7));
-        atomicAdd(&dst[tid + 2048], bf16_to_f32(b8));
+        fast_atomic_add_f32(&dst[tid],        bf16_to_f32(b0));
+        fast_atomic_add_f32(&dst[tid + 256],  bf16_to_f32(b1));
+        fast_atomic_add_f32(&dst[tid + 512],  bf16_to_f32(b2));
+        fast_atomic_add_f32(&dst[tid + 768],  bf16_to_f32(b3));
+        fast_atomic_add_f32(&dst[tid + 1024], bf16_to_f32(b4));
+        fast_atomic_add_f32(&dst[tid + 1280], bf16_to_f32(b5));
+        fast_atomic_add_f32(&dst[tid + 1536], bf16_to_f32(b6));
+        fast_atomic_add_f32(&dst[tid + 1792], bf16_to_f32(b7));
+        fast_atomic_add_f32(&dst[tid + 2048], bf16_to_f32(b8));
         return;
     }
     const int stride = blockDim.x;
@@ -696,13 +708,13 @@ extern "C" __global__ void moe_gather_bwd_add_kernel(
         unsigned short b1 = src[d + stride];
         unsigned short b2 = src[d + 2 * stride];
         unsigned short b3 = src[d + 3 * stride];
-        atomicAdd(&dst[d],              bf16_to_f32(b0));
-        atomicAdd(&dst[d + stride],     bf16_to_f32(b1));
-        atomicAdd(&dst[d + 2 * stride], bf16_to_f32(b2));
-        atomicAdd(&dst[d + 3 * stride], bf16_to_f32(b3));
+        fast_atomic_add_f32(&dst[d],              bf16_to_f32(b0));
+        fast_atomic_add_f32(&dst[d + stride],     bf16_to_f32(b1));
+        fast_atomic_add_f32(&dst[d + 2 * stride], bf16_to_f32(b2));
+        fast_atomic_add_f32(&dst[d + 3 * stride], bf16_to_f32(b3));
     }
     for (; d < D; d += stride) {
-        atomicAdd(&dst[d], bf16_to_f32(src[d]));
+        fast_atomic_add_f32(&dst[d], bf16_to_f32(src[d]));
     }
 }
 
@@ -732,15 +744,15 @@ extern "C" __global__ void moe_scatter_add_fwd_kernel(
         unsigned short b6 = src[tid + 1536];
         unsigned short b7 = src[tid + 1792];
         unsigned short b8 = src[tid + 2048];
-        atomicAdd(&dst[tid],        bf16_to_f32(b0) * w);
-        atomicAdd(&dst[tid + 256],  bf16_to_f32(b1) * w);
-        atomicAdd(&dst[tid + 512],  bf16_to_f32(b2) * w);
-        atomicAdd(&dst[tid + 768],  bf16_to_f32(b3) * w);
-        atomicAdd(&dst[tid + 1024], bf16_to_f32(b4) * w);
-        atomicAdd(&dst[tid + 1280], bf16_to_f32(b5) * w);
-        atomicAdd(&dst[tid + 1536], bf16_to_f32(b6) * w);
-        atomicAdd(&dst[tid + 1792], bf16_to_f32(b7) * w);
-        atomicAdd(&dst[tid + 2048], bf16_to_f32(b8) * w);
+        fast_atomic_add_f32(&dst[tid],        bf16_to_f32(b0) * w);
+        fast_atomic_add_f32(&dst[tid + 256],  bf16_to_f32(b1) * w);
+        fast_atomic_add_f32(&dst[tid + 512],  bf16_to_f32(b2) * w);
+        fast_atomic_add_f32(&dst[tid + 768],  bf16_to_f32(b3) * w);
+        fast_atomic_add_f32(&dst[tid + 1024], bf16_to_f32(b4) * w);
+        fast_atomic_add_f32(&dst[tid + 1280], bf16_to_f32(b5) * w);
+        fast_atomic_add_f32(&dst[tid + 1536], bf16_to_f32(b6) * w);
+        fast_atomic_add_f32(&dst[tid + 1792], bf16_to_f32(b7) * w);
+        fast_atomic_add_f32(&dst[tid + 2048], bf16_to_f32(b8) * w);
         return;
     }
     const int stride = blockDim.x;
@@ -750,13 +762,13 @@ extern "C" __global__ void moe_scatter_add_fwd_kernel(
         unsigned short b1 = src[d + stride];
         unsigned short b2 = src[d + 2 * stride];
         unsigned short b3 = src[d + 3 * stride];
-        atomicAdd(&dst[d],              bf16_to_f32(b0) * w);
-        atomicAdd(&dst[d + stride],     bf16_to_f32(b1) * w);
-        atomicAdd(&dst[d + 2 * stride], bf16_to_f32(b2) * w);
-        atomicAdd(&dst[d + 3 * stride], bf16_to_f32(b3) * w);
+        fast_atomic_add_f32(&dst[d],              bf16_to_f32(b0) * w);
+        fast_atomic_add_f32(&dst[d + stride],     bf16_to_f32(b1) * w);
+        fast_atomic_add_f32(&dst[d + 2 * stride], bf16_to_f32(b2) * w);
+        fast_atomic_add_f32(&dst[d + 3 * stride], bf16_to_f32(b3) * w);
     }
     for (; d < D; d += stride) {
-        atomicAdd(&dst[d], bf16_to_f32(src[d]) * w);
+        fast_atomic_add_f32(&dst[d], bf16_to_f32(src[d]) * w);
     }
 }
 
@@ -797,32 +809,23 @@ extern "C" __global__ void moe_scatter_add_bwd_kernel(
         const u32x4* dout4 = reinterpret_cast<const u32x4*>(row_dout);
         const u32x4* eout4 = reinterpret_cast<const u32x4*>(row_eout);
         u32x4* deout4      = reinterpret_cast<u32x4*>(row_deout);
+        float p0 = 0.0f;
+        float p1 = 0.0f;
         for (int v = threadIdx.x; v < D8; v += blockDim.x) {
             u32x4 gv = dout4[v];
             u32x4 yv = eout4[v];
             u32x4 ov;
-            float g0 = bf16_lo_to_f32(gv[0]), g1 = bf16_hi_to_f32(gv[0]);
-            partial = fmaf(g0, bf16_lo_to_f32(yv[0]), partial);
-            partial = fmaf(g1, bf16_hi_to_f32(yv[0]), partial);
-            ov[0] = pack_bf16x2(g0 * w, g1 * w);
-
-            float g2 = bf16_lo_to_f32(gv[1]), g3 = bf16_hi_to_f32(gv[1]);
-            partial = fmaf(g2, bf16_lo_to_f32(yv[1]), partial);
-            partial = fmaf(g3, bf16_hi_to_f32(yv[1]), partial);
-            ov[1] = pack_bf16x2(g2 * w, g3 * w);
-
-            float g4 = bf16_lo_to_f32(gv[2]), g5 = bf16_hi_to_f32(gv[2]);
-            partial = fmaf(g4, bf16_lo_to_f32(yv[2]), partial);
-            partial = fmaf(g5, bf16_hi_to_f32(yv[2]), partial);
-            ov[2] = pack_bf16x2(g4 * w, g5 * w);
-
-            float g6 = bf16_lo_to_f32(gv[3]), g7 = bf16_hi_to_f32(gv[3]);
-            partial = fmaf(g6, bf16_lo_to_f32(yv[3]), partial);
-            partial = fmaf(g7, bf16_hi_to_f32(yv[3]), partial);
-            ov[3] = pack_bf16x2(g6 * w, g7 * w);
-
+            p0 = dot2_f32_bf16(gv[0], yv[0], p0);
+            p1 = dot2_f32_bf16(gv[1], yv[1], p1);
+            p0 = dot2_f32_bf16(gv[2], yv[2], p0);
+            p1 = dot2_f32_bf16(gv[3], yv[3], p1);
+            ov[0] = pack_bf16x2(bf16_lo_to_f32(gv[0]) * w, bf16_hi_to_f32(gv[0]) * w);
+            ov[1] = pack_bf16x2(bf16_lo_to_f32(gv[1]) * w, bf16_hi_to_f32(gv[1]) * w);
+            ov[2] = pack_bf16x2(bf16_lo_to_f32(gv[2]) * w, bf16_hi_to_f32(gv[2]) * w);
+            ov[3] = pack_bf16x2(bf16_lo_to_f32(gv[3]) * w, bf16_hi_to_f32(gv[3]) * w);
             deout4[v] = ov;
         }
+        partial = p0 + p1;
     } else {
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
             float g = bf16_to_f32(row_dout[d]);
