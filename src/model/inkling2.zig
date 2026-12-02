@@ -1592,6 +1592,12 @@ const DecodeGraphKey = struct {
     loop_share_cache: bool,
 };
 
+const DecodeGraphEntry = struct {
+    exec: rocm.hip.hipGraphExec_t = null,
+    key: ?DecodeGraphKey = null,
+    embed_gpu: ?*anyopaque = null,
+};
+
 /// Full Inkling-2-Mini & TML-d24-varloop-research GPU + Heterogeneous CPU/iGPU Engine.
 pub const Inkling2Engine = struct {
     allocator: std.mem.Allocator,
@@ -1623,12 +1629,14 @@ pub const Inkling2Engine = struct {
     muon_scratch: ?kernels_moe.MuonScratch = null,
     /// Scalar GPU scratch buffer `[1]` float for AdamW grad-norm clipping.
     norm_sq_gpu: ?*anyopaque = null,
-    /// Cached HIP Graph executable for zero-overhead T=1 greedy decode replay.
-    decode_graph_exec: rocm.hip.hipGraphExec_t = null,
-    decode_graph_key: ?DecodeGraphKey = null,
-    decode_graph_embed_gpu: ?*anyopaque = null,
+    /// Cached HIP Graph executables (2-slot cache so base + pinned-prefix graphs don't evict each other).
+    decode_graphs: [2]DecodeGraphEntry = .{ .{}, .{} },
+    decode_graph_next_slot: u8 = 0,
     /// Persistent 256-byte GPU buffer for HIP Graph T=1 decode: offset 0 = u32 pos, offset 16 = [2]u32 out_pair.
     decode_graph_io_gpu: ?*anyopaque = null,
+    /// Reusable internal KV cache for `sample(..., external_kv = null)` (avoids 288 hipMalloc/hipFree per call
+    /// and preserves stable KV GPU pointers so captured HIP Graphs hit 100% across `sample()` calls).
+    cached_kv: ?HybridKvCache = null,
 
     pub fn initSynthetic(
         allocator: std.mem.Allocator,
@@ -1807,8 +1815,9 @@ pub const Inkling2Engine = struct {
 
     pub fn deinit(self: *Inkling2Engine) void {
         self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
-        if (self.decode_graph_exec) |ge| self.hip_ctx.graphExecDestroy(ge) catch {};
+        self.invalidateDecodeGraph();
         if (self.decode_graph_io_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.cached_kv) |*kvc| kvc.deinit();
         if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
         if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.pinned_sample_host) |p| self.hip_ctx.hostFree(p) catch {};
@@ -1861,12 +1870,37 @@ pub const Inkling2Engine = struct {
     }
 
     fn invalidateDecodeGraph(self: *Inkling2Engine) void {
-        if (self.decode_graph_exec) |ge| {
-            self.hip_ctx.graphExecDestroy(ge) catch {};
-            self.decode_graph_exec = null;
+        for (&self.decode_graphs) |*entry| {
+            if (entry.exec) |ge| {
+                self.hip_ctx.graphExecDestroy(ge) catch {};
+            }
+            entry.* = .{};
         }
-        self.decode_graph_key = null;
-        self.decode_graph_embed_gpu = null;
+        self.decode_graph_next_slot = 0;
+    }
+
+    fn findDecodeGraph(self: *const Inkling2Engine, key: DecodeGraphKey) ?DecodeGraphEntry {
+        for (self.decode_graphs) |entry| {
+            if (entry.exec != null and entry.key != null and std.meta.eql(entry.key.?, key)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    fn storeDecodeGraph(self: *Inkling2Engine, key: DecodeGraphKey, exec: rocm.hip.hipGraphExec_t, embed_gpu: *anyopaque) void {
+        for (&self.decode_graphs) |*entry| {
+            if (entry.exec == null) {
+                entry.* = .{ .exec = exec, .key = key, .embed_gpu = embed_gpu };
+                return;
+            }
+        }
+        const slot = self.decode_graph_next_slot & 1;
+        if (self.decode_graphs[slot].exec) |old| {
+            self.hip_ctx.graphExecDestroy(old) catch {};
+        }
+        self.decode_graphs[slot] = .{ .exec = exec, .key = key, .embed_gpu = embed_gpu };
+        self.decode_graph_next_slot ^= 1;
     }
 
     fn computeKvCacheHash(kv_cache: *const HybridKvCache) u64 {
@@ -4073,7 +4107,23 @@ pub const Inkling2Engine = struct {
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| kvc.deinit();
 
-        const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else blk: {
+        const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else if (max_seq <= 1024) blk: {
+            const need_alloc = if (self.cached_kv) |*kvc|
+                !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq)
+            else
+                true;
+            if (need_alloc) {
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                self.invalidateDecodeGraph();
+                if (self.cached_kv) |*old| {
+                    old.deinit();
+                    self.cached_kv = null;
+                }
+                const alloc_max_seq: u32 = @max(max_seq, 512);
+                self.cached_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, alloc_max_seq, passes, share_kv);
+            }
+            break :blk &self.cached_kv.?;
+        } else blk: {
             owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
             break :blk &owned_kv.?;
         };
@@ -4230,10 +4280,10 @@ pub const Inkling2Engine = struct {
             host_pos.* = pos_offset;
 
             // Fast path: HIP Graph replay (1 driver call for all ~650 decode kernels!)
-            if (self.decode_graph_exec != null and self.decode_graph_key != null and std.meta.eql(self.decode_graph_key.?, graph_key)) {
-                try self.hip_ctx.memcpyAsync(self.decode_graph_embed_gpu.?, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+            if (self.findDecodeGraph(graph_key)) |entry| {
+                try self.hip_ctx.memcpyAsync(entry.embed_gpu.?, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
                 try self.hip_ctx.memcpyAsync(pos_gpu, @ptrCast(host_pos), @sizeOf(u32), .HostToDevice, self.compute_stream);
-                try self.hip_ctx.graphLaunch(self.decode_graph_exec, self.compute_stream);
+                try self.hip_ctx.graphLaunch(entry.exec, self.compute_stream);
                 try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair_gpu, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
                 try self.hip_ctx.streamSynchronize(self.compute_stream);
                 greedy_pick_out.?.* = .{
@@ -4243,8 +4293,7 @@ pub const Inkling2Engine = struct {
                 return false;
             }
 
-            // Cache miss: invalidate previous graph and prepare to capture
-            self.invalidateDecodeGraph();
+            // Cache miss: prepare to capture into 2-slot graph cache
             graph_pos_gpu = pos_gpu;
             graph_out_pair_gpu = out_pair_gpu;
             host_pair_graph = host_pair;
@@ -4434,9 +4483,7 @@ pub const Inkling2Engine = struct {
             capturing_graph = false;
             defer self.hip_ctx.graphDestroy(graph) catch {};
             const graph_exec = try self.hip_ctx.graphInstantiate(graph);
-            self.decode_graph_exec = graph_exec;
-            self.decode_graph_key = graph_key;
-            self.decode_graph_embed_gpu = hidden_bf16;
+            self.storeDecodeGraph(graph_key, graph_exec, hidden_bf16);
 
             try self.hip_ctx.graphLaunch(graph_exec, self.compute_stream);
             try self.hip_ctx.memcpyAsync(@ptrCast(host_pair_graph.?), graph_out_pair_gpu.?, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
