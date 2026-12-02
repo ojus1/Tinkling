@@ -238,8 +238,12 @@ const HelperKernels = struct {
     fn_moe_small_batch_build_map: rocm.hip.hipFunction_t,
     fn_moe_small_batch_w13_swiglu: rocm.hip.hipFunction_t,
     fn_moe_small_batch_w2_scatter: rocm.hip.hipFunction_t,
-    // Incremental cached-KV prefill attention (`pos_offset > 0`, `T >= 1`)
+    // Incremental cached-KV prefill / speculative verify attention (`pos_offset > 0`, `T >= 1`)
     fn_flash_attn_prefill_kv_cache: rocm.hip.hipFunction_t,
+    // Fused sequential multi-token (2 <= T <= 8) DSpark verify / short-prefill kernels
+    fn_attn_prep_kv_seq_t: rocm.hip.hipFunction_t,
+    fn_gemv_gated_wo_seq_t: rocm.hip.hipFunction_t,
+    fn_sconv_static_res_seq_t: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -301,6 +305,9 @@ const HelperKernels = struct {
             .fn_moe_small_batch_w13_swiglu = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w13_swiglu"),
             .fn_moe_small_batch_w2_scatter = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_small_batch_w2_scatter"),
             .fn_flash_attn_prefill_kv_cache = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_prefill_kv_cache"),
+            .fn_attn_prep_kv_seq_t = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_seq_t"),
+            .fn_gemv_gated_wo_seq_t = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_gated_wo_seq_t"),
+            .fn_sconv_static_res_seq_t = try hip_ctx.moduleGetFunction(attn_ops_mod, "sconv_static_res_seq_t"),
         };
     }
 
@@ -2081,6 +2088,8 @@ const HelperKernels = struct {
         swa_win: u32,
         pin_len: u32,
         scale: f32,
+        pos_ptr: ?*const anyopaque,
+        sink_is_th: bool,
         stream: rocm.hip.hipStream_t,
     ) !void {
         var p_q = q;
@@ -2101,14 +2110,182 @@ const HelperKernels = struct {
         var a_sw: i32 = @intCast(swa_win);
         var a_pl: i32 = @intCast(pin_len);
         var a_sc: f32 = scale;
+        var p_pos = pos_ptr;
+        var a_sth: i32 = if (sink_is_th) 1 else 0;
         var params = [_]?*anyopaque{
-            @ptrCast(&p_q),  @ptrCast(&p_k),  @ptrCast(&p_v),   @ptrCast(&p_rs),
-            @ptrCast(&p_rp), @ptrCast(&p_sk), @ptrCast(&p_o),   @ptrCast(&a_t),
-            @ptrCast(&a_po), @ptrCast(&a_cap), @ptrCast(&a_hq), @ptrCast(&a_hkv),
-            @ptrCast(&a_d),  @ptrCast(&a_re), @ptrCast(&a_dr),  @ptrCast(&a_sw),
-            @ptrCast(&a_pl), @ptrCast(&a_sc),
+            @ptrCast(&p_q),   @ptrCast(&p_k),  @ptrCast(&p_v),   @ptrCast(&p_rs),
+            @ptrCast(&p_rp),  @ptrCast(&p_sk), @ptrCast(&p_o),   @ptrCast(&a_t),
+            @ptrCast(&a_po),  @ptrCast(&a_cap), @ptrCast(&a_hq), @ptrCast(&a_hkv),
+            @ptrCast(&a_d),   @ptrCast(&a_re), @ptrCast(&a_dr),  @ptrCast(&a_sw),
+            @ptrCast(&a_pl),  @ptrCast(&a_sc), @ptrCast(&p_pos), @ptrCast(&a_sth),
         };
-        try self.hip_ctx.launchKernel(self.fn_flash_attn_prefill_kv_cache, .{ H_q, T, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_flash_attn_prefill_kv_cache, .{ H_q, T, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn attnPrepKvSeqT(
+        self: *const HelperKernels,
+        q_raw: ?*const anyopaque,
+        q_l2_scale: ?*const anyopaque,
+        q_clipped: ?*anyopaque,
+        rel_raw: ?*const anyopaque,
+        rel_l2_scale: ?*const anyopaque,
+        rel_clipped: ?*anyopaque,
+        k_raw: ?*const anyopaque,
+        k_sconv_w: ?*const anyopaque,
+        k_dyn: ?*const anyopaque,
+        k_state: ?*anyopaque,
+        k_trace: ?*anyopaque,
+        k_out: ?*anyopaque,
+        v_raw: ?*const anyopaque,
+        v_sconv_w: ?*const anyopaque,
+        v_dyn: ?*const anyopaque,
+        v_state: ?*anyopaque,
+        v_trace: ?*anyopaque,
+        v_out: ?*anyopaque,
+        T: u32,
+        H_q: u32,
+        H_kv: u32,
+        D_h: u32,
+        d_rel: u32,
+        K_conv: u32,
+        is_local: bool,
+        update_state: bool,
+        direct_kv_write: bool,
+        pos_offset: u32,
+        qk_thresh: f32,
+        rel_thresh: f32,
+        log_alpha: f32,
+        log_n_floor: f32,
+        eps: f32,
+        pos_ptr: ?*const anyopaque,
+        kv_capacity: u32,
+        pinned_prefix_len: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        const total_warps: u32 = 2 * T * H_q + 2 * H_kv;
+        if (T == 0 or total_warps == 0) return;
+        const gx: u32 = (total_warps + 3) / 4;
+        var p_qr = q_raw;
+        var p_qs = q_l2_scale;
+        var p_qc = q_clipped;
+        var p_rr = rel_raw;
+        var p_rs = rel_l2_scale;
+        var p_rc = rel_clipped;
+        var p_kr = k_raw;
+        var p_kw = k_sconv_w;
+        var p_kd = k_dyn;
+        var p_ks = k_state;
+        var p_kt = k_trace;
+        var p_ko = k_out;
+        var p_vr = v_raw;
+        var p_vw = v_sconv_w;
+        var p_vd = v_dyn;
+        var p_vs = v_state;
+        var p_vt = v_trace;
+        var p_vo = v_out;
+        var a_t = T;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_dh = D_h;
+        var a_dr = d_rel;
+        var a_kc = K_conv;
+        var a_loc: u32 = if (is_local) 1 else 0;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var a_dkv: u32 = if (direct_kv_write) 1 else 0;
+        var a_pos = pos_offset;
+        var a_qkt = qk_thresh;
+        var a_rlt = rel_thresh;
+        var a_la = log_alpha;
+        var a_lf = log_n_floor;
+        var a_eps = eps;
+        var p_pos = pos_ptr;
+        var a_cap = kv_capacity;
+        var a_pin = pinned_prefix_len;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_qr),  @ptrCast(&p_qs),  @ptrCast(&p_qc),
+            @ptrCast(&p_rr),  @ptrCast(&p_rs),  @ptrCast(&p_rc),
+            @ptrCast(&p_kr),  @ptrCast(&p_kw),  @ptrCast(&p_kd),  @ptrCast(&p_ks), @ptrCast(&p_kt), @ptrCast(&p_ko),
+            @ptrCast(&p_vr),  @ptrCast(&p_vw),  @ptrCast(&p_vd),  @ptrCast(&p_vs), @ptrCast(&p_vt), @ptrCast(&p_vo),
+            @ptrCast(&a_t),   @ptrCast(&a_hq),  @ptrCast(&a_hkv), @ptrCast(&a_dh), @ptrCast(&a_dr), @ptrCast(&a_kc),
+            @ptrCast(&a_loc), @ptrCast(&a_upd), @ptrCast(&a_dkv), @ptrCast(&a_pos),
+            @ptrCast(&a_qkt), @ptrCast(&a_rlt), @ptrCast(&a_la),  @ptrCast(&a_lf), @ptrCast(&a_eps),
+            @ptrCast(&p_pos), @ptrCast(&a_cap), @ptrCast(&a_pin),
+        };
+        try self.hip_ctx.launchKernel(self.fn_attn_prep_kv_seq_t, .{ gx, 1, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn gemvGatedWoSeqT(
+        self: *const HelperKernels,
+        T: u32,
+        attn_out: ?*const anyopaque,
+        gate_pre: ?*const anyopaque,
+        wo: ?*const anyopaque,
+        sconv_w: ?*const anyopaque,
+        state_io: ?*anyopaque,
+        trace_out: ?*anyopaque,
+        res_in: ?*const anyopaque,
+        res_out: ?*anyopaque,
+        D: u32,
+        K: u32,
+        K_conv: u32,
+        update_state: bool,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (T == 0 or D == 0) return;
+        var p_a = attn_out;
+        var p_g = gate_pre;
+        var p_w = wo;
+        var p_sw = sconv_w;
+        var p_st = state_io;
+        var p_tr = trace_out;
+        var p_ri = res_in;
+        var p_ro = res_out;
+        var a_t = T;
+        var a_d = D;
+        var a_k = K;
+        var a_kc = K_conv;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_a),  @ptrCast(&p_g),  @ptrCast(&p_w),  @ptrCast(&p_sw),
+            @ptrCast(&p_st), @ptrCast(&p_tr), @ptrCast(&p_ri), @ptrCast(&p_ro),
+            @ptrCast(&a_t),  @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kc), @ptrCast(&a_upd),
+        };
+        const gx: u32 = (D + 7) / 8;
+        const smem: u32 = T * K * @sizeOf(u16);
+        try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_seq_t, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+    }
+
+    fn sconvStaticResSeqT(
+        self: *const HelperKernels,
+        T: u32,
+        x: ?*const anyopaque,
+        w_bf16: ?*const anyopaque,
+        state_io: ?*anyopaque,
+        trace_out: ?*anyopaque,
+        res_in: ?*const anyopaque,
+        res_out: ?*anyopaque,
+        C: u32,
+        K: u32,
+        update_state: bool,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (T == 0 or C == 0) return;
+        var p_x = x;
+        var p_w = w_bf16;
+        var p_s = state_io;
+        var p_tr = trace_out;
+        var p_ri = res_in;
+        var p_ro = res_out;
+        var a_t = T;
+        var a_c = C;
+        var a_k = K;
+        var a_upd: u32 = if (update_state) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_x),  @ptrCast(&p_w),  @ptrCast(&p_s),  @ptrCast(&p_tr),
+            @ptrCast(&p_ri), @ptrCast(&p_ro), @ptrCast(&a_t),  @ptrCast(&a_c),
+            @ptrCast(&a_k),  @ptrCast(&a_upd),
+        };
+        try self.hip_ctx.launchKernel(self.fn_sconv_static_res_seq_t, .{ grid1d(C), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 };
 
@@ -2658,6 +2835,25 @@ const BatchDecodeGraphEntry = struct {
     embed_gpu: ?*anyopaque = null,
 };
 
+const VerifyGraphKey = struct {
+    kv_hash: u64,
+    arena_base: usize,
+    taps_gpu: usize,
+    trace_blob_gpu: usize,
+    verify_t: u32,
+    passes: u32,
+    pinned_prefix_len: u32,
+    kv_max_seq_len: u32,
+    loop_share_cache: bool,
+    record_sconv_trace: bool,
+};
+
+const VerifyGraphEntry = struct {
+    exec: rocm.hip.hipGraphExec_t = null,
+    key: ?VerifyGraphKey = null,
+    embed_gpu: ?*anyopaque = null,
+};
+
 /// Full Inkling-2-Mini & TML-d24-varloop-research GPU + Heterogeneous CPU/iGPU Engine.
 pub const Inkling2Engine = struct {
     allocator: std.mem.Allocator,
@@ -2695,9 +2891,13 @@ pub const Inkling2Engine = struct {
     /// Cached HIP Graph executables for batched B <= 4 shared-prefix GRPO decode.
     batch_decode_graphs: [2]BatchDecodeGraphEntry = .{ .{}, .{} },
     batch_decode_graph_next_slot: u8 = 0,
-    /// Persistent 256-byte GPU buffer for HIP Graph T=1 & batched decode:
+    /// Cached HIP Graph executables for sequential T <= 8 DSpark speculative verification.
+    verify_graphs: [2]VerifyGraphEntry = .{ .{}, .{} },
+    verify_graph_next_slot: u8 = 0,
+    /// Persistent 256-byte GPU buffer for HIP Graph T=1, batched GRPO, & DSpark verify:
     /// offset 0 = T=1 io[4] (16B), offset 16 = T=1 out_pair[2] (8B),
-    /// offset 64 = Batch io[12] (48B), offset 128 = Batch out_pairs[8] (32B).
+    /// offset 64 = Batch io[12] (48B), offset 128 = Batch out_pairs[8] (32B),
+    /// offset 160 = Verify io[4] (16B), offset 192 = Verify out_pairs[16] (64B).
     decode_graph_io_gpu: ?*anyopaque = null,
     /// Persistent GPU buffer caching shared-prefix prefill logits `[V]` FP32 for `sampleGroup()`.
     prefill_logits_gpu: ?*anyopaque = null,
@@ -2993,6 +3193,18 @@ pub const Inkling2Engine = struct {
         return @ptrCast(@alignCast(base + 128));
     }
 
+    fn ensurePinnedVerifyIo(self: *Inkling2Engine) !*[4]u32 {
+        _ = try self.ensurePinnedSamplePair();
+        const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
+        return @ptrCast(@alignCast(base + 160));
+    }
+
+    fn ensurePinnedVerifyPairs(self: *Inkling2Engine) !*[16]u32 {
+        _ = try self.ensurePinnedSamplePair();
+        const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
+        return @ptrCast(@alignCast(base + 192));
+    }
+
     fn ensureBatchDecodeState(
         self: *Inkling2Engine,
         batch_cap: u32,
@@ -3088,6 +3300,41 @@ pub const Inkling2Engine = struct {
         }
         self.decode_graph_next_slot = 0;
         self.invalidateBatchDecodeGraph();
+        self.invalidateVerifyGraph();
+    }
+
+    fn invalidateVerifyGraph(self: *Inkling2Engine) void {
+        for (&self.verify_graphs) |*entry| {
+            if (entry.exec) |ge| {
+                self.hip_ctx.graphExecDestroy(ge) catch {};
+            }
+            entry.* = .{};
+        }
+        self.verify_graph_next_slot = 0;
+    }
+
+    fn findVerifyGraph(self: *const Inkling2Engine, key: VerifyGraphKey) ?VerifyGraphEntry {
+        for (self.verify_graphs) |entry| {
+            if (entry.exec != null and entry.key != null and std.meta.eql(entry.key.?, key)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    fn storeVerifyGraph(self: *Inkling2Engine, key: VerifyGraphKey, exec: rocm.hip.hipGraphExec_t, embed_gpu: *anyopaque) void {
+        for (&self.verify_graphs) |*entry| {
+            if (entry.exec == null) {
+                entry.* = .{ .exec = exec, .key = key, .embed_gpu = embed_gpu };
+                return;
+            }
+        }
+        const slot = self.verify_graph_next_slot & 1;
+        if (self.verify_graphs[slot].exec) |old| {
+            self.hip_ctx.graphExecDestroy(old) catch {};
+        }
+        self.verify_graphs[slot] = .{ .exec = exec, .key = key, .embed_gpu = embed_gpu };
+        self.verify_graph_next_slot ^= 1;
     }
 
     fn invalidateBatchDecodeGraph(self: *Inkling2Engine) void {
@@ -3246,14 +3493,14 @@ pub const Inkling2Engine = struct {
         var v_norm_bf16: *anyopaque = q_norm_bf16;
         const separate_kv = (!lw.is_local or messages_f32 != null);
         var mlp_msg_f32: ?*const anyopaque = null;
-        const use_t1_bar = (T == 1 and D <= 4096 and n_blocks + 1 <= 16);
+        const use_tb_bar = (T >= 1 and T <= 8 and D <= 4096 and n_blocks + 1 <= 16);
 
-        if (use_t1_bar and lw.attn_query_f32 != null and messages_f32 == null) {
-            // Fused T=1 BlockAttnRes + fp32ToBf16 + RMSNorm in 1 launch (zero FP32 intermediate!)
+        if (use_tb_bar and lw.attn_query_f32 != null and messages_f32 == null) {
+            // Fused T<=8 BlockAttnRes + fp32ToBf16 + RMSNorm in 1 launch (zero FP32 intermediate!)
             const aq = lw.attn_query_f32.?;
             if (lw.is_local) {
-                try self.helpers.blockAttnResT1(
-                    block_states_f32, hidden_in_f32, aq, null,
+                try self.helpers.blockAttnResB(
+                    T, block_states_f32, hidden_in_f32, aq, null,
                     q_nw, null, null,
                     q_norm_bf16, null, null,
                     n_blocks, 1, D, eps, self.compute_stream,
@@ -3261,8 +3508,8 @@ pub const Inkling2Engine = struct {
             } else {
                 k_norm_bf16 = try self.arena.alloc(td_bf16);
                 v_norm_bf16 = try self.arena.alloc(td_bf16);
-                try self.helpers.blockAttnResT1(
-                    block_states_f32, hidden_in_f32, aq, null,
+                try self.helpers.blockAttnResB(
+                    T, block_states_f32, hidden_in_f32, aq, null,
                     q_nw, lw.k_input_norm_w, lw.v_input_norm_w,
                     q_norm_bf16, k_norm_bf16, v_norm_bf16,
                     n_blocks, 3, D, eps, self.compute_stream,
@@ -3277,9 +3524,9 @@ pub const Inkling2Engine = struct {
                 const nq: u32 = if (lw.is_local) 1 else 3;
                 const res_out: ?*const anyopaque = if (precomputed_attn_res) |pre| pre else blk: {
                     const buf = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
-                    if (use_t1_bar) {
-                        try self.helpers.blockAttnResT1(
-                            block_states_f32, hidden_in_f32, aq, buf,
+                    if (use_tb_bar) {
+                        try self.helpers.blockAttnResB(
+                            T, block_states_f32, hidden_in_f32, aq, buf,
                             null, null, null, null, null, null,
                             n_blocks, nq, D, eps, self.compute_stream,
                         );
@@ -3341,19 +3588,21 @@ pub const Inkling2Engine = struct {
                 const q_mg = try self.arena.alloc(td_f32);
                 const k_mg = try self.arena.alloc(td_f32);
                 const v_mg = try self.arena.alloc(td_f32);
-                if (T == 1 and D <= 4096 and R <= 128) {
-                    // Multi-block vectorized 3-gate fused T=1 MessageGate (2 launches across 96 CUs instead of 6x 1-CU scalar!)
-                    const gl0 = try self.arena.alloc(@as(usize, R) * @sizeOf(f32));
-                    const gl1 = try self.arena.alloc(@as(usize, R) * @sizeOf(f32));
-                    const gl2 = try self.arena.alloc(@as(usize, R) * @sizeOf(f32));
-                    try self.helpers.msgGateDownT1(
+                if (T <= 8 and D <= 4096 and R <= 128) {
+                    // Multi-block vectorized 3-gate fused T<=8 MessageGate (2 launches across 96 CUs instead of 6!)
+                    const gl0 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                    const gl1 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                    const gl2 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                    try self.helpers.msgGateDownB(
+                        T,
                         3,
                         q_in_f32, mq, lw.controllers[0].down_w, gl0,
                         k_in_f32, mk, lw.controllers[1].down_w, gl1,
                         v_in_f32, mv, lw.controllers[2].down_w, gl2,
                         D, R, eps, self.compute_stream,
                     );
-                    try self.helpers.msgGateMixT1(
+                    try self.helpers.msgGateMixB(
+                        T,
                         3,
                         q_in_f32, mq, gl0, lw.controllers[0].forget_w, lw.controllers[0].gain_w, q_mg,
                         k_in_f32, mk, gl1, lw.controllers[1].forget_w, lw.controllers[1].gain_w, k_mg,
@@ -3372,15 +3621,15 @@ pub const Inkling2Engine = struct {
             }
 
             // 3. Cast & RMSNorm Q/K/V inputs -> BF16
-            if (T == 1) {
+            if (T <= 8) {
                 if (separate_kv) {
                     k_norm_bf16 = try self.arena.alloc(td_bf16);
                     v_norm_bf16 = try self.arena.alloc(td_bf16);
                     const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
                     const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
-                    try self.helpers.rmsnormF32ToBf16T1(3, q_in_f32, q_nw, q_norm_bf16, k_in_f32, k_nw, k_norm_bf16, v_in_f32, v_nw, v_norm_bf16, D, eps, self.compute_stream);
+                    try self.helpers.rmsnormF32ToBf16B(T, 3, q_in_f32, q_nw, q_norm_bf16, k_in_f32, k_nw, k_norm_bf16, v_in_f32, v_nw, v_norm_bf16, D, eps, self.compute_stream);
                 } else {
-                    try self.helpers.rmsnormF32ToBf16T1(1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+                    try self.helpers.rmsnormF32ToBf16B(T, 1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
                 }
             } else {
                 const q_in_bf16 = try self.arena.alloc(td_bf16);
@@ -3421,6 +3670,8 @@ pub const Inkling2Engine = struct {
         const k_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16)) else null;
         const v_dyn: ?*anyopaque = if (!lw.is_local) try self.arena.alloc(@as(usize, T) * H_kv * K_conv * @sizeOf(u16)) else null;
 
+        var sink_for_attn: ?*const anyopaque = sink_ht;
+        var sink_is_th: bool = false;
         if (use_t1_gemv) {
             const m_dyn: u32 = if (!lw.is_local) H_kv * K_conv else 0;
             try self.helpers.gemvAttnInT1(
@@ -3489,7 +3740,13 @@ pub const Inkling2Engine = struct {
                 m_dyn,
                 self.compute_stream,
             );
-            try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+            if (kv_cache != null and pos_offset > 0) {
+                // Pass [T, H_q] sink directly to flashAttnPrefillKvCache (eliminates 48 transposeTHtoHT launches!)
+                sink_for_attn = sink_th;
+                sink_is_th = true;
+            } else {
+                try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
+            }
         } else {
             const sink_th = try self.arena.alloc(@as(usize, T) * H_q * @sizeOf(f32));
             try self.blas.gemmBf16(T, H_q * D_h, D, 1.0, q_norm_bf16, false, lw.wq, true, 0.0, q_raw, self.compute_stream);
@@ -3500,10 +3757,11 @@ pub const Inkling2Engine = struct {
             try self.helpers.transposeTHtoHT(sink_th, sink_ht, T, H_q, self.compute_stream);
         }
 
-        // L2Clip + LogScale (Q, Rel) + K/V ShortConv (in-place state) + K L2Clip + V RMSNorm (+ direct KV write at T=1)
+        // L2Clip + LogScale (Q, Rel) + K/V ShortConv (in-place state) + K L2Clip + V RMSNorm (+ direct KV write)
         const conv_slot = if (kv_cache) |kvc| kvc.convSlot(layer_idx, pass_idx) else null;
         const use_t1_prep = use_t1_gemv and K_conv <= 8 and D_h <= 128 and d_rel <= 128;
-        const direct_kv_write = use_t1_prep and (kv_cache != null) and (pos_offset > 0) and !readonly_cache;
+        const use_tb_prep = use_tb_gemv and K_conv <= 8 and D_h <= 128 and d_rel <= 128;
+        const direct_kv_write = (use_t1_prep or use_tb_prep) and (kv_cache != null) and (pos_offset > 0) and !readonly_cache;
 
         if (use_t1_prep) {
             var k_dst: ?*anyopaque = k_clipped;
@@ -3558,6 +3816,68 @@ pub const Inkling2Engine = struct {
                 @floatFromInt(self.cfg.log_scaling_n_floor),
                 eps,
                 prep_pos_ptr,
+                prep_kv_cap,
+                prep_pin_len,
+                self.compute_stream,
+            );
+        } else if (use_tb_prep) {
+            var k_dst: ?*anyopaque = k_clipped;
+            var v_dst: ?*anyopaque = v_normed;
+            var prep_kv_cap: u32 = 0;
+            var prep_pin_len: u32 = 0;
+            if (direct_kv_write) {
+                const slot = kv_cache.?.kvSlot(layer_idx, pass_idx);
+                k_dst = slot.k_gpu;
+                v_dst = slot.v_gpu;
+                prep_kv_cap = slot.capacity;
+                prep_pin_len = kv_cache.?.pinned_prefix_len;
+            }
+            const k_st_io = if (conv_slot) |cs| cs.k_state else null;
+            const v_st_io = if (conv_slot) |cs| cs.v_state else null;
+            var k_trace: ?*anyopaque = null;
+            var v_trace: ?*anyopaque = null;
+            if (self.active_spec_hooks) |sh| {
+                if (sh.record_sconv_trace and conv_slot != null and !readonly_cache) {
+                    const tr = &sh.dspark.trace_slots[self.cfg.convLayerId(layer_idx, pass_idx)];
+                    k_trace = tr.k_inputs;
+                    v_trace = tr.v_inputs;
+                }
+            }
+            try self.helpers.attnPrepKvSeqT(
+                q_raw,
+                lw.q_l2_scale,
+                q_clipped,
+                rel_raw,
+                lw.rel_l2_scale,
+                rel_clipped,
+                k_raw,
+                lw.k_sconv_w,
+                k_dyn,
+                k_st_io,
+                k_trace,
+                k_dst,
+                v_raw,
+                lw.v_sconv_w,
+                v_dyn,
+                v_st_io,
+                v_trace,
+                v_dst,
+                T,
+                H_q,
+                H_kv,
+                D_h,
+                d_rel,
+                K_conv,
+                lw.is_local,
+                conv_slot != null and !readonly_cache,
+                direct_kv_write,
+                pos_offset,
+                self.cfg.qk_l2_clip_threshold,
+                self.cfg.rel_l2_clip_threshold,
+                self.cfg.log_scaling_alpha,
+                @floatFromInt(self.cfg.log_scaling_n_floor),
+                eps,
+                graph_pos_gpu,
                 prep_kv_cap,
                 prep_pin_len,
                 self.compute_stream,
@@ -3713,8 +4033,10 @@ pub const Inkling2Engine = struct {
                     }, self.compute_stream);
                 }
             } else {
-                // Prefill path (full `pos_offset == 0` OR incremental cached-KV `pos_offset > 0`)
-                try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
+                // Prefill / speculative verify path (full `pos_offset == 0` OR incremental cached-KV `pos_offset > 0`)
+                if (!direct_kv_write) {
+                    try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
+                }
                 if (pos_offset > 0) {
                     const slot = kvc.kvSlot(layer_idx, pass_idx);
                     try self.helpers.flashAttnPrefillKvCache(
@@ -3723,7 +4045,7 @@ pub const Inkling2Engine = struct {
                         slot.v_gpu,
                         rel_clipped,
                         lw.rel_proj,
-                        sink_ht,
+                        sink_for_attn,
                         attn_out,
                         T,
                         pos_offset,
@@ -3736,6 +4058,8 @@ pub const Inkling2Engine = struct {
                         swa_win,
                         pin_len,
                         1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                        graph_pos_gpu,
+                        sink_is_th,
                         self.compute_stream,
                     );
                 } else {
@@ -3810,6 +4134,37 @@ pub const Inkling2Engine = struct {
                 mlp_blocks_f32 = packed_blocks;
                 mlp_n_blocks = n_blocks + 1;
             }
+        } else if (use_tb_gemv and K_conv <= 8) {
+            // Single-launch fused T<=8 GatedOutput + Wo GEMM + SConv Trace + Sequential Post-Attn ShortConv + FP32 residual
+            var attn_trace: ?*anyopaque = null;
+            if (self.active_spec_hooks) |sh| {
+                if (sh.record_sconv_trace and conv_slot != null and !readonly_cache) {
+                    const tr = &sh.dspark.trace_slots[self.cfg.convLayerId(layer_idx, pass_idx)];
+                    attn_trace = tr.attn_inputs;
+                }
+            }
+            try self.helpers.gemvGatedWoSeqT(
+                T,
+                attn_out,
+                gate_pre,
+                lw.wo,
+                lw.attn_sconv_w,
+                attn_st_io,
+                attn_trace,
+                if (is_boundary) null else hidden_in_f32,
+                residual_f32,
+                D,
+                H_q * D_h,
+                K_conv,
+                conv_slot != null and !readonly_cache,
+                self.compute_stream,
+            );
+            if (is_boundary) {
+                const packed_blocks = try self.arena.alloc(@as(usize, T) * (n_blocks + 1) * D * @sizeOf(f32));
+                try self.helpers.packBlockStates(block_states_f32, hidden_in_f32, packed_blocks, T, n_blocks, D, self.compute_stream);
+                mlp_blocks_f32 = packed_blocks;
+                mlp_n_blocks = n_blocks + 1;
+            }
         } else {
             const proj_out = try self.arena.alloc(td_bf16);
             if (use_t1_gemv) {
@@ -3869,19 +4224,19 @@ pub const Inkling2Engine = struct {
 
         // 7-8. MLP Input BlockAttnRes + optional MessageGate + MLP RMSNorm -> BF16
         const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
-        const use_t1_mlp_bar = (T == 1 and D <= 4096 and mlp_n_blocks + 1 <= 16);
-        if (use_t1_mlp_bar and mlp_msg_f32 == null) {
-            try self.helpers.blockAttnResT1(
-                mlp_blocks_f32, residual_f32, lw.mlp_query_f32, null,
+        const use_tb_mlp_bar = (T >= 1 and T <= 8 and D <= 4096 and mlp_n_blocks + 1 <= 16);
+        if (use_tb_mlp_bar and mlp_msg_f32 == null) {
+            try self.helpers.blockAttnResB(
+                T, mlp_blocks_f32, residual_f32, lw.mlp_query_f32, null,
                 lw.mlp_norm_w, null, null,
                 mlp_norm_bf16, null, null,
                 mlp_n_blocks, 1, D, eps, self.compute_stream,
             );
         } else {
             var mlp_in_f32 = try self.arena.alloc(td_f32);
-            if (use_t1_mlp_bar) {
-                try self.helpers.blockAttnResT1(
-                    mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32,
+            if (use_tb_mlp_bar) {
+                try self.helpers.blockAttnResB(
+                    T, mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32,
                     null, null, null, null, null, null,
                     mlp_n_blocks, 1, D, eps, self.compute_stream,
                 );
@@ -3892,15 +4247,17 @@ pub const Inkling2Engine = struct {
             if (mlp_msg_f32) |mm| {
                 const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                 const mlp_mg = try self.arena.alloc(td_f32);
-                if (T == 1 and D <= 4096 and R <= 128) {
-                    try self.helpers.msgGateDownT1(
+                if (T <= 8 and D <= 4096 and R <= 128) {
+                    try self.helpers.msgGateDownB(
+                        T,
                         1,
                         mlp_in_f32, mm, lw.controllers[3].down_w, g_lat,
                         null, null, null, null,
                         null, null, null, null,
                         D, R, eps, self.compute_stream,
                     );
-                    try self.helpers.msgGateMixT1(
+                    try self.helpers.msgGateMixB(
+                        T,
                         1,
                         mlp_in_f32, mm, g_lat, lw.controllers[3].forget_w, lw.controllers[3].gain_w, mlp_mg,
                         null, null, null, null, null, null,
@@ -3913,8 +4270,8 @@ pub const Inkling2Engine = struct {
                 mlp_in_f32 = mlp_mg;
             }
 
-            if (T == 1) {
-                try self.helpers.rmsnormF32ToBf16T1(1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+            if (T <= 8) {
+                try self.helpers.rmsnormF32ToBf16B(T, 1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
             } else {
                 const mlp_in_bf16 = try self.arena.alloc(td_bf16);
                 try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
@@ -3932,6 +4289,28 @@ pub const Inkling2Engine = struct {
                 moe_out_bf16,
                 lw.mlp_sconv_w,
                 mlp_st_io,
+                residual_f32,
+                hidden_out_f32,
+                D,
+                K_conv,
+                conv_slot != null and !readonly_cache,
+                self.compute_stream,
+            );
+        } else if (T >= 2 and T <= 8 and K_conv <= 8) {
+            // Fused T<=8 Post-MoE ShortConv + SConv trace + in-place mlp_state update + FP32 residual add
+            var mlp_trace: ?*anyopaque = null;
+            if (self.active_spec_hooks) |sh| {
+                if (sh.record_sconv_trace and conv_slot != null and !readonly_cache) {
+                    const tr = &sh.dspark.trace_slots[self.cfg.convLayerId(layer_idx, pass_idx)];
+                    mlp_trace = tr.mlp_inputs;
+                }
+            }
+            try self.helpers.sconvStaticResSeqT(
+                T,
+                moe_out_bf16,
+                lw.mlp_sconv_w,
+                mlp_st_io,
+                mlp_trace,
                 residual_f32,
                 hidden_out_f32,
                 D,
@@ -4035,6 +4414,13 @@ pub const Inkling2Engine = struct {
                 2688.0,
                 self.compute_stream,
             );
+            return;
+        }
+
+        // Fast expert-deduplicated MoE for 2 <= T <= 8 (DSpark verify / short suffix prefill):
+        // Zero hipBLASLt router GEMM, zero memset/atomicAdd, zero empty-expert blocks, 100% HIP-Graph-capturable!
+        if (T >= 2 and T <= 8 and D <= 4096 and I <= 2048 and E <= 512 and K_top <= 16 and (@as(usize, T) * K_top <= 128) and (D % 16 == 0) and (I % 16 == 0)) {
+            try self.runSparseMoeForwardBatch(T, lw, x_bf16, out_bf16);
             return;
         }
 
@@ -6300,10 +6686,25 @@ pub const Inkling2Engine = struct {
             (self.cfg.d_rel <= 128) and (V > 0) and
             (D % 16 == 0) and (self.cfg.intermediate_size % 16 == 0);
 
+        const can_use_verify_graph = !can_use_graph and (T >= 2 and T <= 8) and (pos_offset > 0) and
+            (pos_offset + T <= kv_cache.max_seq_len) and (soft_prompt == null) and
+            !use_loopcd and (greedy_pick_out == null) and (save_logits_gpu == null) and
+            (self.active_spec_hooks != null) and
+            (self.active_spec_hooks.?.verify_picks_out != null) and
+            (D <= 4096) and (self.cfg.intermediate_size <= 2048) and
+            (self.cfg.n_routed_experts <= 512) and (self.cfg.num_experts_per_tok <= 16) and
+            (@as(usize, T) * self.cfg.num_experts_per_tok <= 128) and
+            (hq_max * dh_max <= 3072) and (@as(usize, T) * hq_max * dh_max * @sizeOf(u16) <= 56 * 1024) and
+            (self.cfg.sconv_kernel_size <= 8) and (dh_max <= 128) and
+            (self.cfg.d_rel <= 128) and (V > 0) and
+            (D % 16 == 0) and (self.cfg.intermediate_size % 16 == 0);
+
         var graph_key: DecodeGraphKey = undefined;
+        var verify_graph_key: VerifyGraphKey = undefined;
         var graph_pos_gpu: ?*const anyopaque = null;
         var graph_out_pair_gpu: ?*anyopaque = null;
         var host_pair_graph: ?*[2]u32 = null;
+        var host_verify_pairs_graph: ?*[16]u32 = null;
 
         if (can_use_graph) {
             graph_key = .{
@@ -6342,6 +6743,52 @@ pub const Inkling2Engine = struct {
             graph_pos_gpu = pos_gpu;
             graph_out_pair_gpu = out_pair_gpu;
             host_pair_graph = host_pair;
+        } else if (can_use_verify_graph) {
+            const sh = self.active_spec_hooks.?;
+            verify_graph_key = .{
+                .kv_hash = computeKvCacheHash(kv_cache),
+                .arena_base = @intFromPtr(self.arena.base),
+                .taps_gpu = @intFromPtr(sh.taps_gpu),
+                .trace_blob_gpu = @intFromPtr(sh.dspark.trace_blob_gpu),
+                .verify_t = T,
+                .passes = passes,
+                .pinned_prefix_len = pinned_prefix_len,
+                .kv_max_seq_len = kv_cache.max_seq_len,
+                .loop_share_cache = kv_cache.loop_share_cache,
+                .record_sconv_trace = sh.record_sconv_trace,
+            };
+            const io_base = try self.ensureDecodeGraphIoGpu();
+            const verify_io_gpu: *anyopaque = rocm.hip.ptrAdd(io_base, 160).?;
+            const verify_out_pairs_gpu: *anyopaque = rocm.hip.ptrAdd(io_base, 192).?;
+            const host_verify_io = try self.ensurePinnedVerifyIo();
+            const host_verify_pairs = try self.ensurePinnedVerifyPairs();
+            host_verify_io[0] = pos_offset;
+            host_verify_io[1] = 0;
+            host_verify_io[2] = 0; // inv_temp_bits = 0 (exact greedy + FP64-LSE)
+            host_verify_io[3] = 0;
+
+            // Fast path: 1 HIP Graph launch for entire 48-layer T<=8 DSpark verify + taps + trace + LM head + greedy!
+            if (self.findVerifyGraph(verify_graph_key)) |entry| {
+                try self.hip_ctx.memcpyAsync(entry.embed_gpu.?, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(verify_io_gpu, @ptrCast(host_verify_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+                try self.hip_ctx.graphLaunch(entry.exec, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(@ptrCast(host_verify_pairs), verify_out_pairs_gpu, 2 * @as(usize, T) * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                const vp = sh.verify_picks_out.?;
+                for (vp) |*r| r.* = .{ .token = 0, .logprob = 0.0 };
+                for (0..T) |j| {
+                    vp[j] = .{
+                        .token = host_verify_pairs[2 * j],
+                        .logprob = @bitCast(host_verify_pairs[2 * j + 1]),
+                    };
+                }
+                return false;
+            }
+
+            // Cache miss: prepare to capture into 2-slot verify graph cache
+            graph_pos_gpu = verify_io_gpu;
+            graph_out_pair_gpu = verify_out_pairs_gpu;
+            host_verify_pairs_graph = host_verify_pairs;
         }
 
         const hidden_bf16 = try self.arena.alloc(embed_bytes);
@@ -6350,8 +6797,13 @@ pub const Inkling2Engine = struct {
             const host_io = try self.ensurePinnedSampleIo();
             try self.hip_ctx.memcpyAsync(self.decode_graph_io_gpu.?, @ptrCast(host_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
             try self.hip_ctx.streamBeginCapture(self.compute_stream, .ThreadLocal);
+        } else if (can_use_verify_graph) {
+            const host_verify_io = try self.ensurePinnedVerifyIo();
+            const verify_io_gpu: *anyopaque = rocm.hip.ptrAdd(self.decode_graph_io_gpu.?, 160).?;
+            try self.hip_ctx.memcpyAsync(verify_io_gpu, @ptrCast(host_verify_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+            try self.hip_ctx.streamBeginCapture(self.compute_stream, .ThreadLocal);
         }
-        var capturing_graph = can_use_graph;
+        var capturing_graph = can_use_graph or can_use_verify_graph;
         errdefer if (capturing_graph) {
             if (self.hip_ctx.streamEndCapture(self.compute_stream)) |g| {
                 self.hip_ctx.graphDestroy(g) catch {};
@@ -6405,7 +6857,7 @@ pub const Inkling2Engine = struct {
         var prev_n_blocks: u32 = 0;
 
         const msg_buf = try self.arena.alloc(@as(usize, T) * 4 * D * @sizeOf(f32));
-        const attn_res_dual_buf = if (T == 1 and D <= 4096) try self.arena.alloc(@as(usize, 3) * D * @sizeOf(f32)) else null;
+        const attn_res_dual_buf = if (T <= 8 and D <= 4096) try self.arena.alloc(@as(usize, T) * 3 * D * @sizeOf(f32)) else null;
 
         var pass_idx: u32 = 0;
         while (pass_idx < passes) : (pass_idx += 1) {
@@ -6449,16 +6901,18 @@ pub const Inkling2Engine = struct {
                 if (pass_idx > 0) {
                     const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
                     const lw = &self.weights.layers[phys_l];
-                    if (T == 1 and D <= 4096 and prev_loop_slice_n + 1 <= 16 and cur_n_blocks + 1 <= 16 and lw.attn_query_f32 != null and attn_res_dual_buf != null) {
+                    if (T <= 8 and D <= 4096 and prev_loop_slice_n + 1 <= 16 and cur_n_blocks + 1 <= 16 and lw.attn_query_f32 != null and attn_res_dual_buf != null) {
                         const nq_attn: u32 = if (lw.is_local) 1 else 3;
-                        try self.helpers.blockAttnResDualT1(
+                        try self.helpers.blockAttnResDualB(
+                            T,
                             prev_loop_slice, prev_h, q_ptr, msg_buf, prev_loop_slice_n, 4,
                             cur_blocks, cur_h, lw.attn_query_f32.?, attn_res_dual_buf, cur_n_blocks, nq_attn,
                             D, self.cfg.rms_norm_eps, self.compute_stream,
                         );
                         pre_attn_res = attn_res_dual_buf;
-                    } else if (T == 1 and D <= 4096 and prev_loop_slice_n + 1 <= 16) {
-                        try self.helpers.blockAttnResT1(
+                    } else if (T <= 8 and D <= 4096 and prev_loop_slice_n + 1 <= 16) {
+                        try self.helpers.blockAttnResB(
+                            T,
                             prev_loop_slice, prev_h, q_ptr, msg_buf,
                             null, null, null, null, null, null,
                             prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream,
@@ -6543,6 +6997,21 @@ pub const Inkling2Engine = struct {
             capturing_graph = false;
             defer self.hip_ctx.graphDestroy(graph) catch {};
             const graph_exec = try self.hip_ctx.graphInstantiate(graph);
+            if (can_use_verify_graph) {
+                self.storeVerifyGraph(verify_graph_key, graph_exec, hidden_bf16);
+                try self.hip_ctx.graphLaunch(graph_exec, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(@ptrCast(host_verify_pairs_graph.?), graph_out_pair_gpu.?, 2 * @as(usize, T) * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                const vp = self.active_spec_hooks.?.verify_picks_out.?;
+                for (vp) |*r| r.* = .{ .token = 0, .logprob = 0.0 };
+                for (0..T) |j| {
+                    vp[j] = .{
+                        .token = host_verify_pairs_graph.?[2 * j],
+                        .logprob = @bitCast(host_verify_pairs_graph.?[2 * j + 1]),
+                    };
+                }
+                return false;
+            }
             self.storeDecodeGraph(graph_key, graph_exec, hidden_bf16);
 
             try self.hip_ctx.graphLaunch(graph_exec, self.compute_stream);
@@ -6625,18 +7094,42 @@ pub const Inkling2Engine = struct {
             );
         } else if (self.active_spec_hooks != null and !readonly_cache) {
             const sh = self.active_spec_hooks.?;
-            const final_res_f32 = try self.arena.alloc(td_f32);
-            const final_res_bf16 = try self.arena.alloc(@as(usize, T) * D * @sizeOf(u16));
             const final_norm_all_bf16 = try self.arena.alloc(@as(usize, T) * D * @sizeOf(u16));
-            try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
-            try self.moe.fp32ToBf16(final_res_f32, final_res_bf16, @as(usize, T) * D, self.compute_stream);
-            try self.attn.rmsNormFwd(final_res_bf16, self.weights.final_norm_w, null, final_norm_all_bf16, null, T, D, self.cfg.rms_norm_eps, self.compute_stream);
+            if (T <= 8 and D <= 4096 and cur_n_blocks + 1 <= 16) {
+                try self.helpers.blockAttnResB(
+                    T, cur_blocks, cur_h, self.weights.final_query_f32, null,
+                    self.weights.final_norm_w, null, null,
+                    final_norm_all_bf16, null, null,
+                    cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream,
+                );
+            } else {
+                const final_res_f32 = try self.arena.alloc(td_f32);
+                const final_res_bf16 = try self.arena.alloc(@as(usize, T) * D * @sizeOf(u16));
+                try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+                try self.moe.fp32ToBf16(final_res_f32, final_res_bf16, @as(usize, T) * D, self.compute_stream);
+                try self.attn.rmsNormFwd(final_res_bf16, self.weights.final_norm_w, null, final_norm_all_bf16, null, T, D, self.cfg.rms_norm_eps, self.compute_stream);
+            }
             // DSpark Tap #3 (visit 48 = post final BlockAttnRes + final RMSNorm!)
             try sh.dspark.captureTapBf16(final_norm_all_bf16, sh.taps_gpu, T, 3, self.compute_stream);
             if (sh.verify_picks_out) |vp| {
-                // Batched T<=8 LM head GEMM + GPU greedy + exact softcap30 logprob (0 [T,V] D2H copy!)
+                // Batched T<=8 LM head + GPU greedy + exact softcap30 logprob (0 [T,V] D2H copy!)
                 const all_logits_f32 = try self.arena.alloc(@as(usize, T) * V * @sizeOf(f32));
-                try self.blas.gemmBf16ToF32(T, V, D, 1.0, final_norm_all_bf16, false, self.weights.lm_head_w, true, 0.0, all_logits_f32, self.compute_stream);
+                if (T <= 8 and D <= 4096 and graph_pos_gpu != null and graph_out_pair_gpu != null) {
+                    // Graph-captured Wave32 v_dot2 LM head + fused softcap + batched GPU greedy FP64-LSE!
+                    try self.helpers.gemvLmHeadB(T, final_norm_all_bf16, self.weights.lm_head_w, all_logits_f32, V, D, cap, self.compute_stream);
+                    const part_max = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f32));
+                    const part_key = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f32));
+                    const part_idx = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(u32));
+                    const part_pick_s = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f32));
+                    const part_sum = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f64));
+                    try self.helpers.logitsSampleLseB(T, all_logits_f32, graph_pos_gpu, part_max, part_key, part_idx, part_pick_s, part_sum, graph_out_pair_gpu, V, self.compute_stream);
+                    return;
+                }
+                if (T <= 8 and D <= 4096) {
+                    try self.helpers.gemvLmHeadB(T, final_norm_all_bf16, self.weights.lm_head_w, all_logits_f32, V, D, 0.0, self.compute_stream);
+                } else {
+                    try self.blas.gemmBf16ToF32(T, V, D, 1.0, final_norm_all_bf16, false, self.weights.lm_head_w, true, 0.0, all_logits_f32, self.compute_stream);
+                }
                 vp.* = try sh.dspark.verifyGreedyBatch(all_logits_f32, T, V, cap, self.compute_stream);
                 return;
             }
@@ -7243,7 +7736,7 @@ pub const Inkling2Engine = struct {
         const topk_w = try self.arena.alloc(max_slots * @sizeOf(f32));
         const uniq_exp = try self.arena.alloc(max_slots * @sizeOf(i32));
         const uniq_bmask = try self.arena.alloc(max_slots * @sizeOf(u32));
-        const uniq_kslot = try self.arena.alloc(max_slots * 4 * @sizeOf(i32));
+        const uniq_kslot = try self.arena.alloc(max_slots * 8 * @sizeOf(i32));
         const n_uniq_buf = try self.arena.alloc(@sizeOf(u32));
         const act_bf16 = try self.arena.alloc(max_slots * I * @sizeOf(u16));
 
