@@ -227,9 +227,15 @@ pub const AttnKernels = struct {
 
     // kernels/flash_attn_inkling.hip
     fn_fa_fwd: hip.hipFunction_t,
+    fn_fa_fwd_global_d128_r16: hip.hipFunction_t,
+    fn_fa_fwd_swa_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_preprocess: hip.hipFunction_t,
     fn_fa_bwd_dkv: hip.hipFunction_t,
+    fn_fa_bwd_dkv_global_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dkv_swa_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_dq: hip.hipFunction_t,
+    fn_fa_bwd_dq_global_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dq_swa_d128_r16: hip.hipFunction_t,
     fn_fa_decode: hip.hipFunction_t,
     fn_fa_decode_splitk_gqa3_d128: hip.hipFunction_t,
     fn_fa_decode_reduce: hip.hipFunction_t,
@@ -292,9 +298,15 @@ pub const AttnKernels = struct {
             .fn_gated_output_bwd = try hip_ctx.moduleGetFunction(ops_mod, "gated_output_bwd_bf16"),
 
             .fn_fa_fwd = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd"),
+            .fn_fa_fwd_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_global_d128_r16"),
+            .fn_fa_fwd_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_swa_d128_r16"),
             .fn_fa_bwd_preprocess = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_preprocess"),
             .fn_fa_bwd_dkv = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv"),
+            .fn_fa_bwd_dkv_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_global_d128_r16"),
+            .fn_fa_bwd_dkv_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_swa_d128_r16"),
             .fn_fa_bwd_dq = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq"),
+            .fn_fa_bwd_dq_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_global_d128_r16"),
+            .fn_fa_bwd_dq_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_swa_d128_r16"),
             .fn_fa_decode = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_inkling"),
             .fn_fa_decode_splitk_gqa3_d128 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_splitk_gqa3_d128"),
             .fn_fa_decode_reduce = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_reduce"),
@@ -903,6 +915,42 @@ pub const AttnKernels = struct {
         var a_pp = cfg.pinned_prefix_len;
         var a_sc = cfg.effectiveScale();
 
+        const q_blocks = ceilDiv(cfg.T, 128);
+        const fast_d128_r16 =
+            (cfg.D == 128) and
+            (cfg.pinned_prefix_len == 0) and
+            (bufs.rel_logits == null) and
+            (bufs.rel_states != null) and
+            (bufs.rel_proj != null) and
+            (cfg.rel_extent > 0) and
+            (cfg.d_rel == 16) and
+            ((@intFromPtr(bufs.q) & 15) == 0) and
+            ((@intFromPtr(bufs.k) & 15) == 0) and
+            ((@intFromPtr(bufs.v) & 15) == 0) and
+            ((@intFromPtr(bufs.rel_states.?) & 15) == 0);
+
+        if (fast_d128_r16) {
+            var params_fast = [_]?*anyopaque{
+                @ptrCast(&a_q),
+                @ptrCast(&a_k),
+                @ptrCast(&a_v),
+                @ptrCast(&a_rs),
+                @ptrCast(&a_rp),
+                @ptrCast(&a_sk),
+                @ptrCast(&a_o),
+                @ptrCast(&a_lse),
+                @ptrCast(&a_T),
+                @ptrCast(&a_Hq),
+                @ptrCast(&a_Hkv),
+                @ptrCast(&a_re),
+                @ptrCast(&a_sw),
+                @ptrCast(&a_sc),
+            };
+            const func = if (cfg.sliding_window == 0) self.fn_fa_fwd_global_d128_r16 else self.fn_fa_fwd_swa_d128_r16;
+            try self.hip_ctx.launchKernel(func, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
+            return;
+        }
+
         var params = [_]?*anyopaque{
             @ptrCast(&a_q),
             @ptrCast(&a_k),
@@ -923,7 +971,6 @@ pub const AttnKernels = struct {
             @ptrCast(&a_pp),
             @ptrCast(&a_sc),
         };
-        const q_blocks = ceilDiv(cfg.T, 128);
         try self.hip_ctx.launchKernel(self.fn_fa_fwd, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -970,6 +1017,21 @@ pub const AttnKernels = struct {
             try self.hip_ctx.launchKernel(self.fn_fa_bwd_preprocess, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
 
+        const fast_bwd_d128_r16 =
+            (cfg.D == 128) and
+            (cfg.pinned_prefix_len == 0) and
+            (bufs.rel_logits == null) and
+            (bufs.d_rel_logits == null) and
+            (bufs.rel_states != null) and
+            (bufs.rel_proj != null) and
+            (cfg.rel_extent > 0) and
+            (cfg.d_rel == 16) and
+            ((@intFromPtr(bufs.q) & 15) == 0) and
+            ((@intFromPtr(bufs.k) & 15) == 0) and
+            ((@intFromPtr(bufs.v) & 15) == 0) and
+            ((@intFromPtr(bufs.do) & 15) == 0) and
+            ((@intFromPtr(bufs.rel_states.?) & 15) == 0);
+
         // Stage 2: Atomic-free dK, dV (KV-tiled, GQA-accumulated)
         {
             var a_q = bufs.q;
@@ -992,30 +1054,53 @@ pub const AttnKernels = struct {
             var a_sw = cfg.sliding_window;
             var a_pp = cfg.pinned_prefix_len;
             var a_sc = eff_scale;
-            var params = [_]?*anyopaque{
-                @ptrCast(&a_q),
-                @ptrCast(&a_k),
-                @ptrCast(&a_v),
-                @ptrCast(&a_do),
-                @ptrCast(&a_lse),
-                @ptrCast(&a_db),
-                @ptrCast(&a_rl),
-                @ptrCast(&a_rs),
-                @ptrCast(&a_rp),
-                @ptrCast(&a_dk),
-                @ptrCast(&a_dv),
-                @ptrCast(&a_T),
-                @ptrCast(&a_Hq),
-                @ptrCast(&a_Hkv),
-                @ptrCast(&a_D),
-                @ptrCast(&a_re),
-                @ptrCast(&a_dr),
-                @ptrCast(&a_sw),
-                @ptrCast(&a_pp),
-                @ptrCast(&a_sc),
-            };
             const k_blocks = ceilDiv(cfg.T, 128);
-            try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv, .{ k_blocks, cfg.H_kv, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            if (fast_bwd_d128_r16) {
+                var params_fast = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_do),
+                    @ptrCast(&a_lse),
+                    @ptrCast(&a_db),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_dk),
+                    @ptrCast(&a_dv),
+                    @ptrCast(&a_T),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_sw),
+                    @ptrCast(&a_sc),
+                };
+                const func = if (cfg.sliding_window == 0) self.fn_fa_bwd_dkv_global_d128_r16 else self.fn_fa_bwd_dkv_swa_d128_r16;
+                try self.hip_ctx.launchKernel(func, .{ k_blocks, cfg.H_kv, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
+            } else {
+                var params = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_do),
+                    @ptrCast(&a_lse),
+                    @ptrCast(&a_db),
+                    @ptrCast(&a_rl),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_dk),
+                    @ptrCast(&a_dv),
+                    @ptrCast(&a_T),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_D),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_dr),
+                    @ptrCast(&a_sw),
+                    @ptrCast(&a_pp),
+                    @ptrCast(&a_sc),
+                };
+                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv, .{ k_blocks, cfg.H_kv, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            }
         }
 
         // Stage 3: Atomic-free dQ + d_rel_logits (or d_rel_states) (Q-tiled)
@@ -1041,31 +1126,54 @@ pub const AttnKernels = struct {
             var a_sw = cfg.sliding_window;
             var a_pp = cfg.pinned_prefix_len;
             var a_sc = eff_scale;
-            var params = [_]?*anyopaque{
-                @ptrCast(&a_q),
-                @ptrCast(&a_k),
-                @ptrCast(&a_v),
-                @ptrCast(&a_do),
-                @ptrCast(&a_lse),
-                @ptrCast(&a_db),
-                @ptrCast(&a_rl),
-                @ptrCast(&a_rs),
-                @ptrCast(&a_rp),
-                @ptrCast(&a_dq),
-                @ptrCast(&a_drl),
-                @ptrCast(&a_drs),
-                @ptrCast(&a_T),
-                @ptrCast(&a_Hq),
-                @ptrCast(&a_Hkv),
-                @ptrCast(&a_D),
-                @ptrCast(&a_re),
-                @ptrCast(&a_dr),
-                @ptrCast(&a_sw),
-                @ptrCast(&a_pp),
-                @ptrCast(&a_sc),
-            };
             const q_blocks = ceilDiv(cfg.T, 128);
-            try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            if (fast_bwd_d128_r16) {
+                var params_fast = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_do),
+                    @ptrCast(&a_lse),
+                    @ptrCast(&a_db),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_dq),
+                    @ptrCast(&a_drs),
+                    @ptrCast(&a_T),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_sw),
+                    @ptrCast(&a_sc),
+                };
+                const func = if (cfg.sliding_window == 0) self.fn_fa_bwd_dq_global_d128_r16 else self.fn_fa_bwd_dq_swa_d128_r16;
+                try self.hip_ctx.launchKernel(func, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
+            } else {
+                var params = [_]?*anyopaque{
+                    @ptrCast(&a_q),
+                    @ptrCast(&a_k),
+                    @ptrCast(&a_v),
+                    @ptrCast(&a_do),
+                    @ptrCast(&a_lse),
+                    @ptrCast(&a_db),
+                    @ptrCast(&a_rl),
+                    @ptrCast(&a_rs),
+                    @ptrCast(&a_rp),
+                    @ptrCast(&a_dq),
+                    @ptrCast(&a_drl),
+                    @ptrCast(&a_drs),
+                    @ptrCast(&a_T),
+                    @ptrCast(&a_Hq),
+                    @ptrCast(&a_Hkv),
+                    @ptrCast(&a_D),
+                    @ptrCast(&a_re),
+                    @ptrCast(&a_dr),
+                    @ptrCast(&a_sw),
+                    @ptrCast(&a_pp),
+                    @ptrCast(&a_sc),
+                };
+                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            }
         }
     }
 
