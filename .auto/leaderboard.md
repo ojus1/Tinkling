@@ -22,3 +22,4 @@
 | 18 | 8 | **keep** | `2e331b4` | 156.34 | +1.11% | 1145 | 511 | 81.12 | 3.15 | 6.56s / 1874 | 20.44 | round12-consolidated-audited-verify: confirm steady-state DSpark + GRPO G=4 508ms + cached TTFT 113ms |
 | 19 | 8 | **crash** | `45452bc` | — | — | — | — | — | — | — | — | round13-consolidated-merge: 64B-sector 2x-pipelined WMMA MoE fwd+bwd + Cauchy-Schwarz W8A16 DSpark |
 | 20 | 8 | **keep** | `45452bc` | 168.82 | +7.98% | 933 | 450 | 81.15 | 3.14 | 6.59s / 1864 | 20.46 | round13-consolidated-merge: 64B-sector 2x-pipelined WMMA MoE fwd+bwd + Cauchy-Schwarz W8A16 DSpark |
+| 21 | 8 | **keep** | `89d7b17` | 171.70 | +1.71% | 865 | 441 | 80.92 | 3.16 | 6.53s / 1883 | 20.36 | round14-consolidated-merge: exact-FP32 BlockAttnRes + Split-D MessageGate + high-occ small-T FA2 |
