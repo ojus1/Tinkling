@@ -2051,6 +2051,251 @@ extern "C" __global__ void logits_greedy_stage2(
 }
 
 // ============================================================================
+// 7b. Unified Exact Deterministic GPU Greedy + Stochastic (Gumbel-Max) Sampler
+//     Reads [pos, inv_temp_bits, seed_lo, seed_hi] from io_params (16 bytes in
+//     decode_graph_io_gpu) so BOTH T=0 greedy and T>0 stochastic decode run 100%
+//     inside the same captured HIP Graph with exact FP64-accumulated LSE logprob!
+// ============================================================================
+
+__device__ __forceinline__ u64 splitmix64_dev(u64 x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+extern "C" __global__ void logits_sample_stage1(
+    const float* __restrict__ logits,
+    const u32* __restrict__ io_params, // [0]=pos, [1]=inv_temp_bits (0=greedy), [2]=seed_lo, [3]=seed_hi
+    float* __restrict__ part_max,      // [n_parts] max scaled logit s (for stable LSE)
+    float* __restrict__ part_key,      // [n_parts] max selection key (s or s + gumbel)
+    u32* __restrict__ part_idx,        // [n_parts] argmax vocab index of selection key
+    float* __restrict__ part_pick_s,   // [n_parts] scaled logit s at argmax index
+    double* __restrict__ part_sum,     // [n_parts] sum exp(s - blk_max)
+    u32 V
+) {
+    const u32 tid = threadIdx.x;
+    const u32 n_blocks = gridDim.x;
+    const u32 chunk = (V + n_blocks - 1u) / n_blocks;
+    const u32 start = blockIdx.x * chunk;
+    const u32 end = (start + chunk < V) ? (start + chunk) : V;
+
+    const u32 inv_temp_bits = io_params[1];
+    const float NEG_INF = __uint_as_float(0xFF800000u);
+
+    __shared__ float s_max[256];
+    __shared__ float s_key[256];
+    __shared__ u32 s_idx[256];
+    __shared__ float s_pick_s[256];
+    __shared__ double s_sum[256];
+
+    if (inv_temp_bits == 0u) {
+        // Exact greedy path (uniform branch across entire grid, bit-exact with logits_greedy_stage1)
+        float my_max = NEG_INF;
+        u32 my_idx = 0xFFFFFFFFu;
+        for (u32 i = start + tid; i < end; i += 256u) {
+            float v = logits[i];
+            if (better_max_idx(v, i, my_max, my_idx)) {
+                my_max = v;
+                my_idx = i;
+            }
+        }
+        s_max[tid] = my_max;
+        s_idx[tid] = my_idx;
+        __syncthreads();
+
+        for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                float ov = s_max[tid + stride];
+                u32 oi = s_idx[tid + stride];
+                if (better_max_idx(ov, oi, s_max[tid], s_idx[tid])) {
+                    s_max[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+
+        const float blk_max = s_max[0];
+        const u32 blk_idx = s_idx[0];
+
+        double my_sum = 0.0;
+        if (blk_max > -1e20f) {
+            for (u32 i = start + tid; i < end; i += 256u) {
+                float v = logits[i];
+                if (v > -1e20f) {
+                    my_sum += exp((double)v - (double)blk_max);
+                }
+            }
+        }
+        s_sum[tid] = my_sum;
+        __syncthreads();
+
+        for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                s_sum[tid] += s_sum[tid + stride];
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0u) {
+            part_max[blockIdx.x] = blk_max;
+            part_key[blockIdx.x] = blk_max;
+            part_idx[blockIdx.x] = blk_idx;
+            part_pick_s[blockIdx.x] = blk_max;
+            part_sum[blockIdx.x] = s_sum[0];
+        }
+        return;
+    }
+
+    // Exact stochastic Gumbel-Max path: argmax_v (z_v * inv_temp - log(-log(U_v)))
+    const float inv_temp = __uint_as_float(inv_temp_bits);
+    const u64 step_seed = ((u64)io_params[3] << 32) | (u64)io_params[2];
+
+    float my_max = NEG_INF;
+    float my_key = NEG_INF;
+    u32 my_idx = 0xFFFFFFFFu;
+    float my_pick_s = NEG_INF;
+
+    for (u32 i = start + tid; i < end; i += 256u) {
+        float s = logits[i] * inv_temp;
+        if (s > my_max) my_max = s;
+        if (s > -1e20f) {
+            u64 h = splitmix64_dev(step_seed ^ ((u64)i * 0x9E3779B97F4A7C15ULL));
+            double u = ((double)(h >> 11) + 0.5) * 1.1102230246251565e-16;
+            float key = s + (float)(-log(-log(u)));
+            if (better_max_idx(key, i, my_key, my_idx)) {
+                my_key = key;
+                my_idx = i;
+                my_pick_s = s;
+            }
+        }
+    }
+
+    s_max[tid] = my_max;
+    s_key[tid] = my_key;
+    s_idx[tid] = my_idx;
+    s_pick_s[tid] = my_pick_s;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            if (s_max[tid + stride] > s_max[tid]) {
+                s_max[tid] = s_max[tid + stride];
+            }
+            float ok = s_key[tid + stride];
+            u32 oi = s_idx[tid + stride];
+            if (better_max_idx(ok, oi, s_key[tid], s_idx[tid])) {
+                s_key[tid] = ok;
+                s_idx[tid] = oi;
+                s_pick_s[tid] = s_pick_s[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+
+    const float blk_max = s_max[0];
+
+    double my_sum = 0.0;
+    if (blk_max > -1e20f) {
+        for (u32 i = start + tid; i < end; i += 256u) {
+            float s = logits[i] * inv_temp;
+            if (s > -1e20f) {
+                my_sum += exp((double)s - (double)blk_max);
+            }
+        }
+    }
+
+    s_sum[tid] = my_sum;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        part_max[blockIdx.x] = blk_max;
+        part_key[blockIdx.x] = s_key[0];
+        part_idx[blockIdx.x] = s_idx[0];
+        part_pick_s[blockIdx.x] = s_pick_s[0];
+        part_sum[blockIdx.x] = s_sum[0];
+    }
+}
+
+extern "C" __global__ void logits_sample_stage2(
+    const float* __restrict__ part_max,
+    const float* __restrict__ part_key,
+    const u32* __restrict__ part_idx,
+    const float* __restrict__ part_pick_s,
+    const double* __restrict__ part_sum,
+    u32* __restrict__ out_pair, // [0] = token (u32), [1] = __float_as_uint(logprob)
+    u32 n_parts
+) {
+    const u32 tid = threadIdx.x;
+    const float NEG_INF = __uint_as_float(0xFF800000u);
+
+    __shared__ float s_max[256];
+    __shared__ float s_key[256];
+    __shared__ u32 s_idx[256];
+    __shared__ float s_pick_s[256];
+    __shared__ double s_sum[256];
+
+    s_max[tid] = (tid < n_parts) ? part_max[tid] : NEG_INF;
+    s_key[tid] = (tid < n_parts) ? part_key[tid] : NEG_INF;
+    s_idx[tid] = (tid < n_parts) ? part_idx[tid] : 0xFFFFFFFFu;
+    s_pick_s[tid] = (tid < n_parts) ? part_pick_s[tid] : NEG_INF;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            if (s_max[tid + stride] > s_max[tid]) {
+                s_max[tid] = s_max[tid + stride];
+            }
+            float ok = s_key[tid + stride];
+            u32 oi = s_idx[tid + stride];
+            if (better_max_idx(ok, oi, s_key[tid], s_idx[tid])) {
+                s_key[tid] = ok;
+                s_idx[tid] = oi;
+                s_pick_s[tid] = s_pick_s[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_max = s_max[0];
+    const u32 g_idx = s_idx[0];
+    const float g_pick_s = s_pick_s[0];
+
+    double my_sum = 0.0;
+    if (tid < n_parts && part_max[tid] > -1e20f && g_max > -1e20f) {
+        my_sum = part_sum[tid] * exp((double)part_max[tid] - (double)g_max);
+    }
+
+    s_sum[tid] = my_sum;
+    __syncthreads();
+
+    for (u32 stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        const u32 chosen_idx = (g_idx == 0xFFFFFFFFu) ? 0u : g_idx;
+        const float chosen_s = (g_idx == 0xFFFFFFFFu) ? g_max : g_pick_s;
+        double sum_clamped = (s_sum[0] > 1e-30) ? s_sum[0] : 1e-30;
+        double lse = (double)g_max + log(sum_clamped);
+        float logprob = (float)((double)chosen_s - lse);
+        out_pair[0] = chosen_idx;
+        out_pair[1] = __float_as_uint(logprob);
+    }
+}
+
+// ============================================================================
 // 8. Fused T=1 Decode Micro-Ops (Zero-Copy / In-Place State / Direct KV Write)
 //    - rmsnorm_f32_to_bf16_t1: Fused fp32ToBf16 + RMSNorm for 1..3 vectors
 //    - attn_prep_kv_t1: Single-launch Q/Rel L2Clip + K/V SConv (static/dyn) +

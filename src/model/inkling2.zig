@@ -208,6 +208,8 @@ const HelperKernels = struct {
     fn_gemv_lm_head_t1: rocm.hip.hipFunction_t,
     fn_logits_greedy_stage1: rocm.hip.hipFunction_t,
     fn_logits_greedy_stage2: rocm.hip.hipFunction_t,
+    fn_logits_sample_stage1: rocm.hip.hipFunction_t,
+    fn_logits_sample_stage2: rocm.hip.hipFunction_t,
     fn_rmsnorm_f32_to_bf16_t1: rocm.hip.hipFunction_t,
     fn_attn_prep_kv_t1: rocm.hip.hipFunction_t,
     fn_sconv_static_res_t1: rocm.hip.hipFunction_t,
@@ -252,6 +254,8 @@ const HelperKernels = struct {
             .fn_gemv_lm_head_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_lm_head_t1"),
             .fn_logits_greedy_stage1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_greedy_stage1"),
             .fn_logits_greedy_stage2 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_greedy_stage2"),
+            .fn_logits_sample_stage1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_sample_stage1"),
+            .fn_logits_sample_stage2 = try hip_ctx.moduleGetFunction(attn_ops_mod, "logits_sample_stage2"),
             .fn_rmsnorm_f32_to_bf16_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "rmsnorm_f32_to_bf16_t1"),
             .fn_attn_prep_kv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_t1"),
             .fn_sconv_static_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "sconv_static_res_t1"),
@@ -692,6 +696,49 @@ const HelperKernels = struct {
             @ptrCast(&p_pm2), @ptrCast(&p_pi2), @ptrCast(&p_ps2), @ptrCast(&p_op), @ptrCast(&a_np),
         };
         try self.hip_ctx.launchKernel(self.fn_logits_greedy_stage2, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
+    }
+
+    fn logitsSampleLse(
+        self: *const HelperKernels,
+        logits: ?*const anyopaque,
+        io_params: ?*const anyopaque,
+        part_max: ?*anyopaque,
+        part_key: ?*anyopaque,
+        part_idx: ?*anyopaque,
+        part_pick_s: ?*anyopaque,
+        part_sum: ?*anyopaque,
+        out_pair: ?*anyopaque,
+        V: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (V == 0) return;
+        const n_parts: u32 = @min(@as(u32, 256), (V + 255) / 256);
+        var p_l = logits;
+        var p_io = io_params;
+        var p_pm = part_max;
+        var p_pk = part_key;
+        var p_pi = part_idx;
+        var p_ps_s = part_pick_s;
+        var p_ps = part_sum;
+        var a_v = V;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_l),    @ptrCast(&p_io), @ptrCast(&p_pm), @ptrCast(&p_pk),
+            @ptrCast(&p_pi),   @ptrCast(&p_ps_s), @ptrCast(&p_ps), @ptrCast(&a_v),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_sample_stage1, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params1);
+
+        var p_pm2: ?*const anyopaque = part_max;
+        var p_pk2: ?*const anyopaque = part_key;
+        var p_pi2: ?*const anyopaque = part_idx;
+        var p_ps_s2: ?*const anyopaque = part_pick_s;
+        var p_ps2: ?*const anyopaque = part_sum;
+        var p_op = out_pair;
+        var a_np = n_parts;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_pm2), @ptrCast(&p_pk2), @ptrCast(&p_pi2), @ptrCast(&p_ps_s2),
+            @ptrCast(&p_ps2), @ptrCast(&p_op),  @ptrCast(&a_np),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_sample_stage2, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
     }
 
     fn rmsnormF32ToBf16T1(
@@ -1674,8 +1721,12 @@ pub const Inkling2Engine = struct {
     /// Cached HIP Graph executables (2-slot cache so base + pinned-prefix graphs don't evict each other).
     decode_graphs: [2]DecodeGraphEntry = .{ .{}, .{} },
     decode_graph_next_slot: u8 = 0,
-    /// Persistent 256-byte GPU buffer for HIP Graph T=1 decode: offset 0 = u32 pos, offset 16 = [2]u32 out_pair.
+    /// Persistent 256-byte GPU buffer for HIP Graph T=1 decode:
+    /// offset 0 = [pos, inv_temp_bits, seed_lo, seed_hi] (16B), offset 16 = [2]u32 out_pair (8B).
     decode_graph_io_gpu: ?*anyopaque = null,
+    /// Persistent GPU buffer caching shared-prefix prefill logits `[V]` FP32 for `sampleGroup()`.
+    prefill_logits_gpu: ?*anyopaque = null,
+    prefill_logits_cap_bytes: usize = 0,
     /// Reusable internal KV cache for `sample(..., external_kv = null)` (avoids 288 hipMalloc/hipFree per call
     /// and preserves stable KV GPU pointers so captured HIP Graphs hit 100% across `sample()` calls).
     cached_kv: ?HybridKvCache = null,
@@ -1859,6 +1910,7 @@ pub const Inkling2Engine = struct {
         self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
         self.invalidateDecodeGraph();
         if (self.decode_graph_io_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.prefill_logits_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.cached_kv) |*kvc| kvc.deinit();
         if (self.muon_scratch) |*ms| ms.deinit(&self.hip_ctx);
         if (self.norm_sq_gpu) |p| self.hip_ctx.free(p) catch {};
@@ -1898,7 +1950,7 @@ pub const Inkling2Engine = struct {
         return @ptrCast(@alignCast(self.pinned_sample_host.?));
     }
 
-    fn ensurePinnedSamplePos(self: *Inkling2Engine) !*u32 {
+    fn ensurePinnedSampleIo(self: *Inkling2Engine) !*[4]u32 {
         _ = try self.ensurePinnedSamplePair();
         const base: [*]u8 = @ptrCast(self.pinned_sample_host.?);
         return @ptrCast(@alignCast(base + 16));
@@ -1909,6 +1961,52 @@ pub const Inkling2Engine = struct {
             self.decode_graph_io_gpu = try self.hip_ctx.malloc(256);
         }
         return self.decode_graph_io_gpu.?;
+    }
+
+    fn ensurePrefillLogitsGpu(self: *Inkling2Engine, needed_bytes: usize) !*anyopaque {
+        const req = @max(needed_bytes, 256);
+        if (self.prefill_logits_cap_bytes < req or self.prefill_logits_gpu == null) {
+            if (self.prefill_logits_gpu) |old| self.hip_ctx.free(old) catch {};
+            self.prefill_logits_gpu = try self.hip_ctx.malloc(req);
+            self.prefill_logits_cap_bytes = req;
+        }
+        return self.prefill_logits_gpu.?;
+    }
+
+    fn sampleFromSavedLogitsGpu(
+        self: *Inkling2Engine,
+        logits_gpu: *const anyopaque,
+        inv_temp_bits: u32,
+        step_seed: u64,
+    ) !SamplePick {
+        const V: u32 = self.cfg.unpadded_vocab_size;
+        if (V == 0) return .{ .token = 0, .logprob = 0.0 };
+        const mark = self.arena.mark();
+        defer self.arena.resetTo(mark);
+
+        const io_gpu = try self.ensureDecodeGraphIoGpu();
+        const out_pair_gpu: *anyopaque = rocm.hip.ptrAdd(io_gpu, 16).?;
+        const host_io = try self.ensurePinnedSampleIo();
+        host_io[0] = 0;
+        host_io[1] = inv_temp_bits;
+        host_io[2] = @truncate(step_seed);
+        host_io[3] = @truncate(step_seed >> 32);
+        try self.hip_ctx.memcpyAsync(io_gpu, @ptrCast(host_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+
+        const part_max = try self.arena.alloc(256 * @sizeOf(f32));
+        const part_key = try self.arena.alloc(256 * @sizeOf(f32));
+        const part_idx = try self.arena.alloc(256 * @sizeOf(u32));
+        const part_pick_s = try self.arena.alloc(256 * @sizeOf(f32));
+        const part_sum = try self.arena.alloc(256 * @sizeOf(f64));
+        try self.helpers.logitsSampleLse(logits_gpu, io_gpu, part_max, part_key, part_idx, part_pick_s, part_sum, out_pair_gpu, V, self.compute_stream);
+
+        const host_pair = try self.ensurePinnedSamplePair();
+        try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair_gpu, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+        try self.hip_ctx.streamSynchronize(self.compute_stream);
+        return .{
+            .token = host_pair[0],
+            .logprob = @bitCast(host_pair[1]),
+        };
     }
 
     fn invalidateDecodeGraph(self: *Inkling2Engine) void {
@@ -4206,15 +4304,16 @@ pub const Inkling2Engine = struct {
 
         const V: usize = self.cfg.unpadded_vocab_size;
         const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
-        const use_gpu_greedy = (prefill_len > 0) and (params.temperature <= 1e-6) and
+        const use_gpu_sample = (prefill_len > 0) and
             (params.grammar == null) and
             !(params.loopcd.enabled and params.loopcd.mode == .logits) and
-            (self.cfg.hidden_size <= 4096);
+            (self.cfg.hidden_size <= 4096) and
+            ((params.temperature <= 1e-6) or (params.top_p >= 1.0 - 1e-6 and params.top_k == 0));
 
-        const logits_expert: []f32 = if (use_gpu_greedy) &.{} else try self.allocator.alloc(f32, V);
-        defer if (!use_gpu_greedy) self.allocator.free(logits_expert);
-        const logits_amateur: []f32 = if (use_gpu_greedy) &.{} else try self.allocator.alloc(f32, V);
-        defer if (!use_gpu_greedy) self.allocator.free(logits_amateur);
+        const logits_expert: []f32 = if (use_gpu_sample) &.{} else try self.allocator.alloc(f32, V);
+        defer if (!use_gpu_sample) self.allocator.free(logits_expert);
+        const logits_amateur: []f32 = if (use_gpu_sample) &.{} else try self.allocator.alloc(f32, V);
+        defer if (!use_gpu_sample) self.allocator.free(logits_amateur);
 
         var out_tokens: std.ArrayList(u32) = .empty;
         errdefer out_tokens.deinit(self.allocator);
@@ -4227,8 +4326,10 @@ pub const Inkling2Engine = struct {
         // Prefill `[soft_prompt, prompt_tokens]`
         var loopcd_applied = false;
         var gpu_pick: SamplePick = .{ .token = 0, .logprob = 0.0 };
-        const gpu_pick_ptr: ?*SamplePick = if (use_gpu_greedy) &gpu_pick else null;
+        const gpu_pick_ptr: ?*SamplePick = if (use_gpu_sample) &gpu_pick else null;
+        const inv_temp_bits: u32 = if (params.temperature > 1e-6) @bitCast(@as(f32, 1.0 / params.temperature)) else 0;
         if (prefill_len > 0) {
+            const step_seed0: u64 = if (inv_temp_bits != 0) splitmix64Host(params.seed) else 0;
             loopcd_applied = try self.runInferenceStep(
                 prompt_tokens,
                 soft_prompt,
@@ -4240,6 +4341,8 @@ pub const Inkling2Engine = struct {
                 logits_expert,
                 logits_amateur,
                 gpu_pick_ptr,
+                .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed0 },
+                null,
             );
             kv_cache.seq_len = prefill_len;
         }
@@ -4247,12 +4350,12 @@ pub const Inkling2Engine = struct {
         // Autoregressive decode loop
         var gen: u32 = 0;
         while (gen < params.max_tokens) : (gen += 1) {
-            if (!use_gpu_greedy) {
+            if (!use_gpu_sample) {
                 if (params.grammar) |gm| {
                     gm.maskLogits(logits_expert);
                 }
             }
-            const pick = if (use_gpu_greedy) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
+            const pick = if (use_gpu_sample) gpu_pick else applyLoopCDAndSample(logits_expert, logits_amateur, params, loopcd_applied, rng);
             try out_tokens.append(self.allocator, pick.token);
             try out_logprobs.append(self.allocator, pick.logprob);
 
@@ -4275,6 +4378,10 @@ pub const Inkling2Engine = struct {
             if (gen + 1 >= params.max_tokens) break;
 
             const single = [_]u32{pick.token};
+            const step_seed_next: u64 = if (inv_temp_bits != 0)
+                splitmix64Host(params.seed ^ (@as(u64, gen + 1) *% 0x9E3779B97F4A7C15))
+            else
+                0;
             loopcd_applied = try self.runInferenceStep(
                 &single,
                 null,
@@ -4286,6 +4393,8 @@ pub const Inkling2Engine = struct {
                 logits_expert,
                 logits_amateur,
                 gpu_pick_ptr,
+                .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed_next },
+                null,
             );
             kv_cache.seq_len += 1;
         }
@@ -4302,6 +4411,8 @@ pub const Inkling2Engine = struct {
 
     /// Sample a group of `num_samples` completions from a shared prompt (e.g., GRPO/RL rollouts).
     /// Sequence `i` uses deterministic seed `params.seed +% @as(u64, @intCast(i)) *% 1009`.
+    /// Uses shared-prefix prefill (prefills prompt ONCE, snapshots GPU SConv states + prefill logits,
+    /// and decodes all `G` rollouts via the GPU-stochastic HIP Graph!) when eligible.
     /// Caller owns the returned slice (`self.allocator.free(res)`) and must call `.deinit()` on each element.
     pub fn sampleGroup(
         self: *Inkling2Engine,
@@ -4317,10 +4428,157 @@ pub const Inkling2Engine = struct {
             for (results[0..built]) |*r| r.deinit();
             self.allocator.free(results);
         }
+
+        try self.cfg.validateLoopOverride(params.num_passes, params.loop_share_cache, params.loopcd, false);
+        const passes = self.cfg.loop_config.clampPasses(params.num_passes);
+        const share_kv = params.loop_share_cache orelse self.cfg.loop_config.loop_share_cache;
+        const K_sp: u32 = if (soft_prompt) |sp| sp.num_tokens else 0;
+        const pin_len: u32 = if (soft_prompt) |sp| sp.pinnedPrefixLen() else 0;
+        const prefill_len: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len));
+        const max_seq: u32 = prefill_len + params.max_tokens + 4;
+
+        const use_gpu_sample = (prefill_len > 0) and
+            (params.grammar == null) and
+            !(params.loopcd.enabled and params.loopcd.mode == .logits) and
+            (self.cfg.hidden_size <= 4096) and
+            ((params.temperature <= 1e-6) or (params.top_p >= 1.0 - 1e-6 and params.top_k == 0));
+        const no_swa_wrap = (self.cfg.sliding_window_size == 0) or (prefill_len + params.max_tokens <= self.cfg.sliding_window_size);
+        const can_share_prefix = (n > 1) and use_gpu_sample and no_swa_wrap and (params.max_tokens > 0);
+
+        if (!can_share_prefix) {
+            for (0..n) |i| {
+                var p = params;
+                p.seed = params.seed +% @as(u64, @intCast(i)) *% 1009;
+                results[i] = try self.sample(prompt_tokens, p, soft_prompt, null);
+                built += 1;
+            }
+            return results;
+        }
+
+        // Fast shared-prefix GRPO rollout path:
+        // 1. Prefill `[soft_prompt, prompt_tokens]` ONCE into `kv_cache`, saving prefill logits & GPU SConv snapshot.
+        // 2. For each rollout `i = 0..G-1`, rewind SConv on GPU (~6 us D2D) and decode with the captured HIP Graph!
+        var owned_kv: ?HybridKvCache = null;
+        defer if (owned_kv) |*kvc| kvc.deinit();
+
+        const kv_cache: *HybridKvCache = if (max_seq <= 1024) blk: {
+            const need_alloc = if (self.cached_kv) |*kvc|
+                !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq)
+            else
+                true;
+            if (need_alloc) {
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                self.invalidateDecodeGraph();
+                if (self.cached_kv) |*old| {
+                    old.deinit();
+                    self.cached_kv = null;
+                }
+                const alloc_max_seq: u32 = @max(max_seq, 512);
+                self.cached_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, alloc_max_seq, passes, share_kv);
+            }
+            break :blk &self.cached_kv.?;
+        } else blk: {
+            owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
+            break :blk &owned_kv.?;
+        };
+        kv_cache.pinned_prefix_len = pin_len;
+        try kv_cache.reset(self.compute_stream);
+
+        const V: usize = self.cfg.unpadded_vocab_size;
+        const inv_temp_bits: u32 = if (params.temperature > 1e-6) @bitCast(@as(f32, 1.0 / params.temperature)) else 0;
+        const saved_logits_gpu: ?*anyopaque = if (inv_temp_bits != 0 and V > 0)
+            try self.ensurePrefillLogitsGpu(V * @sizeOf(f32))
+        else
+            null;
+
+        var first_pick: SamplePick = .{ .token = 0, .logprob = 0.0 };
+        const step_seed0: u64 = if (inv_temp_bits != 0) splitmix64Host(params.seed) else 0;
+        const loopcd_applied = try self.runInferenceStep(
+            prompt_tokens,
+            soft_prompt,
+            0,
+            passes,
+            pin_len,
+            params.loopcd,
+            kv_cache,
+            &.{},
+            &.{},
+            &first_pick,
+            .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed0 },
+            saved_logits_gpu,
+        );
+        kv_cache.seq_len = prefill_len;
+        try kv_cache.savePrefixSnapshotGpu(self.compute_stream);
+
         for (0..n) |i| {
-            var p = params;
-            p.seed = params.seed +% @as(u64, @intCast(i)) *% 1009;
-            results[i] = try self.sample(prompt_tokens, p, soft_prompt, null);
+            const seq_seed = params.seed +% @as(u64, @intCast(i)) *% 1009;
+            if (i > 0) {
+                try kv_cache.restorePrefixSnapshotGpu(self.compute_stream);
+            }
+
+            const pick0: SamplePick = if (i == 0 or inv_temp_bits == 0 or saved_logits_gpu == null)
+                first_pick
+            else
+                try self.sampleFromSavedLogitsGpu(saved_logits_gpu.?, inv_temp_bits, splitmix64Host(seq_seed));
+
+            var out_tokens: std.ArrayList(u32) = .empty;
+            errdefer out_tokens.deinit(self.allocator);
+            var out_logprobs: std.ArrayList(f32) = .empty;
+            errdefer out_logprobs.deinit(self.allocator);
+
+            try out_tokens.ensureTotalCapacity(self.allocator, params.max_tokens);
+            try out_logprobs.ensureTotalCapacity(self.allocator, params.max_tokens);
+
+            var cur_pick = pick0;
+            var gen: u32 = 0;
+            while (gen < params.max_tokens) : (gen += 1) {
+                try out_tokens.append(self.allocator, cur_pick.token);
+                try out_logprobs.append(self.allocator, cur_pick.logprob);
+
+                if (cur_pick.token == self.cfg.eos_token_id) break;
+                if (params.stop_token_id) |st| {
+                    if (cur_pick.token == st) break;
+                }
+                var hit_extra_stop = false;
+                for (params.extra_stop_tokens) |est| {
+                    if (cur_pick.token == est) {
+                        hit_extra_stop = true;
+                        break;
+                    }
+                }
+                if (hit_extra_stop) break;
+                if (gen + 1 >= params.max_tokens) break;
+
+                const single = [_]u32{cur_pick.token};
+                const step_seed_next: u64 = if (inv_temp_bits != 0)
+                    splitmix64Host(seq_seed ^ (@as(u64, gen + 1) *% 0x9E3779B97F4A7C15))
+                else
+                    0;
+                _ = try self.runInferenceStep(
+                    &single,
+                    null,
+                    kv_cache.seq_len,
+                    passes,
+                    pin_len,
+                    params.loopcd,
+                    kv_cache,
+                    &.{},
+                    &.{},
+                    &cur_pick,
+                    .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed_next },
+                    null,
+                );
+                kv_cache.seq_len += 1;
+            }
+
+            results[i] = .{
+                .allocator = self.allocator,
+                .tokens = try out_tokens.toOwnedSlice(self.allocator),
+                .logprobs = try out_logprobs.toOwnedSlice(self.allocator),
+                .active_passes = passes,
+                .loop_share_cache = share_kv,
+                .loopcd_applied = loopcd_applied,
+            };
             built += 1;
         }
         return results;
@@ -4329,7 +4587,7 @@ pub const Inkling2Engine = struct {
     /// Runs Prelude -> Loop Core (P passes, capturing amateur state if LoopCD enabled) -> Coda -> LM Head
     /// for either prefill (`T >= 1`) or single-token decode (`T == 1`), returning the last-token logits
     /// in `logits_expert_out` (and `logits_amateur_out` when `loopcd.mode == .logits`) or writing
-    /// greedy `(token, logprob)` directly into `greedy_pick_out` without copying full vocab logits D2H.
+    /// greedy/stochastic `(token, logprob)` directly into `greedy_pick_out` without copying full vocab logits D2H.
     fn runInferenceStep(
         self: *Inkling2Engine,
         tokens: []const u32,
@@ -4342,6 +4600,8 @@ pub const Inkling2Engine = struct {
         logits_expert_out: []f32,
         logits_amateur_out: []f32,
         greedy_pick_out: ?*SamplePick,
+        gpu_sample_spec: GpuSampleSpec,
+        save_logits_gpu: ?*anyopaque,
     ) !bool {
         self.arena.reset();
 
@@ -4366,9 +4626,10 @@ pub const Inkling2Engine = struct {
         const use_loopcd = loopcd.enabled and passes >= 2 and loopcd.contrast_pass >= 1 and loopcd.contrast_pass < passes;
         const hq_max: u32 = @max(self.cfg.numHeads(0), self.cfg.numHeads(self.cfg.num_hidden_layers - 1));
         const dh_max: u32 = @max(self.cfg.headDim(0), self.cfg.headDim(self.cfg.num_hidden_layers - 1));
-        const can_use_graph = (T == 1) and (pos_offset > 0) and (pos_offset + 1 <= 512) and
+        const within_swa_linear = (self.cfg.sliding_window_size == 0) or (pos_offset + 1 <= self.cfg.sliding_window_size);
+        const can_use_graph = (T == 1) and (pos_offset > 0) and within_swa_linear and
             (pos_offset + 1 <= kv_cache.max_seq_len) and (soft_prompt == null) and
-            !use_loopcd and (greedy_pick_out != null) and
+            !use_loopcd and (greedy_pick_out != null) and (save_logits_gpu == null) and
             (D <= 4096) and (self.cfg.intermediate_size <= 2048) and
             (self.cfg.n_routed_experts <= 512) and (self.cfg.num_experts_per_tok <= 16) and
             (hq_max * dh_max <= 4096) and
@@ -4394,13 +4655,16 @@ pub const Inkling2Engine = struct {
             const pos_gpu: *anyopaque = io_gpu;
             const out_pair_gpu: *anyopaque = rocm.hip.ptrAdd(io_gpu, 16).?;
             const host_pair = try self.ensurePinnedSamplePair();
-            const host_pos = try self.ensurePinnedSamplePos();
-            host_pos.* = pos_offset;
+            const host_io = try self.ensurePinnedSampleIo();
+            host_io[0] = pos_offset;
+            host_io[1] = gpu_sample_spec.inv_temp_bits;
+            host_io[2] = @truncate(gpu_sample_spec.step_seed);
+            host_io[3] = @truncate(gpu_sample_spec.step_seed >> 32);
 
-            // Fast path: HIP Graph replay (1 driver call for all ~650 decode kernels!)
+            // Fast path: HIP Graph replay (1 driver call for all ~650 decode kernels — greedy AND stochastic!)
             if (self.findDecodeGraph(graph_key)) |entry| {
                 try self.hip_ctx.memcpyAsync(entry.embed_gpu.?, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
-                try self.hip_ctx.memcpyAsync(pos_gpu, @ptrCast(host_pos), @sizeOf(u32), .HostToDevice, self.compute_stream);
+                try self.hip_ctx.memcpyAsync(pos_gpu, @ptrCast(host_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
                 try self.hip_ctx.graphLaunch(entry.exec, self.compute_stream);
                 try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair_gpu, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
                 try self.hip_ctx.streamSynchronize(self.compute_stream);
@@ -4420,8 +4684,8 @@ pub const Inkling2Engine = struct {
         const hidden_bf16 = try self.arena.alloc(embed_bytes);
         try self.hip_ctx.memcpyAsync(hidden_bf16, @ptrCast(pinned_bf16.ptr), embed_bytes, .HostToDevice, self.compute_stream);
         if (can_use_graph) {
-            const host_pos = try self.ensurePinnedSamplePos();
-            try self.hip_ctx.memcpyAsync(self.decode_graph_io_gpu.?, @ptrCast(host_pos), @sizeOf(u32), .HostToDevice, self.compute_stream);
+            const host_io = try self.ensurePinnedSampleIo();
+            try self.hip_ctx.memcpyAsync(self.decode_graph_io_gpu.?, @ptrCast(host_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
             try self.hip_ctx.streamBeginCapture(self.compute_stream, .ThreadLocal);
         }
         var capturing_graph = can_use_graph;
@@ -4594,7 +4858,7 @@ pub const Inkling2Engine = struct {
         }
 
         // 4. Expert Coda + Final BlockAttnRes + Final Norm + Last-Token LM Head (readonly_cache = false)
-        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out, greedy_pick_out, graph_pos_gpu, graph_out_pair_gpu);
+        try self.runCodaAndHead(cur_h, cur_blocks, cur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, false, logits_expert_out, greedy_pick_out, gpu_sample_spec, save_logits_gpu, graph_pos_gpu, graph_out_pair_gpu);
 
         if (capturing_graph) {
             const graph = try self.hip_ctx.streamEndCapture(self.compute_stream);
@@ -4615,7 +4879,7 @@ pub const Inkling2Engine = struct {
 
         // 5. Branch C: LoopCD-Logits runs amateur Coda + LM Head with `readonly_cache = true` (zero KV/SConv mutation!)
         if (use_loopcd and loopcd.mode == .logits) {
-            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out, null, null, null);
+            try self.runCodaAndHead(amateur_h.?, amateur_blocks.?, amateur_n_blocks, T, pos_offset, passes - 1, pinned_prefix_len, kv_cache, true, logits_amateur_out, null, .{}, null, null, null);
         }
 
         return use_loopcd;
@@ -4634,6 +4898,8 @@ pub const Inkling2Engine = struct {
         readonly_cache: bool,
         last_logits_out: []f32,
         greedy_pick_out: ?*SamplePick,
+        gpu_sample_spec: GpuSampleSpec,
+        save_logits_gpu: ?*anyopaque,
         graph_pos_gpu: ?*const anyopaque,
         graph_out_pair_gpu: ?*anyopaque,
     ) !void {
@@ -4690,13 +4956,31 @@ pub const Inkling2Engine = struct {
             // Custom 4-rows/warp Wave32 BF16 GEMV + fused softcap on GPU (bypasses slow M=1 hipBLASLt & CPU tanh!)
             try self.helpers.gemvLmHeadT1(last_norm_bf16, self.weights.lm_head_w, logits_gpu, V, D, cap, self.compute_stream);
 
+            if (save_logits_gpu) |dst_logits| {
+                try self.hip_ctx.memcpyAsync(dst_logits, logits_gpu, @as(usize, V) * @sizeOf(f32), .DeviceToDevice, self.compute_stream);
+            }
+
             if (greedy_pick_out) |gp| {
-                // Exact GPU greedy argmax + FP64-accumulated LSE -> 8-byte pinned D2H readback!
+                // Exact GPU greedy/stochastic sampler + FP64-accumulated LSE -> 8-byte pinned D2H readback!
+                const io_gpu: *anyopaque = if (graph_pos_gpu != null)
+                    self.decode_graph_io_gpu.?
+                else blk: {
+                    const buf = try self.ensureDecodeGraphIoGpu();
+                    const host_io = try self.ensurePinnedSampleIo();
+                    host_io[0] = pos_offset;
+                    host_io[1] = gpu_sample_spec.inv_temp_bits;
+                    host_io[2] = @truncate(gpu_sample_spec.step_seed);
+                    host_io[3] = @truncate(gpu_sample_spec.step_seed >> 32);
+                    try self.hip_ctx.memcpyAsync(buf, @ptrCast(host_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+                    break :blk buf;
+                };
                 const part_max = try self.arena.alloc(256 * @sizeOf(f32));
+                const part_key = try self.arena.alloc(256 * @sizeOf(f32));
                 const part_idx = try self.arena.alloc(256 * @sizeOf(u32));
+                const part_pick_s = try self.arena.alloc(256 * @sizeOf(f32));
                 const part_sum = try self.arena.alloc(256 * @sizeOf(f64));
                 const out_pair = if (graph_out_pair_gpu) |gop| gop else try self.arena.alloc(2 * @sizeOf(u32));
-                try self.helpers.logitsGreedyArgmaxLse(logits_gpu, part_max, part_idx, part_sum, out_pair, V, self.compute_stream);
+                try self.helpers.logitsSampleLse(logits_gpu, io_gpu, part_max, part_key, part_idx, part_pick_s, part_sum, out_pair, V, self.compute_stream);
 
                 if (graph_out_pair_gpu != null) {
                     // During HIP Graph capture, D2H readback and sync happen after hipGraphLaunch.
@@ -4737,6 +5021,18 @@ const SamplePick = struct {
     token: u32,
     logprob: f32,
 };
+
+const GpuSampleSpec = struct {
+    inv_temp_bits: u32 = 0, // 0 = greedy, else @bitCast(1.0 / temperature)
+    step_seed: u64 = 0,
+};
+
+fn splitmix64Host(x_in: u64) u64 {
+    var x = x_in +% 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
 
 /// Apply LoopCD-Logits (with optional Apple adaptive margin + POSTECH APC cutoff) and sample a token,
 /// returning BOTH the sampled token ID and its exact guided `log_softmax(z')` behavior logprob.

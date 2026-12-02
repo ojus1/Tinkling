@@ -35,6 +35,10 @@ pub const PrefixSnapshot = struct {
     prefix_len: u32 = 0,
     /// Host copy of all per-visit SConv states at `prefix_len`.
     conv_backup: []u8 = &.{},
+    /// GPU copy of all per-visit SConv states at `prefix_len` (~5.5 MiB, zero-PCIe D2D rewind).
+    conv_backup_gpu: ?*anyopaque = null,
+    conv_backup_gpu_bytes: usize = 0,
+    gpu_valid: bool = false,
     valid: bool = false,
 };
 
@@ -177,6 +181,9 @@ pub const HybridKvCache = struct {
         }
         if (self.prefix_snapshot.conv_backup.len > 0) {
             self.allocator.free(self.prefix_snapshot.conv_backup);
+        }
+        if (self.prefix_snapshot.conv_backup_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
         }
         self.allocator.free(self.kv_slots);
         self.allocator.free(self.conv_slots);
@@ -341,6 +348,53 @@ pub const HybridKvCache = struct {
             try self.hip_ctx.memcpyAsync(c.attn_state, @ptrCast(self.prefix_snapshot.conv_backup.ptr + off), c.hidden_state_bytes, .HostToDevice, stream);
             off += c.hidden_state_bytes;
             try self.hip_ctx.memcpyAsync(c.mlp_state, @ptrCast(self.prefix_snapshot.conv_backup.ptr + off), c.hidden_state_bytes, .HostToDevice, stream);
+            off += c.hidden_state_bytes;
+        }
+        self.seq_len = self.prefix_snapshot.prefix_len;
+    }
+
+    /// Fast GPU-only snapshot of `seq_len` and SConv states (~5.5 MiB D2D, zero host sync!).
+    pub fn savePrefixSnapshotGpu(self: *HybridKvCache, stream: rocm.hip.hipStream_t) !void {
+        var total_bytes: usize = 0;
+        for (self.conv_slots) |c| {
+            total_bytes += 2 * c.kv_state_bytes + 2 * c.hidden_state_bytes;
+        }
+        if (self.prefix_snapshot.conv_backup_gpu_bytes != total_bytes or self.prefix_snapshot.conv_backup_gpu == null) {
+            if (self.prefix_snapshot.conv_backup_gpu) |old| {
+                self.hip_ctx.free(old) catch {};
+            }
+            self.prefix_snapshot.conv_backup_gpu = try self.hip_ctx.malloc(@max(total_bytes, 256));
+            self.prefix_snapshot.conv_backup_gpu_bytes = total_bytes;
+        }
+        const dst_base = self.prefix_snapshot.conv_backup_gpu.?;
+        var off: usize = 0;
+        for (self.conv_slots) |c| {
+            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst_base, off), c.k_state, c.kv_state_bytes, .DeviceToDevice, stream);
+            off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst_base, off), c.v_state, c.kv_state_bytes, .DeviceToDevice, stream);
+            off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst_base, off), c.attn_state, c.hidden_state_bytes, .DeviceToDevice, stream);
+            off += c.hidden_state_bytes;
+            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(dst_base, off), c.mlp_state, c.hidden_state_bytes, .DeviceToDevice, stream);
+            off += c.hidden_state_bytes;
+        }
+        self.prefix_snapshot.prefix_len = self.seq_len;
+        self.prefix_snapshot.gpu_valid = true;
+    }
+
+    /// Fast GPU-only rewind of `seq_len` and SConv states (~5.5 MiB D2D, zero host sync!).
+    pub fn restorePrefixSnapshotGpu(self: *HybridKvCache, stream: rocm.hip.hipStream_t) !void {
+        if (!self.prefix_snapshot.gpu_valid or self.prefix_snapshot.conv_backup_gpu == null) return error.NoPrefixSnapshot;
+        const src_base = self.prefix_snapshot.conv_backup_gpu.?;
+        var off: usize = 0;
+        for (self.conv_slots) |c| {
+            try self.hip_ctx.memcpyAsync(c.k_state, rocm.hip.constPtrAdd(src_base, off), c.kv_state_bytes, .DeviceToDevice, stream);
+            off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(c.v_state, rocm.hip.constPtrAdd(src_base, off), c.kv_state_bytes, .DeviceToDevice, stream);
+            off += c.kv_state_bytes;
+            try self.hip_ctx.memcpyAsync(c.attn_state, rocm.hip.constPtrAdd(src_base, off), c.hidden_state_bytes, .DeviceToDevice, stream);
+            off += c.hidden_state_bytes;
+            try self.hip_ctx.memcpyAsync(c.mlp_state, rocm.hip.constPtrAdd(src_base, off), c.hidden_state_bytes, .DeviceToDevice, stream);
             off += c.hidden_state_bytes;
         }
         self.seq_len = self.prefix_snapshot.prefix_len;
