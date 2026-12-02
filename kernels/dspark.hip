@@ -30,6 +30,7 @@ __device__ __forceinline__ u32 pack_i8_4(int a, int b, int c, int d) {
 
 __device__ __forceinline__ u32x2 unpack_i8x4_to_bf16x4(u32 w) {
     // Every integer in [-127, 127] is 100% exact in IEEE-754 BF16 (low 16 bits of FP32 are zero).
+    // RDNA3 v_perm_b32 packs hi16(f1) | (hi16(f0) >> 16) in 1 single cycle (saves 4 VALU ops per 4 weights).
     const int s0 = (int)(signed char)(w & 0xFFu);
     const int s1 = (int)(signed char)((w >> 8) & 0xFFu);
     const int s2 = (int)(signed char)((w >> 16) & 0xFFu);
@@ -39,8 +40,8 @@ __device__ __forceinline__ u32x2 unpack_i8x4_to_bf16x4(u32 w) {
     const u32 f2 = __float_as_uint((float)s2);
     const u32 f3 = __float_as_uint((float)s3);
     u32x2 out;
-    out[0] = (f0 >> 16) | (f1 & 0xFFFF0000u);
-    out[1] = (f2 >> 16) | (f3 & 0xFFFF0000u);
+    out[0] = __builtin_amdgcn_perm(f1, f0, 0x07060302u);
+    out[1] = __builtin_amdgcn_perm(f3, f2, 0x07060302u);
     return out;
 }
 
@@ -436,7 +437,8 @@ extern "C" __global__ __launch_bounds__(32) void dspark_qk_norm_rope_write_kv_ct
     u32 cap0,
     u32 cap1,
     u32 cap2,
-    u32 pos_offset,
+    const u32* __restrict__ pos_offset_ptr,
+    u32 pos_offset_val,
     u32 T,
     u32 H_kv,
     u32 D_h,
@@ -452,7 +454,9 @@ extern "C" __global__ __launch_bounds__(32) void dspark_qk_norm_rope_write_kv_ct
     const u32 h = idx - t * H_kv;
     const u32 stride = H_kv * D_h;
     const u32 cap = (li == 0u) ? cap0 : (li == 1u) ? cap1 : cap2;
-    const u32 slot = (pos_offset + t) % cap;
+    const u32 pos_offset = (pos_offset_ptr != nullptr) ? pos_offset_ptr[0] : pos_offset_val;
+    const u32 pos_u = pos_offset + t;
+    const u32 slot = ((cap & (cap - 1u)) == 0u) ? (pos_u & (cap - 1u)) : (pos_u % cap);
 
     const u16* k_src = k_ctx_3l + ((u64)li * T + t) * stride + (u64)h * D_h;
     const u16* nw = (li == 0u) ? knw0 : (li == 1u) ? knw1 : knw2;
@@ -460,7 +464,7 @@ extern "C" __global__ __launch_bounds__(32) void dspark_qk_norm_rope_write_kv_ct
 
     const u32 lane = threadIdx.x;
     const u32 half = D_h >> 1;
-    const float pos = (float)(pos_offset + t);
+    const float pos = (float)pos_u;
 
     float x_lo[2], x_hi[2];
     float sq = 0.0f;
@@ -499,12 +503,16 @@ extern "C" __global__ __launch_bounds__(32) void dspark_qk_norm_rope_write_kv_ct
     if (copy_v != 0u) {
         const u16* v_src = v_ctx_3l + ((u64)li * T + t) * stride + (u64)h * D_h;
         u16* v_dst = ((li == 0u) ? v_cache0 : (li == 1u) ? v_cache1 : v_cache2) + (u64)slot * stride + (u64)h * D_h;
-        #pragma unroll
-        for (u32 p = 0u; p < 2u; ++p) {
-            const u32 i = lane + p * 32u;
-            if (i < half) {
-                v_dst[i]        = v_src[i];
-                v_dst[i + half] = v_src[i + half];
+        if (D_h == 128u) {
+            reinterpret_cast<u32x2*>(v_dst)[lane] = reinterpret_cast<const u32x2*>(v_src)[lane];
+        } else {
+            #pragma unroll
+            for (u32 p = 0u; p < 2u; ++p) {
+                const u32 i = lane + p * 32u;
+                if (i < half) {
+                    v_dst[i]        = v_src[i];
+                    v_dst[i + half] = v_src[i + half];
+                }
             }
         }
     }
@@ -1957,7 +1965,8 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_kv_ctx_3layer(
     u32 cap0,
     u32 cap1,
     u32 cap2,
-    u32 pos_offset,
+    const u32* __restrict__ pos_offset_ptr,
+    u32 pos_offset_val,
     u32 M,
     u32 N_kv,
     u32 K
@@ -2076,10 +2085,13 @@ extern "C" __global__ __launch_bounds__(256) void dspark_smallm_kv_ctx_3layer(
     } else {
         u16* v_dst = (li == 0u) ? v_cache0 : (li == 1u) ? v_cache1 : v_cache2;
         const u32 cap = (li == 0u) ? cap0 : (li == 1u) ? cap1 : cap2;
+        const u32 pos_offset = (pos_offset_ptr != nullptr) ? pos_offset_ptr[0] : pos_offset_val;
+        const bool pow2_cap = ((cap & (cap - 1u)) == 0u);
+        const u32 cap_mask = cap - 1u;
         for (u32 b = 0u; b < M; ++b) {
             float v = warp_reduce_sum(acc[b]);
             if (lane == 0u) {
-                const u32 slot = (pos_offset + b) % cap;
+                const u32 slot = pow2_cap ? ((pos_offset + b) & cap_mask) : ((pos_offset + b) % cap);
                 v_dst[(u64)slot * N_kv + y_col] = f32_to_bf16(v);
             }
         }
@@ -2362,7 +2374,7 @@ extern "C" __global__ __launch_bounds__(256) void dspark_rnn_gates(
     float o_raw = proj[2u * R + i];
     float st = bf16_to_f32(state_in[i]);
     // Exact BF16 rounding matching SGLang `_rnn_gates`
-    float gate = bf16_round(1.0f / (1.0f + expf(-g_raw)));
+    float gate = bf16_round(1.0f / (1.0f + exp2f(-g_raw * 1.4426950408889634f)));
     float kept = bf16_round(gate * st);
     float blend = bf16_round(bf16_round(1.0f - gate) * bf16_round(tanhf(c_raw)));
     state_out[i] = f32_to_bf16(kept + blend);
@@ -3437,7 +3449,7 @@ extern "C" __global__ __launch_bounds__(256) void dspark_b8_gate_up_swiglu_i8(
             if (lane == 0u) {
                 g *= sc_g;
                 u *= sc_u;
-                float sg = g / (1.0f + expf(-g));
+                float sg = g / (1.0f + exp2f(-g * 1.4426950408889634f));
                 act_bf16[(u64)b * I + row] = f32_to_bf16(sg * u);
             }
         }
@@ -3623,9 +3635,10 @@ extern "C" __global__ __launch_bounds__(256) void dspark_m3_gate_up_swiglu_i8(
         ag0 *= sc_g; au0 *= sc_u;
         ag1 *= sc_g; au1 *= sc_u;
         ag2 *= sc_g; au2 *= sc_u;
-        act_bf16[(u64)0u * I + row] = f32_to_bf16((ag0 / (1.0f + expf(-ag0))) * au0);
-        act_bf16[(u64)1u * I + row] = f32_to_bf16((ag1 / (1.0f + expf(-ag1))) * au1);
-        act_bf16[(u64)2u * I + row] = f32_to_bf16((ag2 / (1.0f + expf(-ag2))) * au2);
+        const float LOG2E = 1.4426950408889634f;
+        act_bf16[(u64)0u * I + row] = f32_to_bf16((ag0 / (1.0f + exp2f(-ag0 * LOG2E))) * au0);
+        act_bf16[(u64)1u * I + row] = f32_to_bf16((ag1 / (1.0f + exp2f(-ag1 * LOG2E))) * au1);
+        act_bf16[(u64)2u * I + row] = f32_to_bf16((ag2 / (1.0f + exp2f(-ag2 * LOG2E))) * au2);
     }
 }
 
