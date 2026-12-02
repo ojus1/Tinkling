@@ -563,6 +563,12 @@ pub const DsparkEngine = struct {
             .commit_pos_host = @ptrCast(@alignCast(commit_pos_raw)),
         };
 
+        self.commit_pos_host.* = 0;
+        // Pre-allocate taps & ctx scratch (`cap = 512`, ~22.7 MiB) so cold/cached HTTP turns
+        // never incur runtime hipMalloc/hipFree sync stalls or invalidate commit_graphs[0..3]!
+        _ = try self.ensureTapsBuffer(512);
+        try self.ensureCtxScratch(512);
+
         std.log.info("[DSpark] Loaded mtp.safetensors (W8A16 INT8 3-layer draft + exact BF16 Markov RNN + W8A16 draft LM head, block=8, gamma={d})", .{cfg.verify_gamma});
         return self;
     }
@@ -1175,6 +1181,11 @@ pub const DsparkEngine = struct {
         softcap: f32,
         stream: hip.hipStream_t,
     ) ![8]VerifyPick {
+        // Avoid launching idle blocks (for V=201024, V/4=50256 -> only 197 blocks have work;
+        // for B=4, 96 blocks/row = 384 total WGs = exact 4 WGs/CU with 4x smaller stage2!).
+        const max_useful: u32 = @max(@as(u32, 1), ((V >> 2) + 255) / 256);
+        const nb: u32 = if (B >= 4) @min(@as(u32, 96), max_useful) else @min(ARGMAX_BLOCKS, max_useful);
+
         var lg = logits_f32_gpu;
         var bm = self.argmax_blk_val_gpu;
         var bi = self.argmax_blk_idx_gpu;
@@ -1183,10 +1194,10 @@ pub const DsparkEngine = struct {
         var v_v = V;
         var sc_v = softcap;
         var p1 = [_]?*anyopaque{ @ptrCast(&lg), @ptrCast(&bm), @ptrCast(&bi), @ptrCast(&bs), @ptrCast(&b_v), @ptrCast(&v_v), @ptrCast(&sc_v) };
-        try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage1, .{ ARGMAX_BLOCKS, B, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
+        try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage1, .{ nb, B, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
 
         var pairs = self.verify_pairs_gpu;
-        var nb_v: u32 = ARGMAX_BLOCKS;
+        var nb_v: u32 = nb;
         var p2 = [_]?*anyopaque{ @ptrCast(&bm), @ptrCast(&bi), @ptrCast(&bs), @ptrCast(&pairs), @ptrCast(&b_v), @ptrCast(&nb_v) };
         try self.hip_ctx.launchKernel(self.fn_verify_greedy_stage2, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
 
@@ -1719,7 +1730,7 @@ pub const DsparkEngine = struct {
         var a9 = K;
         var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
         const smem_bytes: u32 = 3 * K * @sizeOf(u16);
-        const grid_x = @min((N + 31) / 32, ARGMAX_BLOCKS);
+        const grid_x = @min((N + 15) / 16, ARGMAX_BLOCKS);
         try self.hip_ctx.launchKernel(self.fn_m3_lm_head_fused_k0_i8, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
         return grid_x;
     }
