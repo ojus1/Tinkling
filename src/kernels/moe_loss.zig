@@ -39,6 +39,16 @@ inline fn isAligned16(ptr: ?*const anyopaque) bool {
     return (@intFromPtr(p) & 15) == 0;
 }
 
+inline fn isAligned8(ptr: ?*const anyopaque) bool {
+    const p = ptr orelse return false;
+    return (@intFromPtr(p) & 7) == 0;
+}
+
+inline fn isAligned4(ptr: ?*const anyopaque) bool {
+    const p = ptr orelse return false;
+    return (@intFromPtr(p) & 3) == 0;
+}
+
 extern "c" fn close(fd: c_int) c_int;
 
 pub const Error = hip_mod.Error || hiprtc_mod.Error || error{
@@ -178,20 +188,29 @@ pub const MoeLossKernels = struct {
 
     // moe_quant.hip
     fn_dequant_nvfp4: hipFunction_t,
+    fn_dequant_nvfp4_vec8: hipFunction_t,
+    fn_dequant_nvfp4_vec16: hipFunction_t,
     fn_dequant_mxfp8: hipFunction_t,
+    fn_dequant_mxfp8_vec8: hipFunction_t,
+    fn_dequant_mxfp8_vec16: hipFunction_t,
     fn_router_topk_fwd: hipFunction_t,
     fn_router_topk_bwd: hipFunction_t,
     fn_chunk_count: hipFunction_t,
     fn_chunk_prefix_sum: hipFunction_t,
     fn_chunk_scatter_indices: hipFunction_t,
     fn_gather_bf16: hipFunction_t,
+    fn_gather_bf16_vec8: hipFunction_t,
     fn_gather_bwd_add: hipFunction_t,
     fn_scatter_add_fwd: hipFunction_t,
     fn_scatter_add_bwd: hipFunction_t,
     fn_swiglu_softcap_fwd: hipFunction_t,
+    fn_swiglu_softcap_fwd_vec8: hipFunction_t,
     fn_swiglu_softcap_bwd: hipFunction_t,
+    fn_swiglu_softcap_bwd_vec8: hipFunction_t,
     fn_fp32_to_bf16: hipFunction_t,
+    fn_fp32_to_bf16_vec8: hipFunction_t,
     fn_bf16_to_fp32: hipFunction_t,
+    fn_bf16_to_fp32_vec8: hipFunction_t,
 
     // loop_res.hip
     fn_block_attn_res_fwd: hipFunction_t,
@@ -206,6 +225,7 @@ pub const MoeLossKernels = struct {
     fn_msg_gate_norm_bwd_add_bf16: hipFunction_t,
     fn_msg_gate_wmma_r64_fwd: hipFunction_t,
     fn_msg_gate_wmma_r64_bwd: hipFunction_t,
+    fn_msg_gate_fused_small_t_fwd: hipFunction_t,
     msg_blas: *MsgGateBlasState,
 
     // loss_optim.hip
@@ -258,20 +278,29 @@ pub const MoeLossKernels = struct {
             .mod_loss_optim = mod_loss,
 
             .fn_dequant_nvfp4 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16"),
+            .fn_dequant_nvfp4_vec8 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16_vec8"),
+            .fn_dequant_nvfp4_vec16 = try hip.moduleGetFunction(mod_moe, "dequant_nvfp4_to_bf16_vec16"),
             .fn_dequant_mxfp8 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16"),
+            .fn_dequant_mxfp8_vec8 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16_vec8"),
+            .fn_dequant_mxfp8_vec16 = try hip.moduleGetFunction(mod_moe, "dequant_mxfp8_to_bf16_vec16"),
             .fn_router_topk_fwd = try hip.moduleGetFunction(mod_moe, "moe_router_topk_fwd"),
             .fn_router_topk_bwd = try hip.moduleGetFunction(mod_moe, "moe_router_topk_bwd"),
             .fn_chunk_count = try hip.moduleGetFunction(mod_moe, "moe_chunk_count_kernel"),
             .fn_chunk_prefix_sum = try hip.moduleGetFunction(mod_moe, "moe_chunk_prefix_sum_kernel"),
             .fn_chunk_scatter_indices = try hip.moduleGetFunction(mod_moe, "moe_chunk_scatter_indices_kernel"),
             .fn_gather_bf16 = try hip.moduleGetFunction(mod_moe, "moe_gather_bf16_kernel"),
+            .fn_gather_bf16_vec8 = try hip.moduleGetFunction(mod_moe, "moe_gather_bf16_vec8"),
             .fn_gather_bwd_add = try hip.moduleGetFunction(mod_moe, "moe_gather_bwd_add_kernel"),
             .fn_scatter_add_fwd = try hip.moduleGetFunction(mod_moe, "moe_scatter_add_fwd_kernel"),
             .fn_scatter_add_bwd = try hip.moduleGetFunction(mod_moe, "moe_scatter_add_bwd_kernel"),
             .fn_swiglu_softcap_fwd = try hip.moduleGetFunction(mod_moe, "moe_swiglu_softcap_fwd"),
+            .fn_swiglu_softcap_fwd_vec8 = try hip.moduleGetFunction(mod_moe, "moe_swiglu_softcap_fwd_vec8"),
             .fn_swiglu_softcap_bwd = try hip.moduleGetFunction(mod_moe, "moe_swiglu_softcap_bwd"),
+            .fn_swiglu_softcap_bwd_vec8 = try hip.moduleGetFunction(mod_moe, "moe_swiglu_softcap_bwd_vec8"),
             .fn_fp32_to_bf16 = try hip.moduleGetFunction(mod_moe, "fp32_to_bf16_kernel"),
+            .fn_fp32_to_bf16_vec8 = try hip.moduleGetFunction(mod_moe, "fp32_to_bf16_vec8"),
             .fn_bf16_to_fp32 = try hip.moduleGetFunction(mod_moe, "bf16_to_fp32_kernel"),
+            .fn_bf16_to_fp32_vec8 = try hip.moduleGetFunction(mod_moe, "bf16_to_fp32_vec8"),
 
             .fn_block_attn_res_fwd = try hip.moduleGetFunction(mod_loop, "block_attn_res_fwd"),
             .fn_block_attn_res_bwd = try hip.moduleGetFunction(mod_loop, "block_attn_res_bwd"),
@@ -285,6 +314,7 @@ pub const MoeLossKernels = struct {
             .fn_msg_gate_norm_bwd_add_bf16 = try hip.moduleGetFunction(mod_loop, "message_gate_norm_bwd_add_bf16"),
             .fn_msg_gate_wmma_r64_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_fwd"),
             .fn_msg_gate_wmma_r64_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_bwd"),
+            .fn_msg_gate_fused_small_t_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_fused_small_t_fwd"),
             .msg_blas = msg_blas,
 
             .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
@@ -359,6 +389,30 @@ pub const MoeLossKernels = struct {
             @ptrCast(&n_rows),
             @ptrCast(&n_cols),
         };
+        if (num_experts <= 65535 and isAligned8(packed_ptr) and isAligned16(out_bf16_ptr)) {
+            const blocks_per_expert = rows * (cols / 16);
+            try self.hip.launchKernel(
+                self.fn_dequant_nvfp4_vec16,
+                .{ ceilDiv(blocks_per_expert, 256), @intCast(num_experts), 1 },
+                .{ 256, 1, 1 },
+                0,
+                stream,
+                &params,
+            );
+            return;
+        }
+        if (num_experts <= 65535 and isAligned4(packed_ptr) and isAligned16(out_bf16_ptr)) {
+            const half_per_expert = rows * (cols / 8);
+            try self.hip.launchKernel(
+                self.fn_dequant_nvfp4_vec8,
+                .{ ceilDiv(half_per_expert, 256), @intCast(num_experts), 1 },
+                .{ 256, 1, 1 },
+                0,
+                stream,
+                &params,
+            );
+            return;
+        }
         try self.hip.launchKernel(self.fn_dequant_nvfp4, .{ ceilDiv(total_blocks, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -379,6 +433,33 @@ pub const MoeLossKernels = struct {
         var p_w = fp8_weights_ptr;
         var p_s = ue8m0_scales_ptr;
         var p_out = out_bf16_ptr;
+
+        if ((cols % 32) == 0 and isAligned16(fp8_weights_ptr) and isAligned16(out_bf16_ptr)) {
+            const total_vec16 = total / 16;
+            var total_v16_ll: i64 = @intCast(total_vec16);
+            var vec_params = [_]?*anyopaque{
+                @ptrCast(&p_w),
+                @ptrCast(&p_s),
+                @ptrCast(&p_out),
+                @ptrCast(&total_v16_ll),
+            };
+            try self.hip.launchKernel(self.fn_dequant_mxfp8_vec16, .{ ceilDiv(total_vec16, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
+            return;
+        }
+
+        if ((cols % 32) == 0 and isAligned8(fp8_weights_ptr) and isAligned16(out_bf16_ptr)) {
+            const total_vec8 = total / 8;
+            var total_v8_ll: i64 = @intCast(total_vec8);
+            var vec_params = [_]?*anyopaque{
+                @ptrCast(&p_w),
+                @ptrCast(&p_s),
+                @ptrCast(&p_out),
+                @ptrCast(&total_v8_ll),
+            };
+            try self.hip.launchKernel(self.fn_dequant_mxfp8_vec8, .{ ceilDiv(total_vec8, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
+            return;
+        }
+
         var n_exp: i32 = @intCast(num_experts);
         var n_rows: i32 = @intCast(rows);
         var n_cols: i32 = @intCast(cols);
@@ -511,7 +592,8 @@ pub const MoeLossKernels = struct {
             var es_i: i32 = @intCast(e_start);
             var ec_i: i32 = @intCast(e_chunk);
             var params = [_]?*anyopaque{ @ptrCast(&p_idx), @ptrCast(&p_cnt), @ptrCast(&tot_i), @ptrCast(&es_i), @ptrCast(&ec_i) };
-            try self.hip.launchKernel(self.fn_chunk_count, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            const count_blocks = @min(ceilDiv(total, 256), 256);
+            try self.hip.launchKernel(self.fn_chunk_count, .{ count_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
         {
             var p_cnt = counts_i32;
@@ -559,6 +641,12 @@ pub const MoeLossKernels = struct {
         var m_i: i32 = @intCast(M_chunk);
         var d_i: i32 = @intCast(D);
         var params = [_]?*anyopaque{ @ptrCast(&p_x), @ptrCast(&p_ids), @ptrCast(&p_out), @ptrCast(&m_i), @ptrCast(&d_i) };
+        if ((D % 8) == 0 and isAligned16(x_bf16) and isAligned16(gathered_bf16)) {
+            const d8 = D / 8;
+            const blk: u32 = if (d8 == 288) 288 else @intCast(@min(256, alignUp(d8, 32)));
+            try self.hip.launchKernel(self.fn_gather_bf16_vec8, .{ @intCast(M_chunk), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
+            return;
+        }
         try self.hip.launchKernel(self.fn_gather_bf16, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -580,7 +668,8 @@ pub const MoeLossKernels = struct {
         var m_i: i32 = @intCast(M_chunk);
         var d_i: i32 = @intCast(D);
         var params = [_]?*anyopaque{ @ptrCast(&p_dg), @ptrCast(&p_ids), @ptrCast(&p_dx), @ptrCast(&m_i), @ptrCast(&d_i) };
-        try self.hip.launchKernel(self.fn_gather_bwd_add, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        const blk: u32 = @intCast(@min(256, alignUp(D, 32)));
+        try self.hip.launchKernel(self.fn_gather_bwd_add, .{ @intCast(M_chunk), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
     }
 
     pub fn moeScatterAddFwd(
@@ -603,7 +692,8 @@ pub const MoeLossKernels = struct {
         var m_i: i32 = @intCast(M_chunk);
         var d_i: i32 = @intCast(D);
         var params = [_]?*anyopaque{ @ptrCast(&p_eo), @ptrCast(&p_ids), @ptrCast(&p_w), @ptrCast(&p_out), @ptrCast(&m_i), @ptrCast(&d_i) };
-        try self.hip.launchKernel(self.fn_scatter_add_fwd, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        const blk: u32 = @intCast(@min(256, alignUp(D, 32)));
+        try self.hip.launchKernel(self.fn_scatter_add_fwd, .{ @intCast(M_chunk), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
     }
 
     pub fn moeScatterAddBwd(
@@ -638,7 +728,8 @@ pub const MoeLossKernels = struct {
             @ptrCast(&p_w),   @ptrCast(&p_deo), @ptrCast(&p_dw),  @ptrCast(&m_i),
             @ptrCast(&d_i),   @ptrCast(&k_i),
         };
-        try self.hip.launchKernel(self.fn_scatter_add_bwd, .{ @intCast(M_chunk), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        const blk: u32 = if ((D % 8) == 0 and (D / 8) == 288 and isAligned16(d_out_bf16) and isAligned16(expert_out_bf16) and isAligned16(d_expert_out_bf16)) 288 else 256;
+        try self.hip.launchKernel(self.fn_scatter_add_bwd, .{ @intCast(M_chunk), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
     }
 
     pub fn moeSwigluSoftcapFwd(
@@ -661,6 +752,12 @@ pub const MoeLossKernels = struct {
         var gc = gate_cap;
         var uc = up_cap;
         var params = [_]?*anyopaque{ @ptrCast(&p_gu), @ptrCast(&p_act), @ptrCast(&m_i), @ptrCast(&i_i), @ptrCast(&gc), @ptrCast(&uc) };
+        if ((I % 8) == 0 and isAligned16(gate_up_bf16) and isAligned16(act_bf16)) {
+            const i_vec8 = I / 8;
+            const blk: u32 = @intCast(@min(256, alignUp(i_vec8, 32)));
+            try self.hip.launchKernel(self.fn_swiglu_softcap_fwd_vec8, .{ @intCast(M), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
+            return;
+        }
         try self.hip.launchKernel(self.fn_swiglu_softcap_fwd, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -686,6 +783,12 @@ pub const MoeLossKernels = struct {
         var gc = gate_cap;
         var uc = up_cap;
         var params = [_]?*anyopaque{ @ptrCast(&p_gu), @ptrCast(&p_da), @ptrCast(&p_dgu), @ptrCast(&m_i), @ptrCast(&i_i), @ptrCast(&gc), @ptrCast(&uc) };
+        if ((I % 8) == 0 and isAligned16(gate_up_bf16) and isAligned16(d_act_bf16) and isAligned16(d_gate_up_bf16)) {
+            const i_vec8 = I / 8;
+            const blk: u32 = @intCast(@min(256, alignUp(i_vec8, 32)));
+            try self.hip.launchKernel(self.fn_swiglu_softcap_bwd_vec8, .{ @intCast(M), 1, 1 }, .{ blk, 1, 1 }, 0, stream, &params);
+            return;
+        }
         try self.hip.launchKernel(self.fn_swiglu_softcap_bwd, .{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -699,6 +802,13 @@ pub const MoeLossKernels = struct {
         if (N == 0) return;
         var p_in = in_fp32;
         var p_out = out_bf16;
+        if ((N % 8) == 0 and isAligned16(in_fp32) and isAligned16(out_bf16)) {
+            const n8 = N / 8;
+            var n8_ll: i64 = @intCast(n8);
+            var vec_params = [_]?*anyopaque{ @ptrCast(&p_in), @ptrCast(&p_out), @ptrCast(&n8_ll) };
+            try self.hip.launchKernel(self.fn_fp32_to_bf16_vec8, .{ ceilDiv(n8, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
+            return;
+        }
         var n_ll: i64 = @intCast(N);
         var params = [_]?*anyopaque{ @ptrCast(&p_in), @ptrCast(&p_out), @ptrCast(&n_ll) };
         try self.hip.launchKernel(self.fn_fp32_to_bf16, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
@@ -714,6 +824,13 @@ pub const MoeLossKernels = struct {
         if (N == 0) return;
         var p_in = in_bf16;
         var p_out = out_fp32;
+        if ((N % 8) == 0 and isAligned16(in_bf16) and isAligned16(out_fp32)) {
+            const n8 = N / 8;
+            var n8_ll: i64 = @intCast(n8);
+            var vec_params = [_]?*anyopaque{ @ptrCast(&p_in), @ptrCast(&p_out), @ptrCast(&n8_ll) };
+            try self.hip.launchKernel(self.fn_bf16_to_fp32_vec8, .{ ceilDiv(n8, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &vec_params);
+            return;
+        }
         var n_ll: i64 = @intCast(N);
         var params = [_]?*anyopaque{ @ptrCast(&p_in), @ptrCast(&p_out), @ptrCast(&n_ll) };
         try self.hip.launchKernel(self.fn_bf16_to_fp32, .{ ceilDiv(N, 256), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
@@ -1105,33 +1222,21 @@ pub const MoeLossKernels = struct {
             var p_h = h_fp32;
             var p_m = m_fp32;
             var p_dw = down_w_bf16;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
             var p_gl = g_lat_fp32;
+            var p_out = out_fp32;
             var t_i: i32 = @intCast(T);
             var d_i: i32 = @intCast(D);
             var r_i: i32 = @intCast(R);
             var e_f = eps;
             var params = [_]?*anyopaque{
-                @ptrCast(&p_h), @ptrCast(&p_m), @ptrCast(&p_dw), @ptrCast(&p_gl),
-                @ptrCast(&t_i), @ptrCast(&d_i), @ptrCast(&r_i),  @ptrCast(&e_f),
+                @ptrCast(&p_h),   @ptrCast(&p_m),  @ptrCast(&p_dw),
+                @ptrCast(&p_fw),  @ptrCast(&p_gw), @ptrCast(&p_gl),
+                @ptrCast(&p_out), @ptrCast(&t_i),  @ptrCast(&d_i),
+                @ptrCast(&r_i),   @ptrCast(&e_f),
             };
-            try self.hip.launchKernel(self.fn_msg_gate_down_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
-        }
-        {
-            var p_h = h_fp32;
-            var p_m = m_fp32;
-            var p_gl: ?*const anyopaque = g_lat_fp32;
-            var p_fw = forget_w_bf16;
-            var p_gw = gain_w_bf16;
-            var p_out = out_fp32;
-            var t_i: i32 = @intCast(T);
-            var d_i: i32 = @intCast(D);
-            var r_i: i32 = @intCast(R);
-            var params = [_]?*anyopaque{
-                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_gl),
-                @ptrCast(&p_fw), @ptrCast(&p_gw), @ptrCast(&p_out),
-                @ptrCast(&t_i),  @ptrCast(&d_i),  @ptrCast(&r_i),
-            };
-            try self.hip.launchKernel(self.fn_msg_gate_mix_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            try self.hip.launchKernel(self.fn_msg_gate_fused_small_t_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
     }
 

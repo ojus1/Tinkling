@@ -8,6 +8,14 @@ __device__ __forceinline__ float bf16_to_f32(unsigned short b) {
     return __uint_as_float(((unsigned int)b) << 16);
 }
 
+__device__ __forceinline__ float bf16_lo_to_f32(unsigned int packed2) {
+    return __uint_as_float(packed2 << 16);
+}
+
+__device__ __forceinline__ float bf16_hi_to_f32(unsigned int packed2) {
+    return __uint_as_float(packed2 & 0xFFFF0000u);
+}
+
 __device__ __forceinline__ unsigned short f32_to_bf16(float f) {
     unsigned int u = __float_as_uint(f);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
@@ -16,6 +24,29 @@ __device__ __forceinline__ unsigned short f32_to_bf16(float f) {
     unsigned int lsb = (u >> 16) & 1u;
     unsigned int rounding_bias = 0x7FFFu + lsb;
     return (unsigned short)((u + rounding_bias) >> 16);
+}
+
+struct __attribute__((aligned(16))) f32x4 {
+    float x, y, z, w;
+};
+
+struct __attribute__((aligned(8))) u16x4 {
+    unsigned short x, y, z, w;
+};
+
+struct __attribute__((aligned(8))) u32x2 {
+    unsigned int x, y;
+};
+
+struct __attribute__((aligned(16))) u32x4 {
+    unsigned int x, y, z, w;
+};
+
+__device__ __forceinline__ float fast_tanh_f32(float x) {
+    const float ax = fabsf(x);
+    const float e = exp2f(-2.8853900817779268147f * ax);
+    const float t = (1.0f - e) / (1.0f + e);
+    return (x < 0.0f) ? -t : t;
 }
 
 __device__ __forceinline__ float warp_reduce_sum_32(float val) {
@@ -40,6 +71,32 @@ __device__ __forceinline__ float block_reduce_sum_256(float val, float* sh_warp)
     float res = sh_warp[0];
     __syncthreads();
     return res;
+}
+
+__device__ __forceinline__ void block_reduce_sum_n_256(
+    float* vals,
+    int n_vals,
+    float sh_warp[10][8]
+) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    for (int i = 0; i < n_vals; ++i) {
+        float v = warp_reduce_sum_32(vals[i]);
+        if (lane == 0) sh_warp[i][wid] = v;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        for (int i = 0; i < n_vals; ++i) {
+            float s = (lane < 8) ? sh_warp[i][lane] : 0.0f;
+            s = warp_reduce_sum_32(s);
+            if (lane == 0) sh_warp[i][0] = s;
+        }
+    }
+    __syncthreads();
+    for (int i = 0; i < n_vals; ++i) {
+        vals[i] = sh_warp[i][0];
+    }
+    __syncthreads();
 }
 
 // ============================================================================
@@ -75,44 +132,60 @@ extern "C" __global__ void block_attn_res_fwd(
     const float scale = rsqrtf((float)D);
     const float inv_D = 1.0f / (float)D;
 
-    __shared__ float sh_warp[8];
+    __shared__ float sh_warp[10][8];
     __shared__ float sh_inv_rms[16];
     __shared__ float sh_scores[4][16];
-    __shared__ float sh_probs[4][16];
+    __shared__ float sh_w[4][16]; // probs[q][s] * inv_rms[s]
 
-    // Step 1: Compute inv_rms[s] and scores[q][s] for each s in 0..S-1
+    const float* part_row = partial_state + (long long)t * D;
+    const float* blk_base = (N_blocks > 0) ? (block_states + (long long)t * N_blocks * D) : nullptr;
+    float* out_base       = out + (long long)t * Q * D;
+
+    const bool can_vec4 =
+        ((D & 3) == 0) &&
+        ((((unsigned long long)part_row | (unsigned long long)queries | (unsigned long long)out_base |
+           (N_blocks > 0 ? (unsigned long long)blk_base : 0ULL)) & 15ULL) == 0ULL);
+    const int D4 = D >> 2;
+
+    // Step 1: Single pass per state s: compute sum_sq and dot(queries[q], x[s]) simultaneously
     for (int s = 0; s < S; ++s) {
-        const float* x_ptr = (s < N_blocks)
-            ? (block_states + ((long long)t * N_blocks + s) * D)
-            : (partial_state + (long long)t * D);
+        const float* x_ptr = (s < N_blocks) ? (blk_base + (long long)s * D) : part_row;
 
-        float sum_sq = 0.0f;
-        for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float x = x_ptr[d];
-            sum_sq += x * x;
-        }
-        float total_sq = block_reduce_sum_256(sum_sq, sh_warp);
-        float inv_rms = rsqrtf(total_sq * inv_D + eps);
-        if (threadIdx.x == 0) {
-            sh_inv_rms[s] = inv_rms;
-        }
-        __syncthreads();
-
-        for (int q = 0; q < Q; ++q) {
-            const float* q_ptr = queries + (long long)q * D;
-            float dot = 0.0f;
+        float vals[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (can_vec4) {
+            const f32x4* x4 = reinterpret_cast<const f32x4*>(x_ptr);
+            for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+                f32x4 xv = x4[i];
+                vals[0] += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+                for (int q = 0; q < Q; ++q) {
+                    const f32x4* q4 = reinterpret_cast<const f32x4*>(queries + (long long)q * D);
+                    f32x4 qv = q4[i];
+                    vals[1 + q] += qv.x * xv.x + qv.y * xv.y + qv.z * xv.z + qv.w * xv.w;
+                }
+            }
+        } else {
             for (int d = threadIdx.x; d < D; d += blockDim.x) {
-                dot += q_ptr[d] * (x_ptr[d] * inv_rms);
+                float x = x_ptr[d];
+                vals[0] += x * x;
+                for (int q = 0; q < Q; ++q) {
+                    vals[1 + q] += queries[(long long)q * D + d] * x;
+                }
             }
-            float total_dot = block_reduce_sum_256(dot, sh_warp);
-            if (threadIdx.x == 0) {
-                sh_scores[q][s] = total_dot * scale;
+        }
+
+        block_reduce_sum_n_256(vals, 1 + Q, sh_warp);
+        if (threadIdx.x == 0) {
+            float inv_rms = rsqrtf(vals[0] * inv_D + eps);
+            sh_inv_rms[s] = inv_rms;
+            float inv_rms_scale = inv_rms * scale;
+            for (int q = 0; q < Q; ++q) {
+                sh_scores[q][s] = vals[1 + q] * inv_rms_scale;
             }
-            __syncthreads();
         }
     }
+    __syncthreads();
 
-    // Step 2: Softmax over S for each q
+    // Step 2: Softmax over S for each q and pre-multiply by inv_rms[s]
     if (threadIdx.x == 0) {
         for (int q = 0; q < Q; ++q) {
             float m = -3.402823466e+38f;
@@ -120,33 +193,56 @@ extern "C" __global__ void block_attn_res_fwd(
                 if (sh_scores[q][s] > m) m = sh_scores[q][s];
             }
             float sum_e = 0.0f;
+            float e_arr[16];
             for (int s = 0; s < S; ++s) {
                 float e = expf(sh_scores[q][s] - m);
-                sh_probs[q][s] = e;
+                e_arr[s] = e;
                 sum_e += e;
             }
             float inv_e = 1.0f / sum_e;
             for (int s = 0; s < S; ++s) {
-                sh_probs[q][s] *= inv_e;
+                sh_w[q][s] = (e_arr[s] * inv_e) * sh_inv_rms[s];
             }
         }
     }
     __syncthreads();
 
-    // Step 3: Weighted sum out[t, q, d] = sum_s p[q, s] * (x[s, d] * inv_rms[s])
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int s = 0; s < S; ++s) {
-            const float* x_ptr = (s < N_blocks)
-                ? (block_states + ((long long)t * N_blocks + s) * D)
-                : (partial_state + (long long)t * D);
-            float v = x_ptr[d] * sh_inv_rms[s];
+    // Step 3: Vectorized weighted sum out[t, q, d] = sum_s sh_w[q][s] * x[s, d]
+    if (can_vec4) {
+        for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+            f32x4 acc[4];
             for (int q = 0; q < Q; ++q) {
-                acc[q] += sh_probs[q][s] * v;
+                acc[q] = {0.0f, 0.0f, 0.0f, 0.0f};
+            }
+            for (int s = 0; s < S; ++s) {
+                const f32x4* x4 = reinterpret_cast<const f32x4*>((s < N_blocks) ? (blk_base + (long long)s * D) : part_row);
+                f32x4 xv = x4[i];
+                for (int q = 0; q < Q; ++q) {
+                    float w = sh_w[q][s];
+                    acc[q].x = fmaf(w, xv.x, acc[q].x);
+                    acc[q].y = fmaf(w, xv.y, acc[q].y);
+                    acc[q].z = fmaf(w, xv.z, acc[q].z);
+                    acc[q].w = fmaf(w, xv.w, acc[q].w);
+                }
+            }
+            for (int q = 0; q < Q; ++q) {
+                f32x4* out4 = reinterpret_cast<f32x4*>(out_base + (long long)q * D);
+                out4[i] = acc[q];
             }
         }
-        for (int q = 0; q < Q; ++q) {
-            out[((long long)t * Q + q) * D + d] = acc[q];
+    } else {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int s = 0; s < S; ++s) {
+                const float* x_ptr = (s < N_blocks) ? (blk_base + (long long)s * D) : part_row;
+                float x = x_ptr[d];
+                for (int q = 0; q < Q; ++q) {
+                    acc[q] = fmaf(sh_w[q][s], x, acc[q]);
+                }
+            }
+            for (int q = 0; q < Q; ++q) {
+                out_base[(long long)q * D + d] = acc[q];
+            }
         }
     }
 }
@@ -177,50 +273,68 @@ extern "C" __global__ void block_attn_res_bwd(
     const float scale = rsqrtf((float)D);
     const float inv_D = 1.0f / (float)D;
 
-    __shared__ float sh_warp[8];
+    __shared__ float sh_warp[10][8];
     __shared__ float sh_inv_rms[16];
     __shared__ float sh_scores[4][16];
     __shared__ float sh_probs[4][16];
     __shared__ float sh_dp[4][16];
     __shared__ float sh_dscore[4][16];
 
-    // Step 1: Recompute inv_rms[s], scores[q][s], and dp[q][s] = dot(d_out[q], v[s])
+    const float* part_row  = partial_state + (long long)t * D;
+    const float* blk_base  = (N_blocks > 0) ? (block_states + (long long)t * N_blocks * D) : nullptr;
+    const float* dout_base = d_out + (long long)t * Q * D;
+    float* dpart_row       = d_partial_state + (long long)t * D;
+    float* dblk_base       = (N_blocks > 0) ? (d_block_states + (long long)t * N_blocks * D) : nullptr;
+
+    const bool can_vec4 =
+        ((D & 3) == 0) &&
+        ((((unsigned long long)part_row | (unsigned long long)queries | (unsigned long long)dout_base |
+           (unsigned long long)dpart_row |
+           (N_blocks > 0 ? ((unsigned long long)blk_base | (unsigned long long)dblk_base) : 0ULL)) & 15ULL) == 0ULL);
+    const int D4 = D >> 2;
+
+    // Step 1: Single pass per state s: compute sum_sq, dot(q, x[s]), and dot(d_out, x[s]) simultaneously
     for (int s = 0; s < S; ++s) {
-        const float* x_ptr = (s < N_blocks)
-            ? (block_states + ((long long)t * N_blocks + s) * D)
-            : (partial_state + (long long)t * D);
+        const float* x_ptr = (s < N_blocks) ? (blk_base + (long long)s * D) : part_row;
 
-        float sum_sq = 0.0f;
-        for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float x = x_ptr[d];
-            sum_sq += x * x;
-        }
-        float total_sq = block_reduce_sum_256(sum_sq, sh_warp);
-        float inv_rms = rsqrtf(total_sq * inv_D + eps);
-        if (threadIdx.x == 0) {
-            sh_inv_rms[s] = inv_rms;
-        }
-        __syncthreads();
-
-        for (int q = 0; q < Q; ++q) {
-            const float* q_ptr  = queries + (long long)q * D;
-            const float* do_ptr = d_out + ((long long)t * Q + q) * D;
-            float dot_qv = 0.0f;
-            float dot_dv = 0.0f;
+        float vals[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (can_vec4) {
+            const f32x4* x4 = reinterpret_cast<const f32x4*>(x_ptr);
+            for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+                f32x4 xv = x4[i];
+                vals[0] += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+                for (int q = 0; q < Q; ++q) {
+                    const f32x4* q4  = reinterpret_cast<const f32x4*>(queries + (long long)q * D);
+                    const f32x4* do4 = reinterpret_cast<const f32x4*>(dout_base + (long long)q * D);
+                    f32x4 qv  = q4[i];
+                    f32x4 dov = do4[i];
+                    vals[1 + q]     += qv.x * xv.x  + qv.y * xv.y  + qv.z * xv.z  + qv.w * xv.w;
+                    vals[1 + Q + q] += dov.x * xv.x + dov.y * xv.y + dov.z * xv.z + dov.w * xv.w;
+                }
+            }
+        } else {
             for (int d = threadIdx.x; d < D; d += blockDim.x) {
-                float v = x_ptr[d] * inv_rms;
-                dot_qv += q_ptr[d] * v;
-                dot_dv += do_ptr[d] * v;
+                float x = x_ptr[d];
+                vals[0] += x * x;
+                for (int q = 0; q < Q; ++q) {
+                    vals[1 + q]     += queries[(long long)q * D + d] * x;
+                    vals[1 + Q + q] += dout_base[(long long)q * D + d] * x;
+                }
             }
-            float tot_qv = block_reduce_sum_256(dot_qv, sh_warp);
-            float tot_dv = block_reduce_sum_256(dot_dv, sh_warp);
-            if (threadIdx.x == 0) {
-                sh_scores[q][s] = tot_qv * scale;
-                sh_dp[q][s]     = tot_dv;
+        }
+
+        block_reduce_sum_n_256(vals, 1 + 2 * Q, sh_warp);
+        if (threadIdx.x == 0) {
+            float inv_rms = rsqrtf(vals[0] * inv_D + eps);
+            sh_inv_rms[s] = inv_rms;
+            float inv_rms_scale = inv_rms * scale;
+            for (int q = 0; q < Q; ++q) {
+                sh_scores[q][s] = vals[1 + q] * inv_rms_scale;
+                sh_dp[q][s]     = vals[1 + Q + q] * inv_rms;
             }
-            __syncthreads();
         }
     }
+    __syncthreads();
 
     // Step 2: Recompute probs[q][s] and softmax backward dscore[q][s]
     if (threadIdx.x == 0) {
@@ -248,48 +362,100 @@ extern "C" __global__ void block_attn_res_bwd(
     }
     __syncthreads();
 
-    // Step 3: For each s, compute d_v[s, d], RMSNorm backward -> d_x[s, d], and optional d_queries
+    // Step 3: For each s, single-pass register-cached d_v & v (<= 4 vec4s/thread for D <= 4096) -> d_x
     for (int s = 0; s < S; ++s) {
-        const float* x_ptr = (s < N_blocks)
-            ? (block_states + ((long long)t * N_blocks + s) * D)
-            : (partial_state + (long long)t * D);
+        const float* x_ptr = (s < N_blocks) ? (blk_base + (long long)s * D) : part_row;
+        float* dx_ptr      = (s < N_blocks) ? (dblk_base + (long long)s * D) : dpart_row;
         const float inv_rms = sh_inv_rms[s];
+        const bool do_accum = (s < N_blocks && accumulate_block_grad != 0);
 
-        // First compute dot_dv_v = sum_d d_v[s, d] * v[s, d]
-        float dot_dv_v = 0.0f;
-        for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float v = x_ptr[d] * inv_rms;
-            float dv = 0.0f;
-            for (int q = 0; q < Q; ++q) {
-                float do_val = d_out[((long long)t * Q + q) * D + d];
-                float q_val  = queries[(long long)q * D + d];
-                dv += sh_probs[q][s] * do_val + sh_dscore[q][s] * q_val;
-                if (d_queries != nullptr) {
-                    atomicAdd(&d_queries[(long long)q * D + d], sh_dscore[q][s] * v);
+        if (can_vec4 && D <= 4096) {
+            const f32x4* x4 = reinterpret_cast<const f32x4*>(x_ptr);
+            f32x4* dx4      = reinterpret_cast<f32x4*>(dx_ptr);
+            f32x4 reg_v[4];
+            f32x4 reg_dv[4];
+            float dot_dv_v = 0.0f;
+
+            int k = 0;
+            for (int i = threadIdx.x; i < D4; i += 256, ++k) {
+                f32x4 xv = x4[i];
+                f32x4 vv = { xv.x * inv_rms, xv.y * inv_rms, xv.z * inv_rms, xv.w * inv_rms };
+                f32x4 dv = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int q = 0; q < Q; ++q) {
+                    const f32x4* do4 = reinterpret_cast<const f32x4*>(dout_base + (long long)q * D);
+                    const f32x4* q4  = reinterpret_cast<const f32x4*>(queries + (long long)q * D);
+                    f32x4 dov = do4[i];
+                    f32x4 qv  = q4[i];
+                    float p   = sh_probs[q][s];
+                    float ds  = sh_dscore[q][s];
+                    dv.x = fmaf(p, dov.x, fmaf(ds, qv.x, dv.x));
+                    dv.y = fmaf(p, dov.y, fmaf(ds, qv.y, dv.y));
+                    dv.z = fmaf(p, dov.z, fmaf(ds, qv.z, dv.z));
+                    dv.w = fmaf(p, dov.w, fmaf(ds, qv.w, dv.w));
+                    if (d_queries != nullptr) {
+                        float* dq_row = d_queries + (long long)q * D + (i << 2);
+                        atomicAdd(&dq_row[0], ds * vv.x);
+                        atomicAdd(&dq_row[1], ds * vv.y);
+                        atomicAdd(&dq_row[2], ds * vv.z);
+                        atomicAdd(&dq_row[3], ds * vv.w);
+                    }
                 }
+                reg_v[k]  = vv;
+                reg_dv[k] = dv;
+                dot_dv_v += dv.x * vv.x + dv.y * vv.y + dv.z * vv.z + dv.w * vv.w;
             }
-            dot_dv_v += dv * v;
-        }
-        float tot_dot = block_reduce_sum_256(dot_dv_v, sh_warp);
-        float c_norm = tot_dot * inv_D;
 
-        float* dx_ptr = (s < N_blocks)
-            ? (d_block_states + ((long long)t * N_blocks + s) * D)
-            : (d_partial_state + (long long)t * D);
+            float tot_dot = block_reduce_sum_256(dot_dv_v, sh_warp[0]);
+            float c_norm  = tot_dot * inv_D;
 
-        for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float v = x_ptr[d] * inv_rms;
-            float dv = 0.0f;
-            for (int q = 0; q < Q; ++q) {
-                float do_val = d_out[((long long)t * Q + q) * D + d];
-                float q_val  = queries[(long long)q * D + d];
-                dv += sh_probs[q][s] * do_val + sh_dscore[q][s] * q_val;
+            k = 0;
+            for (int i = threadIdx.x; i < D4; i += 256, ++k) {
+                f32x4 vv = reg_v[k];
+                f32x4 dv = reg_dv[k];
+                f32x4 dx = {
+                    inv_rms * (dv.x - c_norm * vv.x),
+                    inv_rms * (dv.y - c_norm * vv.y),
+                    inv_rms * (dv.z - c_norm * vv.z),
+                    inv_rms * (dv.w - c_norm * vv.w)
+                };
+                if (do_accum) {
+                    f32x4 cur = dx4[i];
+                    dx.x += cur.x; dx.y += cur.y; dx.z += cur.z; dx.w += cur.w;
+                }
+                dx4[i] = dx;
             }
-            float dx = inv_rms * (dv - c_norm * v);
-            if (s < N_blocks && accumulate_block_grad != 0) {
-                dx_ptr[d] += dx;
-            } else {
-                dx_ptr[d] = dx;
+        } else {
+            float dot_dv_v = 0.0f;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) {
+                float v = x_ptr[d] * inv_rms;
+                float dv = 0.0f;
+                for (int q = 0; q < Q; ++q) {
+                    float do_val = dout_base[(long long)q * D + d];
+                    float q_val  = queries[(long long)q * D + d];
+                    dv += sh_probs[q][s] * do_val + sh_dscore[q][s] * q_val;
+                    if (d_queries != nullptr) {
+                        atomicAdd(&d_queries[(long long)q * D + d], sh_dscore[q][s] * v);
+                    }
+                }
+                dot_dv_v += dv * v;
+            }
+            float tot_dot = block_reduce_sum_256(dot_dv_v, sh_warp[0]);
+            float c_norm = tot_dot * inv_D;
+
+            for (int d = threadIdx.x; d < D; d += blockDim.x) {
+                float v = x_ptr[d] * inv_rms;
+                float dv = 0.0f;
+                for (int q = 0; q < Q; ++q) {
+                    float do_val = dout_base[(long long)q * D + d];
+                    float q_val  = queries[(long long)q * D + d];
+                    dv += sh_probs[q][s] * do_val + sh_dscore[q][s] * q_val;
+                }
+                float dx = inv_rms * (dv - c_norm * v);
+                if (do_accum) {
+                    dx_ptr[d] += dx;
+                } else {
+                    dx_ptr[d] = dx;
+                }
             }
         }
         __syncthreads();
@@ -581,14 +747,6 @@ extern "C" __global__ void message_gate_down_bwd(
 // 3. Vectorized BF16-WMMA Helper Kernels for Rank-64 Loop Message Gate
 // ============================================================================
 // Used with hipBLASLt BF16 WMMA GEMMs (chunked over T) to replace scalar dot loops.
-
-struct __attribute__((aligned(16))) f32x4 {
-    float x, y, z, w;
-};
-
-struct __attribute__((aligned(8))) u16x4 {
-    unsigned short x, y, z, w;
-};
 
 __device__ __forceinline__ u16x4 pack_f32x4_to_u16x4(float a, float b, float c, float d) {
     u16x4 r;
@@ -1037,14 +1195,6 @@ extern "C" __global__ void message_gate_norm_bwd_add_bf16(
 typedef short bf16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8   __attribute__((ext_vector_type(8)));
 
-struct __attribute__((aligned(8))) u32x2 {
-    unsigned int x, y;
-};
-
-struct __attribute__((aligned(16))) u32x4 {
-    unsigned int x, y, z, w;
-};
-
 __device__ __forceinline__ unsigned short f32_to_bf16_fast(float f) {
     unsigned int u = __float_as_uint(f);
     u += 0x7FFFu + ((u >> 16) & 1u);
@@ -1058,13 +1208,6 @@ __device__ __forceinline__ u16x4 pack_f32x4_to_u16x4_fast(f32x4 v) {
     r.z = f32_to_bf16_fast(v.z);
     r.w = f32_to_bf16_fast(v.w);
     return r;
-}
-
-__device__ __forceinline__ float fast_tanh_f32(float x) {
-    const float ax = fabsf(x);
-    const float e = exp2f(-2.8853900817779268147f * ax);
-    const float t = (1.0f - e) / (1.0f + e);
-    return (x < 0.0f) ? -t : t;
 }
 
 __device__ __forceinline__ f32x8 wmma_bf16(bf16x16 a, bf16x16 b, f32x8 c) {
@@ -1554,5 +1697,240 @@ extern "C" __global__ void message_gate_wmma_r64_bwd(
             }
         }
         __syncthreads();
+    }
+}
+
+// ============================================================================
+// 5. Single-Kernel Fused Small-T / T=1 Decode MessageGate Forward
+// ============================================================================
+// Eliminates the 2-kernel launch overhead (message_gate_down_fwd + message_gate_mix_fwd)
+// and vectorizes down_w / forget_w / gain_w loads with coalesced 128-bit u32x4 transactions.
+// Safe when out aliases h or m. Constraints: D <= 4096, R <= 128.
+// Launch: gridDim.x = T, blockDim.x = 256 (8 Wave32 warps).
+extern "C" __global__ void message_gate_fused_small_t_fwd(
+    const float* h,                              // [T, D] FP32
+    const float* m,                              // [T, D] FP32
+    const unsigned short* __restrict__ down_w,   // [R, 2*D] BF16
+    const unsigned short* __restrict__ forget_w, // [D, R] BF16
+    const unsigned short* __restrict__ gain_w,   // [D, R] BF16
+    float* __restrict__ g_lat,                   // [T, R] FP32
+    float* out,                                  // [T, D] FP32 (may alias h or m)
+    int T,
+    int D,
+    int R,
+    float eps
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+
+    const float* row_h = h + (long long)t * D;
+    const float* row_m = m + (long long)t * D;
+    float* row_out     = out + (long long)t * D;
+    const float inv_D  = 1.0f / (float)D;
+
+    __shared__ __attribute__((aligned(16))) float sh_h[4096];
+    __shared__ __attribute__((aligned(16))) float sh_m[4096];
+    __shared__ __attribute__((aligned(16))) float sh_glat[128];
+    __shared__ float sh_warp[2][8];
+
+    // Step 1: Load h, m into LDS once and accumulate sq_h, sq_m
+    float sq_h = 0.0f;
+    float sq_m = 0.0f;
+    const bool can_hm4 =
+        ((D & 3) == 0) &&
+        ((((unsigned long long)row_h | (unsigned long long)row_m) & 15ULL) == 0ULL);
+
+    if (can_hm4) {
+        const int D4 = D >> 2;
+        const f32x4* rh4 = reinterpret_cast<const f32x4*>(row_h);
+        const f32x4* rm4 = reinterpret_cast<const f32x4*>(row_m);
+        f32x4* sh_h4 = reinterpret_cast<f32x4*>(sh_h);
+        f32x4* sh_m4 = reinterpret_cast<f32x4*>(sh_m);
+        for (int i = threadIdx.x; i < D4; i += 256) {
+            f32x4 vh = rh4[i];
+            f32x4 vm = rm4[i];
+            sh_h4[i] = vh;
+            sh_m4[i] = vm;
+            sq_h += vh.x * vh.x + vh.y * vh.y + vh.z * vh.z + vh.w * vh.w;
+            sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+        }
+    } else {
+        for (int d = threadIdx.x; d < D; d += 256) {
+            float vh = row_h[d];
+            float vm = row_m[d];
+            sh_h[d] = vh;
+            sh_m[d] = vm;
+            sq_h += vh * vh;
+            sq_m += vm * vm;
+        }
+    }
+
+    block_reduce_sum2_256(sq_h, sq_m, sh_warp);
+    const float inv_rms_h = rsqrtf(sq_h * inv_D + eps);
+    const float inv_rms_m = rsqrtf(sq_m * inv_D + eps);
+
+    // Step 2: Down projection -> g_lat [R] (8 Wave32 warps in parallel, coalesced u32x4)
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long stride_2d = 2LL * D;
+    const bool can_dw8 = ((D & 7) == 0) && ((((unsigned long long)down_w) & 15ULL) == 0ULL);
+
+    if (can_dw8) {
+        const int D8 = D >> 3;
+        const f32x4* sh_h4 = reinterpret_cast<const f32x4*>(sh_h);
+        const f32x4* sh_m4 = reinterpret_cast<const f32x4*>(sh_m);
+        for (int r = wid; r < R; r += 8) {
+            const unsigned short* w_h = down_w + (long long)r * stride_2d;
+            const unsigned short* w_m = w_h + D;
+            const u32x4* wh4 = reinterpret_cast<const u32x4*>(w_h);
+            const u32x4* wm4 = reinterpret_cast<const u32x4*>(w_m);
+            float acc_h = 0.0f;
+            float acc_m = 0.0f;
+            for (int v = lane; v < D8; v += 32) {
+                u32x4 whv = wh4[v];
+                u32x4 wmv = wm4[v];
+                f32x4 h0 = sh_h4[v << 1];
+                f32x4 h1 = sh_h4[(v << 1) | 1];
+                f32x4 m0 = sh_m4[v << 1];
+                f32x4 m1 = sh_m4[(v << 1) | 1];
+                acc_h = fmaf(h0.x, bf16_lo_to_f32(whv.x), acc_h);
+                acc_h = fmaf(h0.y, bf16_hi_to_f32(whv.x), acc_h);
+                acc_h = fmaf(h0.z, bf16_lo_to_f32(whv.y), acc_h);
+                acc_h = fmaf(h0.w, bf16_hi_to_f32(whv.y), acc_h);
+                acc_h = fmaf(h1.x, bf16_lo_to_f32(whv.z), acc_h);
+                acc_h = fmaf(h1.y, bf16_hi_to_f32(whv.z), acc_h);
+                acc_h = fmaf(h1.z, bf16_lo_to_f32(whv.w), acc_h);
+                acc_h = fmaf(h1.w, bf16_hi_to_f32(whv.w), acc_h);
+
+                acc_m = fmaf(m0.x, bf16_lo_to_f32(wmv.x), acc_m);
+                acc_m = fmaf(m0.y, bf16_hi_to_f32(wmv.x), acc_m);
+                acc_m = fmaf(m0.z, bf16_lo_to_f32(wmv.y), acc_m);
+                acc_m = fmaf(m0.w, bf16_hi_to_f32(wmv.y), acc_m);
+                acc_m = fmaf(m1.x, bf16_lo_to_f32(wmv.z), acc_m);
+                acc_m = fmaf(m1.y, bf16_hi_to_f32(wmv.z), acc_m);
+                acc_m = fmaf(m1.z, bf16_lo_to_f32(wmv.w), acc_m);
+                acc_m = fmaf(m1.w, bf16_hi_to_f32(wmv.w), acc_m);
+            }
+            float acc = warp_reduce_sum_32(acc_h * inv_rms_h + acc_m * inv_rms_m);
+            if (lane == 0) {
+                g_lat[(long long)t * R + r] = acc;
+                sh_glat[r] = acc;
+            }
+        }
+    } else {
+        for (int r = wid; r < R; r += 8) {
+            const unsigned short* w_h = down_w + (long long)r * stride_2d;
+            const unsigned short* w_m = w_h + D;
+            float acc = 0.0f;
+            for (int d = lane; d < D; d += 32) {
+                acc += (sh_h[d] * inv_rms_h) * bf16_to_f32(w_h[d])
+                     + (sh_m[d] * inv_rms_m) * bf16_to_f32(w_m[d]);
+            }
+            acc = warp_reduce_sum_32(acc);
+            if (lane == 0) {
+                g_lat[(long long)t * R + r] = acc;
+                sh_glat[r] = acc;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Step 3: Up-project forget & gain + fused tanh mix -> out[t, D]
+    const bool fg_aligned16 = ((((unsigned long long)forget_w | (unsigned long long)gain_w) & 15ULL) == 0ULL);
+    if (R == 64 && fg_aligned16) {
+        // 8 lanes per d (each lane loads 8 BF16 = 16B -> 128B coalesced cache line per row)
+        const int sub = lane & 7;
+        const int d_start = wid * 4 + (lane >> 3);
+        const f32x4 gl0 = reinterpret_cast<const f32x4*>(sh_glat)[sub << 1];
+        const f32x4 gl1 = reinterpret_cast<const f32x4*>(sh_glat)[(sub << 1) | 1];
+        for (int d = d_start; d < D; d += 32) {
+            const u32x4 fwv = reinterpret_cast<const u32x4*>(forget_w + (long long)d * 64)[sub];
+            const u32x4 gwv = reinterpret_cast<const u32x4*>(gain_w + (long long)d * 64)[sub];
+            float f_raw = 0.0f;
+            float g_raw = 0.0f;
+            f_raw = fmaf(gl0.x, bf16_lo_to_f32(fwv.x), f_raw);
+            f_raw = fmaf(gl0.y, bf16_hi_to_f32(fwv.x), f_raw);
+            f_raw = fmaf(gl0.z, bf16_lo_to_f32(fwv.y), f_raw);
+            f_raw = fmaf(gl0.w, bf16_hi_to_f32(fwv.y), f_raw);
+            f_raw = fmaf(gl1.x, bf16_lo_to_f32(fwv.z), f_raw);
+            f_raw = fmaf(gl1.y, bf16_hi_to_f32(fwv.z), f_raw);
+            f_raw = fmaf(gl1.z, bf16_lo_to_f32(fwv.w), f_raw);
+            f_raw = fmaf(gl1.w, bf16_hi_to_f32(fwv.w), f_raw);
+
+            g_raw = fmaf(gl0.x, bf16_lo_to_f32(gwv.x), g_raw);
+            g_raw = fmaf(gl0.y, bf16_hi_to_f32(gwv.x), g_raw);
+            g_raw = fmaf(gl0.z, bf16_lo_to_f32(gwv.y), g_raw);
+            g_raw = fmaf(gl0.w, bf16_hi_to_f32(gwv.y), g_raw);
+            g_raw = fmaf(gl1.x, bf16_lo_to_f32(gwv.z), g_raw);
+            g_raw = fmaf(gl1.y, bf16_hi_to_f32(gwv.z), g_raw);
+            g_raw = fmaf(gl1.z, bf16_lo_to_f32(gwv.w), g_raw);
+            g_raw = fmaf(gl1.w, bf16_hi_to_f32(gwv.w), g_raw);
+
+            f_raw += __shfl_xor(f_raw, 4, 32);
+            f_raw += __shfl_xor(f_raw, 2, 32);
+            f_raw += __shfl_xor(f_raw, 1, 32);
+            g_raw += __shfl_xor(g_raw, 4, 32);
+            g_raw += __shfl_xor(g_raw, 2, 32);
+            g_raw += __shfl_xor(g_raw, 1, 32);
+
+            if (sub == 0) {
+                float fg = fast_tanh_f32(f_raw);
+                float gg = fast_tanh_f32(g_raw);
+                row_out[d] = (1.0f - fg) * sh_h[d] + gg * sh_m[d];
+            }
+        }
+    } else if (R == 16 && fg_aligned16) {
+        // 2 lanes per d (each lane loads 8 BF16 = 16B -> 32B coalesced per row)
+        const int sub = lane & 1;
+        const int d_start = wid * 16 + (lane >> 1);
+        const f32x4 gl0 = reinterpret_cast<const f32x4*>(sh_glat)[sub << 1];
+        const f32x4 gl1 = reinterpret_cast<const f32x4*>(sh_glat)[(sub << 1) | 1];
+        for (int d = d_start; d < D; d += 128) {
+            const u32x4 fwv = reinterpret_cast<const u32x4*>(forget_w + (long long)d * 16)[sub];
+            const u32x4 gwv = reinterpret_cast<const u32x4*>(gain_w + (long long)d * 16)[sub];
+            float f_raw = 0.0f;
+            float g_raw = 0.0f;
+            f_raw = fmaf(gl0.x, bf16_lo_to_f32(fwv.x), f_raw);
+            f_raw = fmaf(gl0.y, bf16_hi_to_f32(fwv.x), f_raw);
+            f_raw = fmaf(gl0.z, bf16_lo_to_f32(fwv.y), f_raw);
+            f_raw = fmaf(gl0.w, bf16_hi_to_f32(fwv.y), f_raw);
+            f_raw = fmaf(gl1.x, bf16_lo_to_f32(fwv.z), f_raw);
+            f_raw = fmaf(gl1.y, bf16_hi_to_f32(fwv.z), f_raw);
+            f_raw = fmaf(gl1.z, bf16_lo_to_f32(fwv.w), f_raw);
+            f_raw = fmaf(gl1.w, bf16_hi_to_f32(fwv.w), f_raw);
+
+            g_raw = fmaf(gl0.x, bf16_lo_to_f32(gwv.x), g_raw);
+            g_raw = fmaf(gl0.y, bf16_hi_to_f32(gwv.x), g_raw);
+            g_raw = fmaf(gl0.z, bf16_lo_to_f32(gwv.y), g_raw);
+            g_raw = fmaf(gl0.w, bf16_hi_to_f32(gwv.y), g_raw);
+            g_raw = fmaf(gl1.x, bf16_lo_to_f32(gwv.z), g_raw);
+            g_raw = fmaf(gl1.y, bf16_hi_to_f32(gwv.z), g_raw);
+            g_raw = fmaf(gl1.z, bf16_lo_to_f32(gwv.w), g_raw);
+            g_raw = fmaf(gl1.w, bf16_hi_to_f32(gwv.w), g_raw);
+
+            f_raw += __shfl_xor(f_raw, 1, 32);
+            g_raw += __shfl_xor(g_raw, 1, 32);
+
+            if (sub == 0) {
+                float fg = fast_tanh_f32(f_raw);
+                float gg = fast_tanh_f32(g_raw);
+                row_out[d] = (1.0f - fg) * sh_h[d] + gg * sh_m[d];
+            }
+        }
+    } else {
+        for (int d = threadIdx.x; d < D; d += 256) {
+            const unsigned short* fw = forget_w + (long long)d * R;
+            const unsigned short* gw = gain_w + (long long)d * R;
+            float f_raw = 0.0f;
+            float g_raw = 0.0f;
+            for (int r = 0; r < R; ++r) {
+                float gl = sh_glat[r];
+                f_raw = fmaf(gl, bf16_to_f32(fw[r]), f_raw);
+                g_raw = fmaf(gl, bf16_to_f32(gw[r]), g_raw);
+            }
+            float fg = fast_tanh_f32(f_raw);
+            float gg = fast_tanh_f32(g_raw);
+            row_out[d] = (1.0f - fg) * sh_h[d] + gg * sh_m[d];
+        }
     }
 }
