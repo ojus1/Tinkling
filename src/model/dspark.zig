@@ -163,6 +163,7 @@ pub const DsparkEngine = struct {
     fn_rnn_gates: hip.hipFunction_t,
     fn_folded_argmax_stage1: hip.hipFunction_t,
     fn_folded_argmax_stage2: hip.hipFunction_t,
+    fn_argmax_stage2_m3: hip.hipFunction_t,
     fn_verify_greedy_stage1: hip.hipFunction_t,
     fn_verify_greedy_stage2: hip.hipFunction_t,
     fn_sconv_rewind: hip.hipFunction_t,
@@ -194,6 +195,7 @@ pub const DsparkEngine = struct {
     hidden_out_b_gpu: *anyopaque, // [D] BF16
     fold_w_i8_gpu: *anyopaque, // [V, R] INT8 = quant(lm_head[0..V] @ hidden_out_w)
     fold_scale_gpu: *anyopaque, // [V] FP32
+    fold_norm_gpu: *anyopaque, // [V] FP32 exact row L2 norm of dequantized fold_w_i8 for Cauchy-Schwarz pruning
     fold_b_gpu: *anyopaque, // [V] BF16 = lm_head[0..V] @ hidden_out_b
     lm_head_i8_gpu: *anyopaque, // [V, D] INT8 draft-only copy of target lm_head_w
     lm_head_scale_gpu: *anyopaque, // [V] FP32
@@ -233,6 +235,8 @@ pub const DsparkEngine = struct {
     argmax_blk_val_gpu: *anyopaque, // [8 * 256] FP32
     argmax_blk_idx_gpu: *anyopaque, // [8 * 256] u32
     argmax_blk_sum_gpu: *anyopaque, // [8 * 256] FP32
+    prune_seed_idx_gpu: *anyopaque, // [2] u32 (k=1,2 base_logits argmax seeds)
+    prune_meta_gpu: *anyopaque, // [3] FP32 ({seed_z, uint_as_float(v_seed), lat_norm_safe})
     verify_pairs_gpu: *anyopaque, // [8, 2] u32
     verify_pairs_host: *[16]u32, // pinned host mirror
     propose_graph_exec: hip.hipGraphExec_t = null,
@@ -387,6 +391,8 @@ pub const DsparkEngine = struct {
         errdefer hip_ctx.free(fold_w_i8_gpu) catch {};
         const fold_scale_gpu = try hip_ctx.malloc(V * @sizeOf(f32));
         errdefer hip_ctx.free(fold_scale_gpu) catch {};
+        const fold_norm_gpu = try hip_ctx.malloc(V * @sizeOf(f32));
+        errdefer hip_ctx.free(fold_norm_gpu) catch {};
         const fold_b_gpu = try hip_ctx.malloc(V * @sizeOf(u16));
         errdefer hip_ctx.free(fold_b_gpu) catch {};
         {
@@ -399,9 +405,10 @@ pub const DsparkEngine = struct {
                 const lm_slice = hip.constPtrAdd(lm_head_w, r0 * D * @sizeOf(u16)).?;
                 const fw_i8_slice = hip.ptrAdd(fold_w_i8_gpu, r0 * R).?;
                 const fw_sc_slice = hip.ptrAdd(fold_scale_gpu, r0 * @sizeOf(f32)).?;
+                const fw_l2_slice = hip.ptrAdd(fold_norm_gpu, r0 * @sizeOf(f32)).?;
                 const fb_slice = hip.ptrAdd(fold_b_gpu, r0 * @sizeOf(u16)).?;
                 try blas.gemmBf16(m, R, D, 1.0, lm_slice, false, hidden_out_w_gpu, false, 0.0, fold_chunk_bf16, stream);
-                try launchQuantizeBf16ToI8Raw(hip_ctx, fn_quant, fold_chunk_bf16, fw_i8_slice, fw_sc_slice, @intCast(m), @intCast(R), stream);
+                try launchQuantizeBf16ToI8Raw(hip_ctx, fn_quant, fold_chunk_bf16, fw_i8_slice, fw_sc_slice, fw_l2_slice, @intCast(m), @intCast(R), stream);
                 try blas.gemmBf16(m, 1, D, 1.0, lm_slice, false, hidden_out_b_gpu, false, 0.0, fb_slice, stream);
             }
             try hip_ctx.streamSynchronize(stream);
@@ -412,7 +419,7 @@ pub const DsparkEngine = struct {
         errdefer hip_ctx.free(lm_head_i8_gpu) catch {};
         const lm_head_scale_gpu = try hip_ctx.malloc(V * @sizeOf(f32));
         errdefer hip_ctx.free(lm_head_scale_gpu) catch {};
-        try launchQuantizeBf16ToI8Raw(hip_ctx, fn_quant, lm_head_w, lm_head_i8_gpu, lm_head_scale_gpu, @intCast(V), @intCast(D), stream);
+        try launchQuantizeBf16ToI8Raw(hip_ctx, fn_quant, lm_head_w, lm_head_i8_gpu, lm_head_scale_gpu, null, @intCast(V), @intCast(D), stream);
         try hip_ctx.streamSynchronize(stream);
 
         // Draft KV cache (layers 0 & 2: SWA-1024, layer 1: linear max_seq_len)
@@ -478,6 +485,7 @@ pub const DsparkEngine = struct {
             .fn_rnn_gates = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_gates"),
             .fn_folded_argmax_stage1 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage1"),
             .fn_folded_argmax_stage2 = try hip_ctx.moduleGetFunction(mod, "dspark_folded_argmax_stage2"),
+            .fn_argmax_stage2_m3 = try hip_ctx.moduleGetFunction(mod, "dspark_argmax_stage2_m3"),
             .fn_verify_greedy_stage1 = try hip_ctx.moduleGetFunction(mod, "dspark_verify_greedy_stage1"),
             .fn_verify_greedy_stage2 = try hip_ctx.moduleGetFunction(mod, "dspark_verify_greedy_stage2"),
             .fn_sconv_rewind = try hip_ctx.moduleGetFunction(mod, "dspark_sconv_rewind"),
@@ -507,6 +515,7 @@ pub const DsparkEngine = struct {
             .hidden_out_b_gpu = hidden_out_b_gpu,
             .fold_w_i8_gpu = fold_w_i8_gpu,
             .fold_scale_gpu = fold_scale_gpu,
+            .fold_norm_gpu = fold_norm_gpu,
             .fold_b_gpu = fold_b_gpu,
             .lm_head_i8_gpu = lm_head_i8_gpu,
             .lm_head_scale_gpu = lm_head_scale_gpu,
@@ -540,6 +549,8 @@ pub const DsparkEngine = struct {
             .argmax_blk_val_gpu = try hip_ctx.malloc(@max(@as(usize, 8) * ARGMAX_BLOCKS, (V + 31) / 32) * @sizeOf(f32)),
             .argmax_blk_idx_gpu = try hip_ctx.malloc(@max(@as(usize, 8) * ARGMAX_BLOCKS, (V + 31) / 32) * @sizeOf(u32)),
             .argmax_blk_sum_gpu = try hip_ctx.malloc(8 * ARGMAX_BLOCKS * @sizeOf(f32)),
+            .prune_seed_idx_gpu = try hip_ctx.malloc(2 * @sizeOf(u32)),
+            .prune_meta_gpu = try hip_ctx.malloc(3 * @sizeOf(f32)),
             .verify_pairs_gpu = try hip_ctx.malloc(16 * @sizeOf(u32)),
             .verify_pairs_host = @ptrCast(@alignCast(verify_pairs_raw)),
             .commit_pos_gpu = commit_pos_gpu,
@@ -586,12 +597,14 @@ pub const DsparkEngine = struct {
             self.draft_hidden_gpu,   self.base_logits_f32_gpu,
             self.rnn_state_a_gpu,    self.rnn_state_b_gpu,  self.rnn_proj_out_gpu,
             self.rnn_latent_gpu,     self.draft_toks_gpu,   self.argmax_blk_val_gpu,
-            self.argmax_blk_idx_gpu, self.argmax_blk_sum_gpu, self.verify_pairs_gpu,
+            self.argmax_blk_idx_gpu, self.argmax_blk_sum_gpu, self.prune_seed_idx_gpu,
+            self.prune_meta_gpu,     self.verify_pairs_gpu,
             self.fuse_alpha_gpu,     self.mask_embed_gpu,   self.norm_w_gpu,
             self.markov_dflare_norm_w, self.markov_w1_gpu,  self.rnn_proj_w_gpu,
             self.rnn_proj_b_gpu,     self.hidden_out_w_gpu,
             self.hidden_out_b_gpu,   self.fold_w_i8_gpu,    self.fold_scale_gpu,
-            self.fold_b_gpu,         self.lm_head_i8_gpu,   self.lm_head_scale_gpu,
+            self.fold_norm_gpu,      self.fold_b_gpu,       self.lm_head_i8_gpu,
+            self.lm_head_scale_gpu,
         };
         for (scratch) |p| self.hip_ctx.free(p) catch {};
         for (0..3) |i| {
@@ -807,7 +820,9 @@ pub const DsparkEngine = struct {
         var d_v = D;
         var idx_v = tap_idx;
         var params = [_]?*anyopaque{ @ptrCast(&s), @ptrCast(&dst), @ptrCast(&t_v), @ptrCast(&d_v), @ptrCast(&idx_v) };
-        const grid_x = @as(u32, @intCast((@as(u64, T) * D + 255) / 256));
+        const vec4 = ((D & 3) == 0) and ((@intFromPtr(src_f32) & 15) == 0) and ((@intFromPtr(taps_bf16) & 7) == 0);
+        const total = if (vec4) (@as(u64, T) * (D >> 2)) else (@as(u64, T) * D);
+        const grid_x = @as(u32, @intCast((total + 255) / 256));
         try self.hip_ctx.launchKernel(self.fn_capture_tap_f32, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -819,7 +834,9 @@ pub const DsparkEngine = struct {
         var d_v = D;
         var idx_v = tap_idx;
         var params = [_]?*anyopaque{ @ptrCast(&s), @ptrCast(&dst), @ptrCast(&t_v), @ptrCast(&d_v), @ptrCast(&idx_v) };
-        const grid_x = @as(u32, @intCast((@as(u64, T) * D + 255) / 256));
+        const vec8 = ((D & 7) == 0) and (((@intFromPtr(src_bf16) | @intFromPtr(taps_bf16)) & 15) == 0);
+        const total = if (vec8) (@as(u64, T) * (D >> 3)) else (@as(u64, T) * D);
+        const grid_x = @as(u32, @intCast((total + 255) / 256));
         try self.hip_ctx.launchKernel(self.fn_capture_tap_bf16, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
@@ -1019,20 +1036,20 @@ pub const DsparkEngine = struct {
         }
 
         if (use_m3_fast) {
-            // 3. Fused k=0 Markov RNN + Software-Pipelined W8A16 M=3 LM Head (464 MB vs 926 MB!)
+            // 3. Fused k=0 Markov RNN + Persistent 384-WG u32x4 W8A16 M=3 LM Head (emits k=0 tok + k=1,2 prune seeds!)
             const dh_row1 = hip.constPtrAdd(self.draft_hidden_gpu, @as(usize, D) * @sizeOf(u16)).?;
             const dh_row2 = hip.constPtrAdd(self.draft_hidden_gpu, 2 * @as(usize, D) * @sizeOf(u16)).?;
             const tok0_ptr = self.draft_toks_gpu;
             const tok1_ptr = hip.ptrAdd(self.draft_toks_gpu, @sizeOf(u32)).?;
 
             try self.launchRnnProjGemv(null, tok0_ptr, dh_row1, stream);
-            try self.launchRnnGates(self.rnn_state_a_gpu, self.rnn_state_b_gpu, stream);
+            try self.launchRnnGates(self.rnn_state_a_gpu, self.rnn_state_b_gpu, null, null, null, stream);
             // Reuse block_norm_gpu[0..D) as eff_h0 scratch (zero extra VRAM!)
             try self.launchFuseHiddenOut(dh_row1, self.rnn_latent_gpu, self.block_norm_gpu, stream);
-            try self.launchM3LmHeadFusedK0I8(self.block_norm_gpu, dh_row2, self.lm_head_i8_gpu, self.lm_head_scale_gpu, self.fold_b_gpu, self.base_logits_f32_gpu, V, D, stream);
-            try self.launchArgmaxStage2((V + 31) / 32, tok1_ptr, stream);
+            const lm_blocks = try self.launchM3LmHeadFusedK0I8(self.block_norm_gpu, dh_row2, self.lm_head_i8_gpu, self.lm_head_scale_gpu, self.fold_b_gpu, self.base_logits_f32_gpu, V, D, stream);
+            try self.launchArgmaxStage2M3(lm_blocks, tok1_ptr, self.prune_seed_idx_gpu, stream);
 
-            // 4. Only 2 remaining W8A16 folded Markov RNN steps (k = 1, 2; 52.3 MB each vs 102.9 MB!)
+            // 4. Only 2 remaining exact Cauchy-Schwarz pruned W8A16 folded Markov RNN steps (k = 1, 2!)
             var cur_st = self.rnn_state_b_gpu;
             var nxt_st = self.rnn_state_a_gpu;
             for (1..gamma) |k| {
@@ -1040,10 +1057,11 @@ pub const DsparkEngine = struct {
                 const out_tok_ptr = hip.ptrAdd(self.draft_toks_gpu, (k + 1) * @sizeOf(u32)).?;
                 const hid_k = hip.constPtrAdd(self.draft_hidden_gpu, (k + 1) * @as(usize, D) * @sizeOf(u16)).?;
                 const base_k = hip.constPtrAdd(self.base_logits_f32_gpu, (k - 1) * @as(usize, V) * @sizeOf(f32)).?;
+                const seed_k = hip.constPtrAdd(self.prune_seed_idx_gpu, (k - 1) * @sizeOf(u32)).?;
 
                 try self.launchRnnProjGemv(cur_st, prev_tok_ptr, hid_k, stream);
-                try self.launchRnnGates(cur_st, nxt_st, stream);
-                try self.launchFoldedArgmaxI8(base_k, null, out_tok_ptr, stream);
+                try self.launchRnnGates(cur_st, nxt_st, base_k, seed_k, self.prune_meta_gpu, stream);
+                try self.launchFoldedArgmaxI8(base_k, self.fold_norm_gpu, self.prune_meta_gpu, null, out_tok_ptr, stream);
 
                 std.mem.swap(*anyopaque, &cur_st, &nxt_st);
             }
@@ -1066,8 +1084,8 @@ pub const DsparkEngine = struct {
             const base_k = hip.constPtrAdd(self.base_logits_f32_gpu, k * @as(usize, V) * @sizeOf(f32)).?;
 
             try self.launchRnnProjGemv(if (k == 0) null else cur_st, prev_tok_ptr, hid_k, stream);
-            try self.launchRnnGates(cur_st, nxt_st, stream);
-            try self.launchFoldedArgmaxI8(base_k, null, out_tok_ptr, stream);
+            try self.launchRnnGates(cur_st, nxt_st, null, null, null, stream);
+            try self.launchFoldedArgmaxI8(base_k, null, null, null, out_tok_ptr, stream);
 
             std.mem.swap(*anyopaque, &cur_st, &nxt_st);
         }
@@ -1090,7 +1108,7 @@ pub const DsparkEngine = struct {
         const gamma = @min(self.cfg.verify_gamma, B - 1);
         const lm_addr = @intFromPtr(lm_head_w);
         if (lm_addr != self.lm_head_i8_src_addr) {
-            try launchQuantizeBf16ToI8Raw(self.hip_ctx, self.fn_quantize_bf16_to_i8, lm_head_w, self.lm_head_i8_gpu, self.lm_head_scale_gpu, self.unpadded_vocab_size, D, stream);
+            try launchQuantizeBf16ToI8Raw(self.hip_ctx, self.fn_quantize_bf16_to_i8, lm_head_w, self.lm_head_i8_gpu, self.lm_head_scale_gpu, null, self.unpadded_vocab_size, D, stream);
             self.lm_head_i8_src_addr = lm_addr;
         }
 
@@ -1499,17 +1517,33 @@ pub const DsparkEngine = struct {
         var a8 = self.cfg.markov_rank;
         var a9 = self.cfg.hidden_size;
         var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
-        const grid_x = (3 * self.cfg.markov_rank + 7) / 8;
-        try self.hip_ctx.launchKernel(self.fn_rnn_proj_gemv, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        const grid_x = (3 * self.cfg.markov_rank + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_rnn_proj_gemv, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
     }
 
-    fn launchRnnGates(self: *const DsparkEngine, state_in: *const anyopaque, state_out: *anyopaque, stream: hip.hipStream_t) !void {
+    fn launchRnnGates(
+        self: *const DsparkEngine,
+        state_in: *const anyopaque,
+        state_out: *anyopaque,
+        base_logits: ?*const anyopaque,
+        seed_idx_ptr: ?*const anyopaque,
+        prune_meta_out: ?*anyopaque,
+        stream: hip.hipStream_t,
+    ) !void {
         var a0: *const anyopaque = self.rnn_proj_out_gpu;
         var a1 = state_in;
         var a2 = state_out;
         var a3 = self.rnn_latent_gpu;
         var a4 = self.cfg.markov_rank;
-        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4) };
+        var a5: ?*const anyopaque = base_logits;
+        var a6: ?*const anyopaque = if (base_logits != null) self.fold_w_i8_gpu else null;
+        var a7: ?*const anyopaque = if (base_logits != null) self.fold_scale_gpu else null;
+        var a8: ?*const anyopaque = seed_idx_ptr;
+        var a9: ?*anyopaque = prune_meta_out;
+        var params = [_]?*anyopaque{
+            @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4),
+            @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9),
+        };
         const grid_x = (self.cfg.markov_rank + 255) / 256;
         try self.hip_ctx.launchKernel(self.fn_rnn_gates, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
@@ -1523,17 +1557,41 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_folded_argmax_stage2, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
     }
 
-    fn launchFoldedArgmaxI8(self: *const DsparkEngine, base_logits: *const anyopaque, fold_b: ?*const anyopaque, out_tok_gpu: *anyopaque, stream: hip.hipStream_t) !void {
+    fn launchArgmaxStage2M3(self: *const DsparkEngine, n_blocks: u32, out_tok_k0: *anyopaque, out_seed_k12: *anyopaque, stream: hip.hipStream_t) !void {
+        var b0: *const anyopaque = self.argmax_blk_val_gpu;
+        var b1: *const anyopaque = self.argmax_blk_idx_gpu;
+        var b2 = out_tok_k0;
+        var b3 = out_seed_k12;
+        var b4: u32 = n_blocks;
+        var p2 = [_]?*anyopaque{ @ptrCast(&b0), @ptrCast(&b1), @ptrCast(&b2), @ptrCast(&b3), @ptrCast(&b4) };
+        try self.hip_ctx.launchKernel(self.fn_argmax_stage2_m3, .{ 3, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
+    }
+
+    fn launchFoldedArgmaxI8(
+        self: *const DsparkEngine,
+        base_logits: *const anyopaque,
+        fold_norm: ?*const anyopaque,
+        prune_meta: ?*const anyopaque,
+        fold_b: ?*const anyopaque,
+        out_tok_gpu: *anyopaque,
+        stream: hip.hipStream_t,
+    ) !void {
         var a0 = base_logits;
         var a1: *const anyopaque = self.fold_w_i8_gpu;
         var a2: *const anyopaque = self.fold_scale_gpu;
-        var a3: ?*const anyopaque = fold_b;
-        var a4: *const anyopaque = self.rnn_latent_gpu;
-        var a5 = self.argmax_blk_val_gpu;
-        var a6 = self.argmax_blk_idx_gpu;
-        var a7 = self.unpadded_vocab_size;
-        var a8 = self.cfg.markov_rank;
-        var p1 = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8) };
+        var a3: ?*const anyopaque = fold_norm;
+        var a4: ?*const anyopaque = prune_meta;
+        var a5: ?*const anyopaque = fold_b;
+        var a6: *const anyopaque = self.rnn_latent_gpu;
+        var a7 = self.argmax_blk_val_gpu;
+        var a8 = self.argmax_blk_idx_gpu;
+        var a9 = self.unpadded_vocab_size;
+        var a10 = self.cfg.markov_rank;
+        var p1 = [_]?*anyopaque{
+            @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4),
+            @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9),
+            @ptrCast(&a10),
+        };
         try self.hip_ctx.launchKernel(self.fn_folded_argmax_stage1_i8, .{ ARGMAX_BLOCKS, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p1);
         try self.launchArgmaxStage2(ARGMAX_BLOCKS, out_tok_gpu, stream);
     }
@@ -1605,10 +1663,11 @@ pub const DsparkEngine = struct {
         var a7 = K;
         var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7) };
         const smem_bytes: u32 = 3 * K * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_m3_gate_up_swiglu_i8, .{ (I + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
+        const grid_x = @min((I + 7) / 8, ARGMAX_BLOCKS);
+        try self.hip_ctx.launchKernel(self.fn_m3_gate_up_swiglu_i8, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
     }
 
-    fn launchM3LmHeadFusedK0I8(self: *const DsparkEngine, x0: *const anyopaque, x12: *const anyopaque, w_i8: *const anyopaque, w_sc: *const anyopaque, bias: ?*const anyopaque, y12: *anyopaque, N: u32, K: u32, stream: hip.hipStream_t) !void {
+    fn launchM3LmHeadFusedK0I8(self: *const DsparkEngine, x0: *const anyopaque, x12: *const anyopaque, w_i8: *const anyopaque, w_sc: *const anyopaque, bias: ?*const anyopaque, y12: *anyopaque, N: u32, K: u32, stream: hip.hipStream_t) !u32 {
         var a0 = x0;
         var a1 = x12;
         var a2 = w_i8;
@@ -1621,7 +1680,9 @@ pub const DsparkEngine = struct {
         var a9 = K;
         var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7), @ptrCast(&a8), @ptrCast(&a9) };
         const smem_bytes: u32 = 3 * K * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_m3_lm_head_fused_k0_i8, .{ (N + 31) / 32, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
+        const grid_x = @min((N + 31) / 32, ARGMAX_BLOCKS);
+        try self.hip_ctx.launchKernel(self.fn_m3_lm_head_fused_k0_i8, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
+        return grid_x;
     }
 
     fn launchSconvRewind(self: *const DsparkEngine, saved: *const anyopaque, step_x: *const anyopaque, state_out: *anyopaque, C: u32, K: u32, commit_len: u32, stream: hip.hipStream_t) !void {
@@ -1679,6 +1740,7 @@ fn launchQuantizeBf16ToI8Raw(
     src_bf16: *const anyopaque,
     dst_i8: *anyopaque,
     dst_scale: *anyopaque,
+    dst_l2: ?*anyopaque,
     N: u32,
     K: u32,
     stream: hip.hipStream_t,
@@ -1686,9 +1748,10 @@ fn launchQuantizeBf16ToI8Raw(
     var a0 = src_bf16;
     var a1 = dst_i8;
     var a2 = dst_scale;
-    var a3 = N;
-    var a4 = K;
-    var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4) };
+    var a3: ?*anyopaque = dst_l2;
+    var a4 = N;
+    var a5 = K;
+    var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5) };
     try hip_ctx.launchKernel(fn_quant, .{ (N + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
 }
 
@@ -1713,7 +1776,7 @@ fn uploadTensorAsI8Staged(
     const w_sc = try hip_ctx.malloc(@as(usize, N) * @sizeOf(f32));
     errdefer hip_ctx.free(w_sc) catch {};
 
-    try launchQuantizeBf16ToI8Raw(hip_ctx, fn_quant, stage_bf16, w_i8, w_sc, N, K, stream);
+    try launchQuantizeBf16ToI8Raw(hip_ctx, fn_quant, stage_bf16, w_i8, w_sc, null, N, K, stream);
     return .{ .data = w_i8, .scale = w_sc };
 }
 
