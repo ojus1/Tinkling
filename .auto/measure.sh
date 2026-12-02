@@ -75,22 +75,23 @@ if float(d["decode_base_tok_per_s"]) > 5000.0 or float(d["decode_base_ms_per_tok
     print(f"TIMING SANITY GUARD FAILED: bogus decode_tok_s={d['decode_base_tok_per_s']} (likely first-call prefill stall inflating pf_ms)", file=sys.stderr)
     sys.exit(1)
 
-# Round-4 Baseline anchors (RX 7900 XTX post-Round-3 merged baseline -> combined_score = 100.0)
-BASE_TRAIN_TOK_S = 1531.1
-BASE_DECODE_TOK_S = 69.72 if d["mode"] == "real_checkpoint" else 1420.0
+# Round-5 Baseline anchors (RX 7900 XTX post-Round-4 merged baseline -> combined_score = 100.0)
+BASE_TRAIN_TOK_S = 1550.0
+BASE_DECODE_TOK_S = 69.72 if d["mode"] == "real_checkpoint" else 2110.0
 BASE_DK_48PASS_MS = 3.12
 
 r_train = max(float(t["p3_tok_per_s"]) / BASE_TRAIN_TOK_S, 1e-6)
 r_decode = max(float(d["decode_base_tok_per_s"]) / BASE_DECODE_TOK_S, 1e-6)
 r_dk = max(BASE_DK_48PASS_MS / max(float(d["dk_proj_48pass_ms"]), 1e-6), 1e-6)
 
-# Geometric-mean composite score (higher is better; 100.0 = Round-4 baseline)
+# Geometric-mean composite score (higher is better; 100.0 = Round-5 baseline)
 # Balanced so both Training (45%) and Decode (45%) carry strong leverage while 64K DecAttn (10%) prevents regression.
 combined_score = 100.0 * (r_train ** 0.45) * (r_decode ** 0.45) * (r_dk ** 0.10)
 
 # RX 7900 XTX Roofline Diagnostics (960 GB/s GDDR6, ~122 TFLOP/s BF16 WMMA)
-# Active weights per T=1 token across 48 passes: ~1.55 GiB (8/128 experts + dense + unembed)
-est_active_bytes_per_tok_gb = 1.66
+# Exact active weights read per T=1 token across 48 visits on TML-d24-varloop-research:
+# 2.58 GB dense attn + 0.11 GB controllers + 1.76 GB active 8/128 experts + 0.93 GB LM head = 5.38 GB
+est_active_bytes_per_tok_gb = 5.38 if d["mode"] == "real_checkpoint" else 1.66
 decode_eff_gbps = est_active_bytes_per_tok_gb / max(float(d["decode_base_ms_per_tok"]) / 1000.0, 1e-6)
 roofline_decode_bw_pct = min(100.0, 100.0 * decode_eff_gbps / 960.0)
 roofline_moe_tflops_pct = 100.0 * float(t["moe_fwd_tflops"]) / 122.0

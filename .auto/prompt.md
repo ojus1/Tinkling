@@ -68,10 +68,10 @@ We jointly optimize:
 - Real checkpoint (`~/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c`) must remain deterministic and finite.
 
 ## What's Been Tried
-- **Round 3 Merged Baseline (`7d30938` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
-  - `combined_score = 100.0` (Round-4 geometric-mean baseline)
-  - `decode_tok_s = 69.72 tok/s` (`14.34 ms/tok`, ~360 GB/s actual weight BW vs 960 GB/s peak!) — `30.6x` faster than original `2.28 tok/s`; HIP Graph is already active, so remaining gains come from saturating GDDR6 BW in `moe_decode_w13_swiglu_t1`, `moe_decode_w2_reduce_t1`, `gemv_lm_head_t1 + greedy`, `gemv_attn_in_t1`, `gemv_gated_wo_t1`!
-  - `dk_64k_48pass_ms = 3.23 ms` (push toward `<= 2.90 ms`).
-  - `train_p3_step_s = 8.03 s` (`1,531.1 tok/s` @ 12K; **`56.81 s` @ 64K** — `2.01x` faster than original `114.21 s`!): top costs are **`48x MoE-128 Chunk-16` (`3.61s` = 44.9%!)**, **`Chunked CE-30` (`1.23s` = 15.3% / `6.53s` @ 64K)**, **`40x SWA-1024 FA2` (`1.00s` = 12.5%)**, **`48x Attn Linear+Ops` (`0.76s` = 9.5%)**, **`8x Global FA2` (`0.74s` = 9.3% @ 12K / `21.3s` = 37.5% @ 64K)**, **`96x Rank-64 MessageGate` (`0.29s` = 3.7%)**.
+- **Round 4 Merged Baseline (`afdabd8` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
+  - `combined_score = 100.0` (Round-5 geometric-mean baseline)
+  - `decode_tok_s = 69.72 tok/s` (`14.34 ms/tok`, `375 GB/s` actual 5.38 GB/tok weight BW = `39%` of 960 GB/s!) — `30.6x` faster than original `2.28 tok/s`.
+  - `dk_64k_48pass_ms = 3.12 ms`.
+  - `train_p3_step_s = 7.93 s` (`1,550 tok/s` @ 12K; `~56 s` @ 64K): top costs are **`48x MoE-128 Chunk-16` (`3.60s` = 45.4%)**, **`Chunked CE-30` (`1.23s` = 15.5% / `6.53s` @ 64K — proven `0.32s` via targeted large-GEMM `hipBLASLt` autotune!)**, **`40x SWA-1024 FA2` (`0.96s` = 12.1%)**, **`48x Attn Linear+Ops` (`0.76s` = 9.6%)**, **`8x Global FA2` (`0.71s` = 9.0%)**, **`96x Rank-64 MessageGate` (`0.28s` = 3.6%)**.
   - `peak_vram_gib = 19.83 GiB` (< 22.5 GiB), `prefill = 318.4 tok/s`, `ELM fwdbwd = 1027 ms`, `PCIe overlap = 100.0%`.
   - All 7 `guards-oracle` checks + 5 live GPU Zig suites pass!

@@ -1,34 +1,26 @@
-# Optimization Ideas Backlog (Round 4 — Roofline-Prioritized)
+# Optimization Ideas Backlog (Round 5 — Roofline-Prioritized)
 
-## Completed in Rounds 1–3 (DO NOT redo!)
-- [x] Split-K FlashDecoding (`122.94 -> 3.23 ms`, ~85% of 960 GB/s).
-- [x] Single-kernel RDNA3 WMMA Rank-64 MessageGate + multi-block `T=1` MessageGate.
-- [x] Selective 8-expert `T=1` decode MoE + Wave32 BF16 `T=1` GEMVs + GPU FP64 greedy argmax + HIP Graph 2-slot capture/replay (`2.28 -> 69.72 tok/s` real checkpoint = `30.6x`!).
-- [x] Phase-split Global/SWA FA2 + spill-free `bwd_dq` (`64K swa_fwd: 119.5 -> 25.3ms`, `global_fwd: 976 -> 474ms (55.7 TF)`, `global_bwd: 4437 -> 2188ms`; `12K SWA: 2.87 -> 1.00s`, `Global: 1.31 -> 0.74s`).
-- [x] `hipBLASLt` Tensile prewarm + vectorized `attn_ops.hip` (`48x Attn Linear+Ops: 6.34 -> 0.76s` @ 12K; `167 -> 82ms` @ 64K!).
-- [x] `vec16` NVFP4/MXFP8 dequant (`3.77x`/`2.54x` faster) + `vec8` MoE gather/scatter/SwiGLU (`64K MoE = 73.1 TFLOP/s`).
-- **Full 64K Train `P=3` is now `56.81 s` (down from `114.21 s` = `2.01x`!) and 12K Train `P=3` is `8.03 s` (`1,531 tok/s`, down from `20.20 s` = `2.52x`!).**
+## Completed in Rounds 1–4 (DO NOT redo!)
+- [x] Split-K FlashDecoding (`122.94 -> 3.12 ms`), single-kernel WMMA MessageGate, selective 8-expert `T=1` MoE, Wave32 `T=1` GEMVs, GPU FP64 greedy argmax, HIP Graph 2-slot capture/replay (`2.28 -> 69.72 tok/s` real ckpt = `30.6x` = `375 GB/s` actual 5.38 GB/tok weight BW).
+- [x] Phase-split FA2 + `launch_bounds(256)` + reg `dO` + FP32 `sRS` (`12K SWA: 2.87 -> 0.96s`, `Global: 1.31 -> 0.71s`, `64K P=3: 114.2 -> 56.8s`!).
+- [x] `hipBLASLt` Tensile prewarm + vectorized `attn_ops.hip` (`48x Attn Linear+Ops: 6.34 -> 0.76s`) + `vec16` NVFP4/MXFP8 dequant (`73.1 TFLOP/s` MoE @ 64K).
 
-## Tier 1 — Round 4 Massive Roofline Gaps
+## Tier 1 — Round 5 High-Confidence Targets
 
-- [ ] **Multi-Row 128-bit `T=1` Decode MoE (`kernels/moe_quant.hip`) — BIGGEST REAL DECODE TARGET**
-  - Real `T=1` decode is `69.72 tok/s` (`14.34 ms/tok`), with HIP Graph already active, so `14.34 ms/tok` is pure GPU kernel time (~360 GB/s actual weight BW vs 960 GB/s GDDR6!).
-  - `moe_decode_w13_swiglu_t1` currently computes only **1 row per warp** (re-reading `s_x` for every single output row!). Upgrade to **4 rows/warp** (or 2 gate + 2 up rows/warp) with `u32x4` loads so `xlo/xhi` stay in registers across 4 rows!
-  - `moe_decode_w2_reduce_t1` currently loops sequentially over `K_top=8` with **16 `__syncthreads()` barriers** and 1 row/warp! Upgrade to multi-row/warp (4 rows/warp) or preload all `K_top` activations / split-K reduction!
+- [ ] **Targeted Large-GEMM `hipBLASLt` Top-24 Autotune (`src/rocm/hipblaslt.zig`) — PROVEN `3.8x` CE-30 WIN!**
+  - In Round 3, top-24 heuristic autotuning cut `Chunked CE-30` from **`1.23s -> 0.32s`** (`-0.91s` at 12K, `-4.7s` at 64K!) because `hipBLASLt` heuristic #0 is terrible for `M=1024, V=201024, D=2304`!
+  - Gate `can_autotune` STRICTLY to **`key.m >= 256` and `key.m * key.n * key.k >= 500_000_000`** (NEVER `m < 256` prefill!), so `s_pf` prefill (`m=64/128`) has ZERO stall and ZERO timing artifact while `CE-30` (`m=1024, V=201024`) AND `MoE-128 Chunk-16` (`m~768, D=2304`) get optimal Tensile algos!
 
-- [ ] **Fused `gemv_lm_head_t1 + logits_greedy_stage1` & Higher-BW `T=1` Dense GEMVs (`kernels/attn_ops.hip` + `src/model/inkling2.zig`)**
-  - `[201024, 2304]` BF16 LM head is **926 MB** (minimum ~1.0 ms at 960 GB/s). Fusing greedy stage-1 max+FP64-sum_exp directly into `gemv_lm_head_t1` eliminates writing & reading 804 KB FP32 logits!
-  - Tune `gemv_attn_in_t1` and `gemv_gated_wo_t1` for >700 GB/s GDDR6 (wider K-unroll, split-K on small-N `wk`/`wv`/`wr`/`sink_proj`, verify HIP Graph replays on every decode token `gen=1..16` with zero re-captures!).
+- [ ] **Saturate All 96 CUs on `T=1` Decode (`kernels/attn_ops.hip` + `src/model/inkling2.zig`)**
+  - Real `T=1` decode reads `5.38 GB/tok` in `14.34 ms` = `375 GB/s` (47% of achievable 800 GB/s).
+  - `gemv_gated_wo_t1` launches only `2304/32 = 72` blocks on 96 CUs (25% CUs idle across 48 layers!) -> switch to `16 rows/block` (144 blocks) or 2-way Split-K.
+  - `flash_attn_decode_graph_t1` launches only `H_q = 24` blocks on 96 CUs -> GQA=3 grouped multi-warp or Split-K inside the HIP Graph!
 
-- [ ] **Chunked Softcap-30 Cross-Entropy (`kernels/loss_optim.hip` + `src/kernels/moe_loss.zig`) — #2 Training Bottleneck (`15.3%` of 12K / `6.53s` of 64K!)**
-  - Still completely untouched at `1.23 s` @ 12K (`6.53 s` @ 64K)!
-  - Vectorize `softcapCrossEntropyFused` with `f32x4` loads/stores + fast `exp2f` + register-friendly single-warp/block reduction, and fuse BF16 `dLogits` output if possible (or optimize the `fp32ToBf16` + CE pipeline).
-
-- [ ] **`48x MoE-128 Chunk-16` Training (`3.61 s` = `44.9%` of 12K!) (`kernels/moe_quant.hip` + `src/kernels/moe_loss.zig`)**
-  - Optimize `moe_scatter_add_fwd/bwd` and `moe_gather_bwd_add` (vectorized `u32x4`/`f32x4`, reduce `atomicAdd` contention or improve coalescing).
-
-- [ ] **FlashAttention-2 Backward (`kernels/flash_attn_inkling.hip`) — Still `37.5%` of 64K (`global_bwd = 2188 ms` vs `474 ms` fwd!)**
-  - Attack `bwd_dkdv` and `bwd_dq` (`4.6x` slower than fwd): fast `exp2f` softmax recompute, WMMA tile/register tuning, and push `dk_64k_48pass_ms` from `3.23 ms -> <= 2.90 ms`.
+- [ ] **MoE-128 Chunk-16 Training (`3.60s = 45.4%` of 12K!) (`kernels/moe_quant.hip`) & Further FA2 Backward (`kernels/flash_attn_inkling.hip`)**
+  - Optimize `moe_scatter_add_fwd/bwd`, `moe_gather_bwd_add`, `moe_chunk_build_map` (reduce `atomicAdd` contention / vectorize `f32x4`).
+  - Push `flash_attn_bwd` even faster beyond `afdabd8` (`40x SWA: 0.96s`, `8x Global: 0.71s`).
 
 ## Dead Ends (DO NOT repeat!)
-- Never run live multi-algo `hipBLASLt` micro-benchmarking on the first call to `gemmRowMajor` (`m <= 4096`): it stalls `prefill` (`s_pf`) and triggers the timing sanity guard! Keep `prewarmTensileFamilies()` in `HipBlasLt.init()` only.
+- Never run `hipBLASLt` live autotune on `key.m < 256` (stalls prefill `s_pf` and trips timing guard).
+- Swizzled 32-bit LDS transpose in FA2 (`-1.34%`) and `Bc=64` LDS in `bwd_dq` (`-0.84%`) regressed.
+- Parallel-`K_top` W2 (`-3.63%`), zero-LDS LUT NVFP4 (`-0.50%`), and naive `f32x4` CE (`-0.19%`) regressed.
