@@ -223,6 +223,7 @@ pub const MoeLossKernels = struct {
     fn_msg_gate_norm_bwd_add_bf16: hipFunction_t,
     fn_msg_gate_wmma_r64_fwd: hipFunction_t,
     fn_msg_gate_wmma_r64_bwd: hipFunction_t,
+    fn_msg_gate_fused_small_t_fwd: hipFunction_t,
     msg_blas: *MsgGateBlasState,
 
     // loss_optim.hip
@@ -309,6 +310,7 @@ pub const MoeLossKernels = struct {
             .fn_msg_gate_norm_bwd_add_bf16 = try hip.moduleGetFunction(mod_loop, "message_gate_norm_bwd_add_bf16"),
             .fn_msg_gate_wmma_r64_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_fwd"),
             .fn_msg_gate_wmma_r64_bwd = try hip.moduleGetFunction(mod_loop, "message_gate_wmma_r64_bwd"),
+            .fn_msg_gate_fused_small_t_fwd = try hip.moduleGetFunction(mod_loop, "message_gate_fused_small_t_fwd"),
             .msg_blas = msg_blas,
 
             .fn_softcap_ce_fused = try hip.moduleGetFunction(mod_loss, "softcap_ce_fused_fwd_bwd"),
@@ -1190,33 +1192,21 @@ pub const MoeLossKernels = struct {
             var p_h = h_fp32;
             var p_m = m_fp32;
             var p_dw = down_w_bf16;
+            var p_fw = forget_w_bf16;
+            var p_gw = gain_w_bf16;
             var p_gl = g_lat_fp32;
+            var p_out = out_fp32;
             var t_i: i32 = @intCast(T);
             var d_i: i32 = @intCast(D);
             var r_i: i32 = @intCast(R);
             var e_f = eps;
             var params = [_]?*anyopaque{
-                @ptrCast(&p_h), @ptrCast(&p_m), @ptrCast(&p_dw), @ptrCast(&p_gl),
-                @ptrCast(&t_i), @ptrCast(&d_i), @ptrCast(&r_i),  @ptrCast(&e_f),
+                @ptrCast(&p_h),   @ptrCast(&p_m),  @ptrCast(&p_dw),
+                @ptrCast(&p_fw),  @ptrCast(&p_gw), @ptrCast(&p_gl),
+                @ptrCast(&p_out), @ptrCast(&t_i),  @ptrCast(&d_i),
+                @ptrCast(&r_i),   @ptrCast(&e_f),
             };
-            try self.hip.launchKernel(self.fn_msg_gate_down_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
-        }
-        {
-            var p_h = h_fp32;
-            var p_m = m_fp32;
-            var p_gl: ?*const anyopaque = g_lat_fp32;
-            var p_fw = forget_w_bf16;
-            var p_gw = gain_w_bf16;
-            var p_out = out_fp32;
-            var t_i: i32 = @intCast(T);
-            var d_i: i32 = @intCast(D);
-            var r_i: i32 = @intCast(R);
-            var params = [_]?*anyopaque{
-                @ptrCast(&p_h),  @ptrCast(&p_m),  @ptrCast(&p_gl),
-                @ptrCast(&p_fw), @ptrCast(&p_gw), @ptrCast(&p_out),
-                @ptrCast(&t_i),  @ptrCast(&d_i),  @ptrCast(&r_i),
-            };
-            try self.hip.launchKernel(self.fn_msg_gate_mix_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+            try self.hip.launchKernel(self.fn_msg_gate_fused_small_t_fwd, .{ @intCast(T), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         }
     }
 
