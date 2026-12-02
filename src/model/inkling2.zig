@@ -210,6 +210,9 @@ const HelperKernels = struct {
     fn_rmsnorm_f32_to_bf16_t1: rocm.hip.hipFunction_t,
     fn_attn_prep_kv_t1: rocm.hip.hipFunction_t,
     fn_sconv_static_res_t1: rocm.hip.hipFunction_t,
+    fn_msg_gate_down_t1: rocm.hip.hipFunction_t,
+    fn_msg_gate_mix_t1: rocm.hip.hipFunction_t,
+    fn_block_attn_res_t1: rocm.hip.hipFunction_t,
 
     fn init(
         hip_ctx: *const rocm.Hip,
@@ -247,6 +250,9 @@ const HelperKernels = struct {
             .fn_rmsnorm_f32_to_bf16_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "rmsnorm_f32_to_bf16_t1"),
             .fn_attn_prep_kv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_t1"),
             .fn_sconv_static_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "sconv_static_res_t1"),
+            .fn_msg_gate_down_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_down_t1"),
+            .fn_msg_gate_mix_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_mix_t1"),
+            .fn_block_attn_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "block_attn_res_t1"),
         };
     }
 
@@ -805,6 +811,150 @@ const HelperKernels = struct {
             @ptrCast(&a_c), @ptrCast(&a_k), @ptrCast(&a_upd),
         };
         try self.hip_ctx.launchKernel(self.fn_sconv_static_res_t1, .{ grid1d(C), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn msgGateDownT1(
+        self: *const HelperKernels,
+        n_gates: u32,
+        h0: ?*const anyopaque,
+        m0: ?*const anyopaque,
+        dw0: ?*const anyopaque,
+        gl0: ?*anyopaque,
+        h1: ?*const anyopaque,
+        m1: ?*const anyopaque,
+        dw1: ?*const anyopaque,
+        gl1: ?*anyopaque,
+        h2: ?*const anyopaque,
+        m2: ?*const anyopaque,
+        dw2: ?*const anyopaque,
+        gl2: ?*anyopaque,
+        D: u32,
+        R: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (n_gates == 0 or D == 0 or R == 0) return;
+        var p_h0 = h0;
+        var p_m0 = m0;
+        var p_dw0 = dw0;
+        var p_gl0 = gl0;
+        var p_h1 = h1;
+        var p_m1 = m1;
+        var p_dw1 = dw1;
+        var p_gl1 = gl1;
+        var p_h2 = h2;
+        var p_m2 = m2;
+        var p_dw2 = dw2;
+        var p_gl2 = gl2;
+        var a_d = D;
+        var a_r = R;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_h0),  @ptrCast(&p_m0),  @ptrCast(&p_dw0), @ptrCast(&p_gl0),
+            @ptrCast(&p_h1),  @ptrCast(&p_m1),  @ptrCast(&p_dw1), @ptrCast(&p_gl1),
+            @ptrCast(&p_h2),  @ptrCast(&p_m2),  @ptrCast(&p_dw2), @ptrCast(&p_gl2),
+            @ptrCast(&a_d),   @ptrCast(&a_r),   @ptrCast(&a_eps),
+        };
+        const gx: u32 = (R + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_msg_gate_down_t1, .{ gx, n_gates, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
+    }
+
+    fn msgGateMixT1(
+        self: *const HelperKernels,
+        n_gates: u32,
+        h0: ?*const anyopaque,
+        m0: ?*const anyopaque,
+        gl0: ?*const anyopaque,
+        fw0: ?*const anyopaque,
+        gw0: ?*const anyopaque,
+        out0: ?*anyopaque,
+        h1: ?*const anyopaque,
+        m1: ?*const anyopaque,
+        gl1: ?*const anyopaque,
+        fw1: ?*const anyopaque,
+        gw1: ?*const anyopaque,
+        out1: ?*anyopaque,
+        h2: ?*const anyopaque,
+        m2: ?*const anyopaque,
+        gl2: ?*const anyopaque,
+        fw2: ?*const anyopaque,
+        gw2: ?*const anyopaque,
+        out2: ?*anyopaque,
+        D: u32,
+        R: u32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (n_gates == 0 or D == 0 or R == 0) return;
+        var p_h0 = h0;
+        var p_m0 = m0;
+        var p_gl0 = gl0;
+        var p_fw0 = fw0;
+        var p_gw0 = gw0;
+        var p_o0 = out0;
+        var p_h1 = h1;
+        var p_m1 = m1;
+        var p_gl1 = gl1;
+        var p_fw1 = fw1;
+        var p_gw1 = gw1;
+        var p_o1 = out1;
+        var p_h2 = h2;
+        var p_m2 = m2;
+        var p_gl2 = gl2;
+        var p_fw2 = fw2;
+        var p_gw2 = gw2;
+        var p_o2 = out2;
+        var a_d = D;
+        var a_r = R;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_h0), @ptrCast(&p_m0), @ptrCast(&p_gl0), @ptrCast(&p_fw0), @ptrCast(&p_gw0), @ptrCast(&p_o0),
+            @ptrCast(&p_h1), @ptrCast(&p_m1), @ptrCast(&p_gl1), @ptrCast(&p_fw1), @ptrCast(&p_gw1), @ptrCast(&p_o1),
+            @ptrCast(&p_h2), @ptrCast(&p_m2), @ptrCast(&p_gl2), @ptrCast(&p_fw2), @ptrCast(&p_gw2), @ptrCast(&p_o2),
+            @ptrCast(&a_d),  @ptrCast(&a_r),
+        };
+        const gx: u32 = (D + 15) / 16;
+        try self.hip_ctx.launchKernel(self.fn_msg_gate_mix_t1, .{ gx, n_gates, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+    }
+
+    fn blockAttnResT1(
+        self: *const HelperKernels,
+        block_states: ?*const anyopaque,
+        partial_state: ?*const anyopaque,
+        queries: ?*const anyopaque,
+        out_f32: ?*anyopaque,
+        w_bf16_0: ?*const anyopaque,
+        w_bf16_1: ?*const anyopaque,
+        w_bf16_2: ?*const anyopaque,
+        y_bf16_0: ?*anyopaque,
+        y_bf16_1: ?*anyopaque,
+        y_bf16_2: ?*anyopaque,
+        N_blocks: u32,
+        Q: u32,
+        D: u32,
+        eps: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (Q == 0 or D == 0) return;
+        var p_blk = block_states;
+        var p_part = partial_state;
+        var p_q = queries;
+        var p_of = out_f32;
+        var p_w0 = w_bf16_0;
+        var p_w1 = w_bf16_1;
+        var p_w2 = w_bf16_2;
+        var p_y0 = y_bf16_0;
+        var p_y1 = y_bf16_1;
+        var p_y2 = y_bf16_2;
+        var a_nb = N_blocks;
+        var a_q = Q;
+        var a_d = D;
+        var a_eps = eps;
+        var params = [_]?*anyopaque{
+            @ptrCast(&p_blk), @ptrCast(&p_part), @ptrCast(&p_q),  @ptrCast(&p_of),
+            @ptrCast(&p_w0),  @ptrCast(&p_w1),   @ptrCast(&p_w2),
+            @ptrCast(&p_y0),  @ptrCast(&p_y1),   @ptrCast(&p_y2),
+            @ptrCast(&a_nb),  @ptrCast(&a_q),    @ptrCast(&a_d),  @ptrCast(&a_eps),
+        };
+        try self.hip_ctx.launchKernel(self.fn_block_attn_res_t1, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 };
 
@@ -1581,108 +1731,162 @@ pub const Inkling2Engine = struct {
         const td_f32: usize = @as(usize, T) * D * @sizeOf(f32);
         const td_bf16: usize = @as(usize, T) * D * @sizeOf(u16);
 
-        // 1. Attention Input BlockAttnRes
-        var q_in_f32: ?*const anyopaque = hidden_in_f32;
-        var k_in_f32: ?*const anyopaque = hidden_in_f32;
-        var v_in_f32: ?*const anyopaque = hidden_in_f32;
-        if (lw.attn_query_f32) |aq| {
-            const nq: u32 = if (lw.is_local) 1 else 3;
-            const res_out = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
-            try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, res_out, T, n_blocks, nq, D, eps, self.compute_stream);
-            if (lw.is_local) {
-                q_in_f32 = res_out;
-                k_in_f32 = res_out;
-                v_in_f32 = res_out;
-            } else if (T == 1) {
-                // Zero-copy slice views of contiguous [1, 3, D] FP32 buffer
-                q_in_f32 = res_out;
-                k_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, D) * @sizeOf(f32));
-                v_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, 2) * D * @sizeOf(f32));
-            } else {
-                const qb = try self.arena.alloc(td_f32);
-                const kb = try self.arena.alloc(td_f32);
-                const vb = try self.arena.alloc(td_f32);
-                try self.helpers.extractQSlice(res_out, qb, T, 3, 0, D, self.compute_stream);
-                try self.helpers.extractQSlice(res_out, kb, T, 3, 1, D, self.compute_stream);
-                try self.helpers.extractQSlice(res_out, vb, T, 3, 2, D, self.compute_stream);
-                q_in_f32 = qb;
-                k_in_f32 = kb;
-                v_in_f32 = vb;
-            }
-        }
-
-        // 2. Optional Cross-Pass MessageGate for Q, K, V (passes >= 1 on loop layers)
-        var mlp_msg_f32: ?*const anyopaque = null;
-        if (messages_f32) |msgs| {
-            const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
-            var mq: ?*const anyopaque = null;
-            var mk: ?*const anyopaque = null;
-            var mv: ?*const anyopaque = null;
-            var mm: ?*const anyopaque = null;
-            if (T == 1) {
-                // Zero-copy slice views of contiguous [1, 4, D] FP32 buffer
-                mq = msgs;
-                mk = rocm.hip.constPtrAdd(msgs, @as(usize, D) * @sizeOf(f32));
-                mv = rocm.hip.constPtrAdd(msgs, @as(usize, 2) * D * @sizeOf(f32));
-                mm = rocm.hip.constPtrAdd(msgs, @as(usize, 3) * D * @sizeOf(f32));
-            } else {
-                const mq_b = try self.arena.alloc(td_f32);
-                const mk_b = try self.arena.alloc(td_f32);
-                const mv_b = try self.arena.alloc(td_f32);
-                const mm_b = try self.arena.alloc(td_f32);
-                try self.helpers.extractQSlice(msgs, mq_b, T, 4, 0, D, self.compute_stream);
-                try self.helpers.extractQSlice(msgs, mk_b, T, 4, 1, D, self.compute_stream);
-                try self.helpers.extractQSlice(msgs, mv_b, T, 4, 2, D, self.compute_stream);
-                try self.helpers.extractQSlice(msgs, mm_b, T, 4, 3, D, self.compute_stream);
-                mq = mq_b;
-                mk = mk_b;
-                mv = mv_b;
-                mm = mm_b;
-            }
-            mlp_msg_f32 = mm;
-
-            const q_mg = try self.arena.alloc(td_f32);
-            const k_mg = try self.arena.alloc(td_f32);
-            const v_mg = try self.arena.alloc(td_f32);
-            try self.moe.messageGateFwd(q_in_f32, mq, lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, g_lat, q_mg, T, D, R, eps, self.compute_stream);
-            try self.moe.messageGateFwd(k_in_f32, mk, lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, g_lat, k_mg, T, D, R, eps, self.compute_stream);
-            try self.moe.messageGateFwd(v_in_f32, mv, lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, g_lat, v_mg, T, D, R, eps, self.compute_stream);
-            q_in_f32 = q_mg;
-            k_in_f32 = k_mg;
-            v_in_f32 = v_mg;
-        }
-
-        // 3. Cast & RMSNorm Q/K/V inputs -> BF16
+        // 1-3. Attention Input BlockAttnRes + optional Cross-Pass MessageGate + Cast & RMSNorm -> BF16
         const q_norm_bf16 = try self.arena.alloc(td_bf16);
         const q_nw = if (lw.is_local) lw.attn_norm_w else lw.q_input_norm_w;
         var k_norm_bf16: *anyopaque = q_norm_bf16;
         var v_norm_bf16: *anyopaque = q_norm_bf16;
         const separate_kv = (!lw.is_local or messages_f32 != null);
-        if (T == 1) {
-            if (separate_kv) {
+        var mlp_msg_f32: ?*const anyopaque = null;
+        const use_t1_bar = (T == 1 and D <= 4096 and n_blocks + 1 <= 16);
+
+        if (use_t1_bar and lw.attn_query_f32 != null and messages_f32 == null) {
+            // Fused T=1 BlockAttnRes + fp32ToBf16 + RMSNorm in 1 launch (zero FP32 intermediate!)
+            const aq = lw.attn_query_f32.?;
+            if (lw.is_local) {
+                try self.helpers.blockAttnResT1(
+                    block_states_f32, hidden_in_f32, aq, null,
+                    q_nw, null, null,
+                    q_norm_bf16, null, null,
+                    n_blocks, 1, D, eps, self.compute_stream,
+                );
+            } else {
                 k_norm_bf16 = try self.arena.alloc(td_bf16);
                 v_norm_bf16 = try self.arena.alloc(td_bf16);
-                const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
-                const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
-                try self.helpers.rmsnormF32ToBf16T1(3, q_in_f32, q_nw, q_norm_bf16, k_in_f32, k_nw, k_norm_bf16, v_in_f32, v_nw, v_norm_bf16, D, eps, self.compute_stream);
-            } else {
-                try self.helpers.rmsnormF32ToBf16T1(1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+                try self.helpers.blockAttnResT1(
+                    block_states_f32, hidden_in_f32, aq, null,
+                    q_nw, lw.k_input_norm_w, lw.v_input_norm_w,
+                    q_norm_bf16, k_norm_bf16, v_norm_bf16,
+                    n_blocks, 3, D, eps, self.compute_stream,
+                );
             }
         } else {
-            const q_in_bf16 = try self.arena.alloc(td_bf16);
-            try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
-            try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, null, T, D, eps, self.compute_stream);
-            if (separate_kv) {
-                const kb_raw = try self.arena.alloc(td_bf16);
-                const vb_raw = try self.arena.alloc(td_bf16);
-                k_norm_bf16 = try self.arena.alloc(td_bf16);
-                v_norm_bf16 = try self.arena.alloc(td_bf16);
-                try self.moe.fp32ToBf16(k_in_f32, kb_raw, @as(usize, T) * D, self.compute_stream);
-                try self.moe.fp32ToBf16(v_in_f32, vb_raw, @as(usize, T) * D, self.compute_stream);
-                const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
-                const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
-                try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, null, T, D, eps, self.compute_stream);
-                try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
+            // 1. Attention Input BlockAttnRes
+            var q_in_f32: ?*const anyopaque = hidden_in_f32;
+            var k_in_f32: ?*const anyopaque = hidden_in_f32;
+            var v_in_f32: ?*const anyopaque = hidden_in_f32;
+            if (lw.attn_query_f32) |aq| {
+                const nq: u32 = if (lw.is_local) 1 else 3;
+                const res_out = try self.arena.alloc(@as(usize, T) * nq * D * @sizeOf(f32));
+                if (use_t1_bar) {
+                    try self.helpers.blockAttnResT1(
+                        block_states_f32, hidden_in_f32, aq, res_out,
+                        null, null, null, null, null, null,
+                        n_blocks, nq, D, eps, self.compute_stream,
+                    );
+                } else {
+                    try self.moe.blockAttnResFwd(block_states_f32, hidden_in_f32, aq, res_out, T, n_blocks, nq, D, eps, self.compute_stream);
+                }
+                if (lw.is_local) {
+                    q_in_f32 = res_out;
+                    k_in_f32 = res_out;
+                    v_in_f32 = res_out;
+                } else if (T == 1) {
+                    // Zero-copy slice views of contiguous [1, 3, D] FP32 buffer
+                    q_in_f32 = res_out;
+                    k_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, D) * @sizeOf(f32));
+                    v_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, 2) * D * @sizeOf(f32));
+                } else {
+                    const qb = try self.arena.alloc(td_f32);
+                    const kb = try self.arena.alloc(td_f32);
+                    const vb = try self.arena.alloc(td_f32);
+                    try self.helpers.extractQSlice(res_out, qb, T, 3, 0, D, self.compute_stream);
+                    try self.helpers.extractQSlice(res_out, kb, T, 3, 1, D, self.compute_stream);
+                    try self.helpers.extractQSlice(res_out, vb, T, 3, 2, D, self.compute_stream);
+                    q_in_f32 = qb;
+                    k_in_f32 = kb;
+                    v_in_f32 = vb;
+                }
+            }
+
+            // 2. Optional Cross-Pass MessageGate for Q, K, V (passes >= 1 on loop layers)
+            if (messages_f32) |msgs| {
+                var mq: ?*const anyopaque = null;
+                var mk: ?*const anyopaque = null;
+                var mv: ?*const anyopaque = null;
+                var mm: ?*const anyopaque = null;
+                if (T == 1) {
+                    // Zero-copy slice views of contiguous [1, 4, D] FP32 buffer
+                    mq = msgs;
+                    mk = rocm.hip.constPtrAdd(msgs, @as(usize, D) * @sizeOf(f32));
+                    mv = rocm.hip.constPtrAdd(msgs, @as(usize, 2) * D * @sizeOf(f32));
+                    mm = rocm.hip.constPtrAdd(msgs, @as(usize, 3) * D * @sizeOf(f32));
+                } else {
+                    const mq_b = try self.arena.alloc(td_f32);
+                    const mk_b = try self.arena.alloc(td_f32);
+                    const mv_b = try self.arena.alloc(td_f32);
+                    const mm_b = try self.arena.alloc(td_f32);
+                    try self.helpers.extractQSlice(msgs, mq_b, T, 4, 0, D, self.compute_stream);
+                    try self.helpers.extractQSlice(msgs, mk_b, T, 4, 1, D, self.compute_stream);
+                    try self.helpers.extractQSlice(msgs, mv_b, T, 4, 2, D, self.compute_stream);
+                    try self.helpers.extractQSlice(msgs, mm_b, T, 4, 3, D, self.compute_stream);
+                    mq = mq_b;
+                    mk = mk_b;
+                    mv = mv_b;
+                    mm = mm_b;
+                }
+                mlp_msg_f32 = mm;
+
+                const q_mg = try self.arena.alloc(td_f32);
+                const k_mg = try self.arena.alloc(td_f32);
+                const v_mg = try self.arena.alloc(td_f32);
+                if (T == 1 and D <= 4096 and R <= 128) {
+                    // Multi-block vectorized 3-gate fused T=1 MessageGate (2 launches across 96 CUs instead of 6x 1-CU scalar!)
+                    const gl0 = try self.arena.alloc(@as(usize, R) * @sizeOf(f32));
+                    const gl1 = try self.arena.alloc(@as(usize, R) * @sizeOf(f32));
+                    const gl2 = try self.arena.alloc(@as(usize, R) * @sizeOf(f32));
+                    try self.helpers.msgGateDownT1(
+                        3,
+                        q_in_f32, mq, lw.controllers[0].down_w, gl0,
+                        k_in_f32, mk, lw.controllers[1].down_w, gl1,
+                        v_in_f32, mv, lw.controllers[2].down_w, gl2,
+                        D, R, eps, self.compute_stream,
+                    );
+                    try self.helpers.msgGateMixT1(
+                        3,
+                        q_in_f32, mq, gl0, lw.controllers[0].forget_w, lw.controllers[0].gain_w, q_mg,
+                        k_in_f32, mk, gl1, lw.controllers[1].forget_w, lw.controllers[1].gain_w, k_mg,
+                        v_in_f32, mv, gl2, lw.controllers[2].forget_w, lw.controllers[2].gain_w, v_mg,
+                        D, R, self.compute_stream,
+                    );
+                } else {
+                    const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                    try self.moe.messageGateFwd(q_in_f32, mq, lw.controllers[0].down_w, lw.controllers[0].forget_w, lw.controllers[0].gain_w, g_lat, q_mg, T, D, R, eps, self.compute_stream);
+                    try self.moe.messageGateFwd(k_in_f32, mk, lw.controllers[1].down_w, lw.controllers[1].forget_w, lw.controllers[1].gain_w, g_lat, k_mg, T, D, R, eps, self.compute_stream);
+                    try self.moe.messageGateFwd(v_in_f32, mv, lw.controllers[2].down_w, lw.controllers[2].forget_w, lw.controllers[2].gain_w, g_lat, v_mg, T, D, R, eps, self.compute_stream);
+                }
+                q_in_f32 = q_mg;
+                k_in_f32 = k_mg;
+                v_in_f32 = v_mg;
+            }
+
+            // 3. Cast & RMSNorm Q/K/V inputs -> BF16
+            if (T == 1) {
+                if (separate_kv) {
+                    k_norm_bf16 = try self.arena.alloc(td_bf16);
+                    v_norm_bf16 = try self.arena.alloc(td_bf16);
+                    const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+                    const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+                    try self.helpers.rmsnormF32ToBf16T1(3, q_in_f32, q_nw, q_norm_bf16, k_in_f32, k_nw, k_norm_bf16, v_in_f32, v_nw, v_norm_bf16, D, eps, self.compute_stream);
+                } else {
+                    try self.helpers.rmsnormF32ToBf16T1(1, q_in_f32, q_nw, q_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+                }
+            } else {
+                const q_in_bf16 = try self.arena.alloc(td_bf16);
+                try self.moe.fp32ToBf16(q_in_f32, q_in_bf16, @as(usize, T) * D, self.compute_stream);
+                try self.attn.rmsNormFwd(q_in_bf16, q_nw, null, q_norm_bf16, null, T, D, eps, self.compute_stream);
+                if (separate_kv) {
+                    const kb_raw = try self.arena.alloc(td_bf16);
+                    const vb_raw = try self.arena.alloc(td_bf16);
+                    k_norm_bf16 = try self.arena.alloc(td_bf16);
+                    v_norm_bf16 = try self.arena.alloc(td_bf16);
+                    try self.moe.fp32ToBf16(k_in_f32, kb_raw, @as(usize, T) * D, self.compute_stream);
+                    try self.moe.fp32ToBf16(v_in_f32, vb_raw, @as(usize, T) * D, self.compute_stream);
+                    const k_nw = if (lw.is_local) lw.attn_norm_w else lw.k_input_norm_w;
+                    const v_nw = if (lw.is_local) lw.attn_norm_w else lw.v_input_norm_w;
+                    try self.attn.rmsNormFwd(kb_raw, k_nw, null, k_norm_bf16, null, T, D, eps, self.compute_stream);
+                    try self.attn.rmsNormFwd(vb_raw, v_nw, null, v_norm_bf16, null, T, D, eps, self.compute_stream);
+                }
             }
         }
 
@@ -2010,24 +2214,59 @@ pub const Inkling2Engine = struct {
             }
         }
 
-        var mlp_in_f32 = try self.arena.alloc(td_f32);
-        try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32, T, mlp_n_blocks, 1, D, eps, self.compute_stream);
-
-        if (mlp_msg_f32) |mm| {
-            const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
-            const mlp_mg = try self.arena.alloc(td_f32);
-            try self.moe.messageGateFwd(mlp_in_f32, mm, lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, g_lat, mlp_mg, T, D, R, eps, self.compute_stream);
-            mlp_in_f32 = mlp_mg;
-        }
-
-        // 8. MLP RMSNorm + Sparse MoE (chunked experts) + Post-MLP ShortConv + Output residual
+        // 7-8. MLP Input BlockAttnRes + optional MessageGate + MLP RMSNorm -> BF16
         const mlp_norm_bf16 = try self.arena.alloc(td_bf16);
-        if (T == 1) {
-            try self.helpers.rmsnormF32ToBf16T1(1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+        const use_t1_mlp_bar = (T == 1 and D <= 4096 and mlp_n_blocks + 1 <= 16);
+        if (use_t1_mlp_bar and mlp_msg_f32 == null) {
+            try self.helpers.blockAttnResT1(
+                mlp_blocks_f32, residual_f32, lw.mlp_query_f32, null,
+                lw.mlp_norm_w, null, null,
+                mlp_norm_bf16, null, null,
+                mlp_n_blocks, 1, D, eps, self.compute_stream,
+            );
         } else {
-            const mlp_in_bf16 = try self.arena.alloc(td_bf16);
-            try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
-            try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, null, T, D, eps, self.compute_stream);
+            var mlp_in_f32 = try self.arena.alloc(td_f32);
+            if (use_t1_mlp_bar) {
+                try self.helpers.blockAttnResT1(
+                    mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32,
+                    null, null, null, null, null, null,
+                    mlp_n_blocks, 1, D, eps, self.compute_stream,
+                );
+            } else {
+                try self.moe.blockAttnResFwd(mlp_blocks_f32, residual_f32, lw.mlp_query_f32, mlp_in_f32, T, mlp_n_blocks, 1, D, eps, self.compute_stream);
+            }
+
+            if (mlp_msg_f32) |mm| {
+                const g_lat = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
+                const mlp_mg = try self.arena.alloc(td_f32);
+                if (T == 1 and D <= 4096 and R <= 128) {
+                    try self.helpers.msgGateDownT1(
+                        1,
+                        mlp_in_f32, mm, lw.controllers[3].down_w, g_lat,
+                        null, null, null, null,
+                        null, null, null, null,
+                        D, R, eps, self.compute_stream,
+                    );
+                    try self.helpers.msgGateMixT1(
+                        1,
+                        mlp_in_f32, mm, g_lat, lw.controllers[3].forget_w, lw.controllers[3].gain_w, mlp_mg,
+                        null, null, null, null, null, null,
+                        null, null, null, null, null, null,
+                        D, R, self.compute_stream,
+                    );
+                } else {
+                    try self.moe.messageGateFwd(mlp_in_f32, mm, lw.controllers[3].down_w, lw.controllers[3].forget_w, lw.controllers[3].gain_w, g_lat, mlp_mg, T, D, R, eps, self.compute_stream);
+                }
+                mlp_in_f32 = mlp_mg;
+            }
+
+            if (T == 1) {
+                try self.helpers.rmsnormF32ToBf16T1(1, mlp_in_f32, lw.mlp_norm_w, mlp_norm_bf16, null, null, null, null, null, null, D, eps, self.compute_stream);
+            } else {
+                const mlp_in_bf16 = try self.arena.alloc(td_bf16);
+                try self.moe.fp32ToBf16(mlp_in_f32, mlp_in_bf16, @as(usize, T) * D, self.compute_stream);
+                try self.attn.rmsNormFwd(mlp_in_bf16, lw.mlp_norm_w, null, mlp_norm_bf16, null, T, D, eps, self.compute_stream);
+            }
         }
 
         const moe_out_bf16 = try self.arena.alloc(td_bf16);
@@ -3729,7 +3968,15 @@ pub const Inkling2Engine = struct {
                 var maybe_msgs: ?*const anyopaque = null;
                 if (pass_idx > 0) {
                     const q_ptr = rocm.hip.constPtrAdd(self.weights.cross_pass_queries_f32, @as(usize, cl) * 4 * D * @sizeOf(f32));
-                    try self.moe.blockAttnResFwd(prev_loop_slice, prev_h, q_ptr, msg_buf, T, prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream);
+                    if (T == 1 and D <= 4096 and prev_loop_slice_n + 1 <= 16) {
+                        try self.helpers.blockAttnResT1(
+                            prev_loop_slice, prev_h, q_ptr, msg_buf,
+                            null, null, null, null, null, null,
+                            prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream,
+                        );
+                    } else {
+                        try self.moe.blockAttnResFwd(prev_loop_slice, prev_h, q_ptr, msg_buf, T, prev_loop_slice_n, 4, D, self.cfg.rms_norm_eps, self.compute_stream);
+                    }
                     maybe_msgs = msg_buf;
                 }
                 try self.runLayerForward(phys_l, pass_idx, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, maybe_msgs, next_h, kv_cache, false);
@@ -3823,21 +4070,27 @@ pub const Inkling2Engine = struct {
             std.mem.swap(*anyopaque, &cur_h, &next_h);
         }
 
-        // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
-        const final_res_f32 = try self.arena.alloc(td_f32);
-        try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
-
         if (V == 0) {
             if (greedy_pick_out) |gp| gp.* = .{ .token = 0, .logprob = 0.0 };
             return;
         }
 
-        // Only project last token `[T - 1]` through LM head!
-        const last_f32 = rocm.hip.constPtrAdd(final_res_f32, @as(usize, T - 1) * D * @sizeOf(f32));
+        // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
         const last_norm_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
         const logits_gpu = try self.arena.alloc(@as(usize, V) * @sizeOf(f32));
-
-        try self.helpers.rmsnormF32ToBf16T1(1, last_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
+        if (T == 1 and D <= 4096 and cur_n_blocks + 1 <= 16) {
+            try self.helpers.blockAttnResT1(
+                cur_blocks, cur_h, self.weights.final_query_f32, null,
+                self.weights.final_norm_w, null, null,
+                last_norm_bf16, null, null,
+                cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream,
+            );
+        } else {
+            const final_res_f32 = try self.arena.alloc(td_f32);
+            try self.moe.blockAttnResFwd(cur_blocks, cur_h, self.weights.final_query_f32, final_res_f32, T, cur_n_blocks, 1, D, self.cfg.rms_norm_eps, self.compute_stream);
+            const last_f32 = rocm.hip.constPtrAdd(final_res_f32, @as(usize, T - 1) * D * @sizeOf(f32));
+            try self.helpers.rmsnormF32ToBf16T1(1, last_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
+        }
 
         const cap = self.cfg.final_logit_softcapping;
         if (D <= 4096) {
