@@ -6564,7 +6564,10 @@ pub const Inkling2Engine = struct {
         const max_seq: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len)) + params.max_tokens + 4;
 
         var owned_kv: ?HybridKvCache = null;
-        defer if (owned_kv) |*kvc| kvc.deinit();
+        defer if (owned_kv) |*kvc| {
+            self.invalidateDecodeGraph();
+            kvc.deinit();
+        };
 
         const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else if (max_seq <= 4096) blk: {
             const need_alloc = if (self.cached_kv) |*kvc|
@@ -7069,7 +7072,10 @@ pub const Inkling2Engine = struct {
         // 1. Prefill `[soft_prompt, prompt_tokens]` ONCE into `kv_cache`, saving prefill logits.
         // 2. Decode in lockstep batches (`B <= 4`) reading weights ONCE per step inside a captured HIP Graph!
         var owned_kv: ?HybridKvCache = null;
-        defer if (owned_kv) |*kvc| kvc.deinit();
+        defer if (owned_kv) |*kvc| {
+            self.invalidateDecodeGraph();
+            kvc.deinit();
+        };
 
         const kv_cache: *HybridKvCache = if (max_seq <= 1024) blk: {
             const need_alloc = if (self.cached_kv) |*kvc|

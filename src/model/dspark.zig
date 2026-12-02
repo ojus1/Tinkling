@@ -261,7 +261,7 @@ pub const DsparkEngine = struct {
 
     // Rollback trace buffers (allocated lazily for active `kv_cache` visit count)
     trace_visits: usize = 0,
-    trace_kv_hash: usize = 0,
+    trace_kv_hash: u64 = 0,
     trace_blob_gpu: ?*anyopaque = null,
     trace_slots: []SconvVisitTrace = &.{},
     sconv_descs_gpu: ?*anyopaque = null,
@@ -688,7 +688,28 @@ pub const DsparkEngine = struct {
     /// Ensure reusable GPU rollback trace buffers match `kv_cache` dimensions (`~10.4 MiB` total).
     pub fn ensureRollbackBuffers(self: *DsparkEngine, kv_cache: *const HybridKvCache) !void {
         const n_visits = kv_cache.conv_slots.len;
-        const kv_hash: usize = if (n_visits > 0) @intFromPtr(kv_cache.conv_slots[0].k_state.?) else 0;
+        // Full FNV-1a hash over ALL conv_slots + kv_slots pointers so reallocating a temporary
+        // `owned_kv` that happens to reuse `conv_slots[0].k_state` never reuses stale `sconv_descs_gpu`!
+        var kv_hash: u64 = 14695981039346656037;
+        const mix = struct {
+            inline fn step(acc: *u64, v: u64) void {
+                acc.* ^= v;
+                acc.* *%= 1099511628211;
+            }
+        }.step;
+        mix(&kv_hash, kv_cache.kv_slots.len);
+        mix(&kv_hash, kv_cache.conv_slots.len);
+        for (kv_cache.kv_slots) |s| {
+            mix(&kv_hash, @intFromPtr(s.k_gpu));
+            mix(&kv_hash, @intFromPtr(s.v_gpu));
+            mix(&kv_hash, s.capacity);
+        }
+        for (kv_cache.conv_slots) |c| {
+            mix(&kv_hash, @intFromPtr(c.k_state));
+            mix(&kv_hash, @intFromPtr(c.v_state));
+            mix(&kv_hash, @intFromPtr(c.attn_state));
+            mix(&kv_hash, @intFromPtr(c.mlp_state));
+        }
         if (self.trace_visits == n_visits and self.trace_kv_hash == kv_hash and self.trace_blob_gpu != null and self.sconv_descs_gpu != null) return;
 
         if (self.trace_blob_gpu) |p| self.hip_ctx.free(p) catch {};
