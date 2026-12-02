@@ -94,6 +94,50 @@ __device__ __forceinline__ f32x8 wmma_bf16(bf16x16 a, bf16x16 b, f32x8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
 
+__device__ __forceinline__ float dot_bf16x16_u32x4(
+    u32x4 a0,
+    u32x4 a1,
+    u32x4 b0,
+    u32x4 b1
+) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 av = a0[w];
+        u32 bv = b0[w];
+        acc = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc);
+        acc = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc);
+    }
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 av = a1[w];
+        u32 bv = b1[w];
+        acc = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc);
+        acc = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ void accum_drs_u32x4(
+    float drs_reg[16],
+    float ds_ij,
+    u32x4 rp0,
+    u32x4 rp1
+) {
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 bv = rp0[w];
+        drs_reg[2u * w]      = fmaf(ds_ij, __uint_as_float(bv << 16), drs_reg[2u * w]);
+        drs_reg[2u * w + 1u] = fmaf(ds_ij, __uint_as_float(bv & 0xffff0000u), drs_reg[2u * w + 1u]);
+    }
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 bv = rp1[w];
+        drs_reg[8u + 2u * w]      = fmaf(ds_ij, __uint_as_float(bv << 16), drs_reg[8u + 2u * w]);
+        drs_reg[8u + 2u * w + 1u] = fmaf(ds_ij, __uint_as_float(bv & 0xffff0000u), drs_reg[8u + 2u * w + 1u]);
+    }
+}
+
 __device__ __forceinline__ bf16x16 f32x8_to_bf16x16_interleaved(f32x8 v, u32 half) {
     u32 p0 = ((u32)f32_to_bf16_fast(v[0])) | (((u32)f32_to_bf16_fast(v[1])) << 16);
     u32 p1 = ((u32)f32_to_bf16_fast(v[2])) | (((u32)f32_to_bf16_fast(v[3])) << 16);
@@ -257,6 +301,7 @@ extern "C" __global__ void flash_attn_inkling_fwd(
     bool has_explicit_rel = (rel_logits != nullptr && rel_extent > 0u);
     bool has_fused_rel = (!has_explicit_rel && rel_states != nullptr && rel_proj != nullptr && rel_extent > 0u && d_rel > 0u);
     bool has_rel = has_explicit_rel || has_fused_rel;
+    bool fast_fused_rel = has_fused_rel && (d_rel <= 16u);
 
     u32 d_tiles = (D + 15u) >> 4;
     const bool fast_d128 = (D == 128u);
@@ -292,19 +337,32 @@ extern "C" __global__ void flash_attn_inkling_fwd(
         l_reg = 0.0f;
     }
 
-    __shared__ u16 sK[FA_FWD_BC][FA_D_PAD];
-    __shared__ u16 sV_T[128][FA_FWD_VT_PAD];
-    __shared__ u16 sRS[FA_FWD_BR][16];
-
-    if (has_fused_rel) {
-        u32 rs_total = FA_FWD_BR * d_rel;
-        for (u32 idx = tid; idx < rs_total; idx += 256u) {
-            u32 qr = idx / d_rel;
-            u32 rr = idx - qr * d_rel;
-            u32 gi = q_start + qr;
-            sRS[qr][rr] = (gi < T && rr < 16u) ? rel_states[((u64)gi * H_q + h_q) * d_rel + rr] : 0u;
+    // Keep thread's fixed rel_states[i, 0..15] in 8 VGPRs (zero LDS sRS reads!)
+    u32x4 rs0 = {0u, 0u, 0u, 0u};
+    u32x4 rs1 = {0u, 0u, 0u, 0u};
+    if (fast_fused_rel && q_valid) {
+        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * d_rel;
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {
+            u32 u0 = 2u * w;
+            u32 u1 = u0 + 1u;
+            u16 v0 = (u0 < d_rel) ? rsp[u0] : 0u;
+            u16 v1 = (u1 < d_rel) ? rsp[u1] : 0u;
+            rs0[w] = ((u32)v0) | (((u32)v1) << 16);
+        }
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {
+            u32 u0 = 8u + 2u * w;
+            u32 u1 = u0 + 1u;
+            u16 v0 = (u0 < d_rel) ? rsp[u0] : 0u;
+            u16 v1 = (u1 < d_rel) ? rsp[u1] : 0u;
+            rs1[w] = ((u32)v0) | (((u32)v1) << 16);
         }
     }
+
+    __shared__ u16 sK[FA_FWD_BC][FA_D_PAD];
+    __shared__ u16 sV_T[128][FA_FWD_VT_PAD];
+    __shared__ __attribute__((aligned(16))) u16 sRP[FA_FWD_BR + FA_FWD_BC][16];
 
     u32 ranges[2][2];
     compute_kv_ranges(
@@ -318,6 +376,8 @@ extern "C" __global__ void flash_attn_inkling_fwd(
         for (u32 k_start = r_start; k_start < r_end; k_start += FA_FWD_BC) {
             u32 k_end = (k_start + FA_FWD_BC < T) ? (k_start + FA_FWD_BC) : T;
             u32 tile_k_len = k_end - k_start;
+            bool tile_has_rel = has_rel && (q_start < k_end + rel_extent - 1u);
+            u32 dist_lo = 0u;
 
             // Cooperative vectorized load of sK[64][132] and transposed sV_T[128][68]
             if (fast_d128) {
@@ -365,6 +425,26 @@ extern "C" __global__ void flash_attn_inkling_fwd(
                     }
                 }
             }
+
+            // Coalesced cooperative load of transposed sRP[n_dist][16] for this tile's dist window
+            if (tile_has_rel && fast_fused_rel) {
+                dist_lo = (q_start > (k_end - 1u)) ? (q_start - (k_end - 1u)) : 0u;
+                u32 dist_hi_excl = ((q_end - 1u) >= k_start) ? ((q_end - 1u) - k_start + 1u) : 0u;
+                if (dist_hi_excl > rel_extent) dist_hi_excl = rel_extent;
+                u32 n_dist = (dist_hi_excl > dist_lo) ? (dist_hi_excl - dist_lo) : 0u;
+                u32 u = tid >> 4;
+                u32 dd_lane = tid & 15u;
+                if (u < d_rel) {
+                    const u16* rp_row = rel_proj + (u64)u * rel_extent + dist_lo;
+                    for (u32 dd = dd_lane; dd < n_dist; dd += 16u) {
+                        sRP[dd][u] = rp_row[dd];
+                    }
+                } else {
+                    for (u32 dd = dd_lane; dd < n_dist; dd += 16u) {
+                        sRP[dd][u] = 0u;
+                    }
+                }
+            }
             __syncthreads();
 
             // Step 1: WMMA Q @ K^T across 4 x 16 = 64 keys
@@ -397,13 +477,17 @@ extern "C" __global__ void flash_attn_inkling_fwd(
                 }
             }
 
-            bool tile_has_rel = has_rel && (q_start < k_end + rel_extent - 1u);
             bool tile_full_unmasked =
                 (k_end <= q_start) &&
                 (tile_k_len == FA_FWD_BC) &&
                 (sliding_window == 0u ||
                  k_end <= pinned_prefix_len ||
                  ((q_end - 1u) - k_start) < sliding_window);
+            bool tile_full_fused_rel =
+                tile_full_unmasked &&
+                (q_end == q_start + FA_FWD_BR) &&
+                fast_fused_rel &&
+                (((q_end - 1u) - k_start) < rel_extent);
 
             // Step 2: Scale (in log2) + optional rel bias & mask + Online Softmax
             float m_local = FA_NEG_INF;
@@ -413,6 +497,21 @@ extern "C" __global__ void flash_attn_inkling_fwd(
                     #pragma unroll
                     for (u32 r = 0u; r < 8u; ++r) {
                         float v = s_sub[ks][r] * scale_log2;
+                        s_sub[ks][r] = v;
+                        m_local = fmaxf(m_local, v);
+                    }
+                }
+            } else if (tile_full_fused_rel) {
+                u32 dist_base = i - k_start - dist_lo;
+                #pragma unroll
+                for (u32 ks = 0u; ks < 4u; ++ks) {
+                    #pragma unroll
+                    for (u32 r = 0u; r < 8u; ++r) {
+                        u32 kj = ks * 16u + half + 2u * r;
+                        u32 dd = dist_base - kj;
+                        u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                        u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                        float v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
                         s_sub[ks][r] = v;
                         m_local = fmaxf(m_local, v);
                     }
@@ -431,10 +530,16 @@ extern "C" __global__ void flash_attn_inkling_fwd(
                                 if (dist < rel_extent) {
                                     if (has_explicit_rel) {
                                         v += rel_logits[((u64)h_q * T + i) * rel_extent + dist] * FA_LOG2E;
+                                    } else if (fast_fused_rel) {
+                                        u32 dd = dist - dist_lo;
+                                        u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                                        u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                                        v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, v);
                                     } else {
                                         float rb = 0.0f;
+                                        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * d_rel;
                                         for (u32 u = 0u; u < d_rel; ++u) {
-                                            rb = fmaf(bf16_to_f32(sRS[q_local][u]), bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), rb);
+                                            rb = fmaf(bf16_to_f32(rsp[u]), bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), rb);
                                         }
                                         v += rb * FA_LOG2E;
                                     }
@@ -459,7 +564,7 @@ extern "C" __global__ void flash_attn_inkling_fwd(
                 f32x8 p_sub[4];
                 float l_local = 0.0f;
 
-                if (tile_full_unmasked && !tile_has_rel) {
+                if (tile_full_unmasked && (!tile_has_rel || tile_full_fused_rel)) {
                     #pragma unroll
                     for (u32 ks = 0u; ks < 4u; ++ks) {
                         #pragma unroll
@@ -645,6 +750,7 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
     bool has_explicit_rel = (rel_logits != nullptr && rel_extent > 0u);
     bool has_fused_rel = (!has_explicit_rel && rel_states != nullptr && rel_proj != nullptr && rel_extent > 0u && d_rel > 0u);
     bool has_rel = has_explicit_rel || has_fused_rel;
+    bool fast_fused_rel = has_fused_rel && (d_rel <= 16u);
 
     u32 d_tiles = (D + 15u) >> 4;
     const bool fast_d128 = (D == 128u);
@@ -677,7 +783,8 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
     __shared__ u16 sdO_T[128][FA_BWD_T_PAD];
     __shared__ float sLSE_log2[FA_BWD_TILE_K];
     __shared__ float sD[FA_BWD_TILE_K];
-    __shared__ u16 sRS[FA_BWD_TILE_K][16];
+    __shared__ __attribute__((aligned(16))) u16 sRS[FA_BWD_TILE_K][16];
+    __shared__ __attribute__((aligned(16))) u16 sRP[FA_BWD_BC + FA_BWD_TILE_K][16];
 
     u32 q_tile_start = (k_start / FA_BWD_TILE_K) * FA_BWD_TILE_K;
     u32 q_limit;
@@ -695,6 +802,7 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
             u32 q_end = (q_start + FA_BWD_TILE_K < T) ? (q_start + FA_BWD_TILE_K) : T;
             u32 tile_q_len = q_end - q_start;
             bool tile_has_rel = has_rel && (q_start < k_end + rel_extent - 1u);
+            u32 dist_lo = 0u;
 
             // Cooperative vectorized load of sQ, sdO AND transposed sQ_T, sdO_T (256 threads!)
             if (fast_d128) {
@@ -768,14 +876,31 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
                     sD[tid] = 0.0f;
                 }
             }
-            if (tile_has_rel && has_fused_rel) {
-                u32 rs_elems = FA_BWD_TILE_K * d_rel;
-                for (u32 idx = tid; idx < rs_elems; idx += 256u) {
-                    u32 qi = idx / d_rel;
-                    u32 rr = idx - qi * d_rel;
-                    sRS[qi][rr] = (qi < tile_q_len && rr < 16u)
+            if (tile_has_rel && fast_fused_rel) {
+                #pragma unroll
+                for (u32 step = 0u; step < 2u; ++step) {
+                    u32 idx = tid + step * 256u;
+                    u32 qi = idx >> 4;
+                    u32 rr = idx & 15u;
+                    sRS[qi][rr] = (qi < tile_q_len && rr < d_rel)
                         ? rel_states[((u64)(q_start + qi) * H_q + h_q) * d_rel + rr]
                         : 0u;
+                }
+                dist_lo = (q_start > (k_end - 1u)) ? (q_start - (k_end - 1u)) : 0u;
+                u32 dist_hi_excl = ((q_end - 1u) >= k_start) ? ((q_end - 1u) - k_start + 1u) : 0u;
+                if (dist_hi_excl > rel_extent) dist_hi_excl = rel_extent;
+                u32 n_dist = (dist_hi_excl > dist_lo) ? (dist_hi_excl - dist_lo) : 0u;
+                u32 u = tid >> 4;
+                u32 dd_lane = tid & 15u;
+                if (u < d_rel) {
+                    const u16* rp_row = rel_proj + (u64)u * rel_extent + dist_lo;
+                    for (u32 dd = dd_lane; dd < n_dist; dd += 16u) {
+                        sRP[dd][u] = rp_row[dd];
+                    }
+                } else {
+                    for (u32 dd = dd_lane; dd < n_dist; dd += 16u) {
+                        sRP[dd][u] = 0u;
+                    }
                 }
             }
             __syncthreads();
@@ -787,6 +912,10 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
                 (sliding_window == 0u ||
                  k_end <= pinned_prefix_len ||
                  ((q_end - 1u) - k_start) < sliding_window);
+            bool tile_full_fused_rel =
+                tile_full_unmasked &&
+                fast_fused_rel &&
+                (((q_end - 1u) - k_start) < rel_extent);
 
             // Process 2 Q sub-tiles of 16 rows each with 100% vectorized LDS loads!
             f32x8 s_sub[2];
@@ -844,6 +973,25 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
                         ds_sub[qs][r] = p_ij * (dp_sub[qs][r] - sD[qi]);
                     }
                 }
+            } else if (tile_full_fused_rel) {
+                u32 dist_base = q_start - j - dist_lo;
+                #pragma unroll
+                for (u32 qs = 0u; qs < 2u; ++qs) {
+                    u32 q_sub_off = qs * 16u;
+                    #pragma unroll
+                    for (u32 r = 0u; r < 8u; ++r) {
+                        u32 qi = q_sub_off + half + 2u * r;
+                        u32 dd = dist_base + qi;
+                        u32x4 rs0 = *reinterpret_cast<const u32x4*>(&sRS[qi][0]);
+                        u32x4 rs1 = *reinterpret_cast<const u32x4*>(&sRS[qi][8]);
+                        u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                        u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                        float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[qs][r] * scale_log2);
+                        float p_ij = exp2f(sc - sLSE_log2[qi]);
+                        p_sub[qs][r] = p_ij;
+                        ds_sub[qs][r] = p_ij * (dp_sub[qs][r] - sD[qi]);
+                    }
+                }
             } else {
                 #pragma unroll
                 for (u32 qs = 0u; qs < 2u; ++qs) {
@@ -859,10 +1007,18 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
                                 if (dist < rel_extent) {
                                     if (has_explicit_rel) {
                                         sc += rel_logits[((u64)h_q * T + i) * rel_extent + dist] * FA_LOG2E;
+                                    } else if (fast_fused_rel) {
+                                        u32 dd = dist - dist_lo;
+                                        u32x4 rs0 = *reinterpret_cast<const u32x4*>(&sRS[qi][0]);
+                                        u32x4 rs1 = *reinterpret_cast<const u32x4*>(&sRS[qi][8]);
+                                        u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                                        u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                                        sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, sc);
                                     } else {
                                         float rb = 0.0f;
+                                        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * d_rel;
                                         for (u32 u = 0u; u < d_rel; ++u) {
-                                            rb = fmaf(bf16_to_f32(sRS[qi][u]), bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), rb);
+                                            rb = fmaf(bf16_to_f32(rsp[u]), bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), rb);
                                         }
                                         sc += rb * FA_LOG2E;
                                     }
@@ -988,6 +1144,7 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
     bool has_explicit_rel = (rel_logits != nullptr && rel_extent > 0u);
     bool has_fused_rel = (!has_explicit_rel && rel_states != nullptr && rel_proj != nullptr && rel_extent > 0u && d_rel > 0u);
     bool has_rel = has_explicit_rel || has_fused_rel;
+    bool fast_fused_rel = has_fused_rel && (d_rel <= 16u);
 
     u32 d_tiles = (D + 15u) >> 4;
     const bool fast_d128 = (D == 128u);
@@ -1026,6 +1183,29 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
         D_val = D_buf[meta_off];
     }
 
+    // Keep thread's fixed rel_states[i, 0..15] in 8 VGPRs (frees 4 KB LDS for sRP!)
+    u32x4 rs0 = {0u, 0u, 0u, 0u};
+    u32x4 rs1 = {0u, 0u, 0u, 0u};
+    if (fast_fused_rel && q_valid) {
+        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * d_rel;
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {
+            u32 u0 = 2u * w;
+            u32 u1 = u0 + 1u;
+            u16 v0 = (u0 < d_rel) ? rsp[u0] : 0u;
+            u16 v1 = (u1 < d_rel) ? rsp[u1] : 0u;
+            rs0[w] = ((u32)v0) | (((u32)v1) << 16);
+        }
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {
+            u32 u0 = 8u + 2u * w;
+            u32 u1 = u0 + 1u;
+            u16 v0 = (u0 < d_rel) ? rsp[u0] : 0u;
+            u16 v1 = (u1 < d_rel) ? rsp[u1] : 0u;
+            rs1[w] = ((u32)v0) | (((u32)v1) << 16);
+        }
+    }
+
     float drs_reg[16];
     if (has_fused_rel && d_rel_states != nullptr) {
         #pragma unroll
@@ -1035,17 +1215,7 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
     __shared__ u16 sK[FA_BWD_TILE_K][FA_D_PAD];
     __shared__ u16 sK_T[128][FA_BWD_T_PAD];
     __shared__ u16 sV[FA_BWD_TILE_K][FA_D_PAD];
-    __shared__ u16 sRS[FA_BWD_BR][16];
-
-    if (has_fused_rel) {
-        u32 rs_total = FA_BWD_BR * d_rel;
-        for (u32 idx = tid; idx < rs_total; idx += 256u) {
-            u32 qr = idx / d_rel;
-            u32 rr = idx - qr * d_rel;
-            u32 gi = q_start + qr;
-            sRS[qr][rr] = (gi < T && rr < 16u) ? rel_states[((u64)gi * H_q + h_q) * d_rel + rr] : 0u;
-        }
-    }
+    __shared__ __attribute__((aligned(16))) u16 sRP[FA_BWD_BR + FA_BWD_TILE_K][16];
 
     u32 ranges[2][2];
     compute_kv_ranges(
@@ -1059,6 +1229,8 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
         for (u32 k_start = r_start; k_start < r_end; k_start += FA_BWD_TILE_K) {
             u32 k_end = (k_start + FA_BWD_TILE_K < T) ? (k_start + FA_BWD_TILE_K) : T;
             u32 tile_k_len = k_end - k_start;
+            bool tile_has_rel = has_rel && (q_start < k_end + rel_extent - 1u);
+            u32 dist_lo = 0u;
 
             // Cooperative vectorized load of sK[32][132], sK_T[128][36], and sV[32][132]
             if (fast_d128) {
@@ -1112,9 +1284,28 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
                     }
                 }
             }
+
+            // Coalesced cooperative load of transposed sRP[n_dist][16] for this tile's dist window
+            if (tile_has_rel && fast_fused_rel) {
+                dist_lo = (q_start > (k_end - 1u)) ? (q_start - (k_end - 1u)) : 0u;
+                u32 dist_hi_excl = ((q_end - 1u) >= k_start) ? ((q_end - 1u) - k_start + 1u) : 0u;
+                if (dist_hi_excl > rel_extent) dist_hi_excl = rel_extent;
+                u32 n_dist = (dist_hi_excl > dist_lo) ? (dist_hi_excl - dist_lo) : 0u;
+                u32 u = tid >> 4;
+                u32 dd_lane = tid & 15u;
+                if (u < d_rel) {
+                    const u16* rp_row = rel_proj + (u64)u * rel_extent + dist_lo;
+                    for (u32 dd = dd_lane; dd < n_dist; dd += 16u) {
+                        sRP[dd][u] = rp_row[dd];
+                    }
+                } else {
+                    for (u32 dd = dd_lane; dd < n_dist; dd += 16u) {
+                        sRP[dd][u] = 0u;
+                    }
+                }
+            }
             __syncthreads();
 
-            bool tile_has_rel = has_rel && (q_start < k_end + rel_extent - 1u);
             bool tile_full_unmasked =
                 (k_end <= q_start) &&
                 (tile_k_len == FA_BWD_TILE_K) &&
@@ -1122,6 +1313,10 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
                 (sliding_window == 0u ||
                  k_end <= pinned_prefix_len ||
                  ((q_end - 1u) - k_start) < sliding_window);
+            bool tile_full_fused_rel =
+                tile_full_unmasked &&
+                fast_fused_rel &&
+                (((q_end - 1u) - k_start) < rel_extent);
 
             // 1. WMMA S = Q @ K^T and dP = dO @ V^T across both 16-key sub-tiles
             f32x8 s_sub[2], dp_sub[2];
@@ -1174,6 +1369,27 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
                         ds_sub[ks][r] = p_ij * (dp_sub[ks][r] - D_val);
                     }
                 }
+            } else if (tile_full_fused_rel) {
+                u32 dist_base = i - k_start - dist_lo;
+                bool accum_drs = (d_rel_states != nullptr);
+                #pragma unroll
+                for (u32 ks = 0u; ks < 2u; ++ks) {
+                    u32 k_sub_off = ks * 16u;
+                    #pragma unroll
+                    for (u32 r = 0u; r < 8u; ++r) {
+                        u32 kj = k_sub_off + half + 2u * r;
+                        u32 dd = dist_base - kj;
+                        u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                        u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                        float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
+                        float p_ij = exp2f(sc - lse_log2);
+                        float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
+                        ds_sub[ks][r] = ds_ij;
+                        if (accum_drs) {
+                            accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
+                        }
+                    }
+                }
             } else {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 2u; ++ks) {
@@ -1186,16 +1402,24 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
                             float sc = s_sub[ks][r] * scale_log2;
                             bool in_rel = false;
                             u32 dist = 0u;
+                            u32x4 rp0 = {0u, 0u, 0u, 0u};
+                            u32x4 rp1 = {0u, 0u, 0u, 0u};
                             if (tile_has_rel) {
                                 dist = i - j;
                                 if (dist < rel_extent) {
                                     in_rel = true;
                                     if (has_explicit_rel) {
                                         sc += rel_logits[((u64)h_q * T + i) * rel_extent + dist] * FA_LOG2E;
+                                    } else if (fast_fused_rel) {
+                                        u32 dd = dist - dist_lo;
+                                        rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                                        rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                                        sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, sc);
                                     } else {
                                         float rb = 0.0f;
+                                        const u16* rsp = rel_states + ((u64)i * H_q + h_q) * d_rel;
                                         for (u32 u = 0u; u < d_rel; ++u) {
-                                            rb = fmaf(bf16_to_f32(sRS[q_local][u]), bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), rb);
+                                            rb = fmaf(bf16_to_f32(rsp[u]), bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), rb);
                                         }
                                         sc += rb * FA_LOG2E;
                                     }
@@ -1208,6 +1432,8 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
                             if (in_rel) {
                                 if (has_explicit_rel && d_rel_logits != nullptr) {
                                     d_rel_logits[((u64)h_q * T + i) * rel_extent + dist] = ds_ij;
+                                } else if (fast_fused_rel && d_rel_states != nullptr) {
+                                    accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
                                 } else if (has_fused_rel && d_rel_states != nullptr) {
                                     for (u32 u = 0u; u < d_rel; ++u) {
                                         drs_reg[u] = fmaf(ds_ij, bf16_to_f32(rel_proj[(u64)u * rel_extent + dist]), drs_reg[u]);
