@@ -397,23 +397,38 @@ pub const Tokenizer = struct {
         var i: usize = 0;
         var ids_buf: std.ArrayList(u32) = .empty;
         defer ids_buf.deinit(allocator);
+        var stack_ids: [64]u32 = undefined;
 
         while (i < seg.len) {
             const chunk_end = nextPretokChunkEnd(seg, i);
             const chunk = seg[i..chunk_end];
             i = chunk_end;
 
-            ids_buf.clearRetainingCapacity();
-            for (chunk) |b| try ids_buf.append(allocator, self.byte_to_id[b]);
+            if (chunk.len == 1) {
+                try out.append(allocator, self.byte_to_id[chunk[0]]);
+                continue;
+            }
+
+            var slice: []u32 = undefined;
+            if (chunk.len <= stack_ids.len) {
+                for (chunk, 0..) |b, ci| stack_ids[ci] = self.byte_to_id[b];
+                slice = stack_ids[0..chunk.len];
+            } else {
+                ids_buf.clearRetainingCapacity();
+                try ids_buf.ensureUnusedCapacity(allocator, chunk.len);
+                for (chunk) |b| ids_buf.appendAssumeCapacity(self.byte_to_id[b]);
+                slice = ids_buf.items;
+            }
 
             // Standard BPE merge loop: repeatedly merge lowest-rank adjacent pair
-            while (ids_buf.items.len >= 2) {
+            var n = slice.len;
+            while (n >= 2) {
                 var best_rank: u32 = std.math.maxInt(u32);
                 var best_pos: usize = 0;
                 var best_merged: u32 = 0;
                 var j: usize = 0;
-                while (j + 1 < ids_buf.items.len) : (j += 1) {
-                    const key: u64 = (@as(u64, ids_buf.items[j]) << 32) | @as(u64, ids_buf.items[j + 1]);
+                while (j + 1 < n) : (j += 1) {
+                    const key: u64 = (@as(u64, slice[j]) << 32) | @as(u64, slice[j + 1]);
                     if (self.merges.get(key)) |mv| {
                         if (mv.rank < best_rank) {
                             best_rank = mv.rank;
@@ -424,12 +439,15 @@ pub const Tokenizer = struct {
                 }
                 if (best_rank == std.math.maxInt(u32)) break;
 
-                // Apply merge at `best_pos` (and any non-overlapping identical pair in one sweep)
-                ids_buf.items[best_pos] = best_merged;
-                _ = ids_buf.orderedRemove(best_pos + 1);
+                // Apply merge at `best_pos` and shift remaining elements left in-place
+                slice[best_pos] = best_merged;
+                if (best_pos + 2 < n) {
+                    std.mem.copyForwards(u32, slice[best_pos + 1 .. n - 1], slice[best_pos + 2 .. n]);
+                }
+                n -= 1;
             }
 
-            try out.appendSlice(allocator, ids_buf.items);
+            try out.appendSlice(allocator, slice[0..n]);
         }
     }
 

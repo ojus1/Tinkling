@@ -55,10 +55,37 @@ pub const ParsedAssistantOutput = struct {
 // 2. Inkling-2 Chat Template Renderer (1:1 with `chat_template.jinja`)
 // ============================================================================
 
+var g_next_tool_call_id: std.atomic.Value(u64) = .init(1);
+
+fn nextToolCallId() u64 {
+    return g_next_tool_call_id.fetchAdd(1, .monotonic);
+}
+
 fn appendJsonString(allocator: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    const encoded = try std.json.Stringify.valueAlloc(allocator, s, .{});
-    defer allocator.free(encoded);
-    try out.appendSlice(allocator, encoded);
+    try out.ensureUnusedCapacity(allocator, s.len + 2);
+    out.appendAssumeCapacity('"');
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        if (c >= 0x20 and c != '"' and c != '\\') continue;
+        if (i > start) try out.appendSlice(allocator, s[start..i]);
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\x08' => try out.appendSlice(allocator, "\\b"),
+            '\x0c' => try out.appendSlice(allocator, "\\f"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => {
+                const hex = "0123456789abcdef";
+                const esc = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                try out.appendSlice(allocator, &esc);
+            },
+        }
+        start = i + 1;
+    }
+    if (start < s.len) try out.appendSlice(allocator, s[start..]);
+    try out.append(allocator, '"');
 }
 
 fn appendCanonicalJsonValue(allocator: Allocator, out: *std.ArrayList(u8), val: std.json.Value) !void {
@@ -337,8 +364,9 @@ fn parseToolCallJson(allocator: Allocator, json_body: []const u8, seq: usize) !?
         try args_buf.appendSlice(allocator, "{}");
     }
 
+    _ = seq;
     return .{
-        .id = try std.fmt.allocPrint(allocator, "call_{d}", .{seq}),
+        .id = try std.fmt.allocPrint(allocator, "call_{d}", .{nextToolCallId()}),
         .name = try allocator.dupe(u8, name_v.string),
         .args_json = try args_buf.toOwnedSlice(allocator),
     };
@@ -379,6 +407,7 @@ const LiveSseSink = struct {
     oai_sent_role: bool = false,
     tool_seq: usize = 0,
     tool_json_buf: std.ArrayList(u8) = .empty,
+    sse_buf: std.ArrayList(u8) = .empty,
     tool_stream_active: bool = false,
     tool_stream_done: bool = false,
     tool_stream_idx: usize = 0,
@@ -417,6 +446,7 @@ const LiveSseSink = struct {
 
     fn deinit(self: *LiveSseSink) void {
         self.tool_json_buf.deinit(self.allocator);
+        self.sse_buf.deinit(self.allocator);
     }
 
     fn writeFlush(self: *LiveSseSink, data: []const u8) void {
@@ -446,10 +476,10 @@ const LiveSseSink = struct {
     fn ensureAnthMessageStart(self: *LiveSseSink, prompt_tokens: usize, cached_tokens: u32) void {
         if (self.protocol != .anthropic or self.anth_started) return;
         self.anth_started = true;
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
         out.appendSlice(self.allocator, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_inkling\",\"type\":\"message\",\"role\":\"assistant\",\"model\":") catch return;
-        appendJsonString(self.allocator, &out, self.model_name) catch return;
+        appendJsonString(self.allocator, out, self.model_name) catch return;
         var ubuf: [160]u8 = undefined;
         const us = std.fmt.bufPrint(&ubuf, ",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":0}}}}\n\n", .{ prompt_tokens, cached_tokens }) catch return;
         out.appendSlice(self.allocator, us) catch return;
@@ -458,22 +488,24 @@ const LiveSseSink = struct {
 
     fn emitTextOrThinkDelta(self: *LiveSseSink, is_thinking: bool, chunk: []const u8) void {
         if (chunk.len == 0 or self.failed) return;
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        if (self.protocol == .anthropic and !self.anth_started) {
+            self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
+        }
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
-            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            appendJsonString(self.allocator, out, self.model_name) catch return;
             out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{") catch return;
             if (!self.oai_sent_role) {
                 out.appendSlice(self.allocator, "\"role\":\"assistant\",") catch return;
                 self.oai_sent_role = true;
             }
             out.appendSlice(self.allocator, if (is_thinking) "\"reasoning_content\":" else "\"content\":") catch return;
-            appendJsonString(self.allocator, &out, chunk) catch return;
+            appendJsonString(self.allocator, out, chunk) catch return;
             out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n") catch return;
             self.writeFlush(out.items);
         } else {
-            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
             if (!self.anth_block_open) {
                 var bbuf: [160]u8 = undefined;
                 const bs = if (is_thinking)
@@ -489,7 +521,7 @@ const LiveSseSink = struct {
             else
                 std.fmt.bufPrint(&dbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"text_delta\",\"text\":", .{self.anth_block_idx}) catch return;
             out.appendSlice(self.allocator, ds) catch return;
-            appendJsonString(self.allocator, &out, chunk) catch return;
+            appendJsonString(self.allocator, out, chunk) catch return;
             out.appendSlice(self.allocator, "}}\n\n") catch return;
             self.writeFlush(out.items);
         }
@@ -497,22 +529,22 @@ const LiveSseSink = struct {
 
     fn emitToolArgsDelta(self: *LiveSseSink, args_chunk: []const u8) void {
         if (args_chunk.len == 0 or self.failed) return;
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
-            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            appendJsonString(self.allocator, out, self.model_name) catch return;
             var ibuf: [256]u8 = undefined;
             const is = std.fmt.bufPrint(&ibuf, ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{self.tool_stream_idx}) catch return;
             out.appendSlice(self.allocator, is) catch return;
-            appendJsonString(self.allocator, &out, args_chunk) catch return;
+            appendJsonString(self.allocator, out, args_chunk) catch return;
             out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n") catch return;
             self.writeFlush(out.items);
         } else {
             var bbuf: [256]u8 = undefined;
             const ds = std.fmt.bufPrint(&bbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{self.anth_block_idx}) catch return;
             out.appendSlice(self.allocator, ds) catch return;
-            appendJsonString(self.allocator, &out, args_chunk) catch return;
+            appendJsonString(self.allocator, out, args_chunk) catch return;
             out.appendSlice(self.allocator, "}}\n\n") catch return;
             self.writeFlush(out.items);
         }
@@ -592,29 +624,32 @@ const LiveSseSink = struct {
         self.tool_args_esc = false;
         self.tool_stream_pos = q;
 
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        const uid = nextToolCallId();
+        if (self.protocol == .anthropic) {
+            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
+            self.closeAnthBlock();
+        }
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
-            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            appendJsonString(self.allocator, out, self.model_name) catch return;
             out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{") catch return;
             if (!self.oai_sent_role) {
                 out.appendSlice(self.allocator, "\"role\":\"assistant\",") catch return;
                 self.oai_sent_role = true;
             }
             var ibuf: [256]u8 = undefined;
-            const is = std.fmt.bufPrint(&ibuf, "\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}\",\"type\":\"function\",\"function\":{{\"name\":", .{ idx, idx + 1 }) catch return;
+            const is = std.fmt.bufPrint(&ibuf, "\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}\",\"type\":\"function\",\"function\":{{\"name\":", .{ idx, uid }) catch return;
             out.appendSlice(self.allocator, is) catch return;
-            appendJsonString(self.allocator, &out, fn_name) catch return;
+            appendJsonString(self.allocator, out, fn_name) catch return;
             out.appendSlice(self.allocator, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n") catch return;
             self.writeFlush(out.items);
         } else {
-            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
-            self.closeAnthBlock();
             var bbuf: [256]u8 = undefined;
-            const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, idx + 1 }) catch return;
+            const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, uid }) catch return;
             out.appendSlice(self.allocator, bs) catch return;
-            appendJsonString(self.allocator, &out, fn_name) catch return;
+            appendJsonString(self.allocator, out, fn_name) catch return;
             out.appendSlice(self.allocator, ",\"input\":{}}}\n\n") catch return;
             self.anth_block_open = true;
             self.writeFlush(out.items);
@@ -642,11 +677,16 @@ const LiveSseSink = struct {
         const idx = self.tool_seq;
         self.tool_seq += 1;
 
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        const uid = nextToolCallId();
+        if (self.protocol == .anthropic) {
+            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
+            self.closeAnthBlock();
+        }
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
-            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            appendJsonString(self.allocator, out, self.model_name) catch return;
             out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{") catch return;
             if (!self.oai_sent_role) {
                 out.appendSlice(self.allocator, "\"role\":\"assistant\",") catch return;
@@ -655,24 +695,22 @@ const LiveSseSink = struct {
             var ibuf: [48]u8 = undefined;
             const is = std.fmt.bufPrint(&ibuf, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{idx}) catch return;
             out.appendSlice(self.allocator, is) catch return;
-            appendJsonString(self.allocator, &out, tc.id) catch return;
+            appendJsonString(self.allocator, out, tc.id) catch return;
             out.appendSlice(self.allocator, ",\"type\":\"function\",\"function\":{\"name\":") catch return;
-            appendJsonString(self.allocator, &out, tc.name) catch return;
+            appendJsonString(self.allocator, out, tc.name) catch return;
             out.appendSlice(self.allocator, ",\"arguments\":") catch return;
-            appendJsonString(self.allocator, &out, tc.args_json) catch return;
+            appendJsonString(self.allocator, out, tc.args_json) catch return;
             out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n") catch return;
             self.writeFlush(out.items);
         } else {
-            if (!self.anth_started) self.ensureAnthMessageStart(self.prompt_tokens_count, self.live_cache_hit);
-            self.closeAnthBlock();
             var bbuf: [160]u8 = undefined;
-            const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, idx + 1 }) catch return;
+            const bs = std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ self.anth_block_idx, uid }) catch return;
             out.appendSlice(self.allocator, bs) catch return;
-            appendJsonString(self.allocator, &out, tc.name) catch return;
+            appendJsonString(self.allocator, out, tc.name) catch return;
             out.appendSlice(self.allocator, ",\"input\":{}}}\n\n") catch return;
             const ds = std.fmt.bufPrint(&bbuf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{self.anth_block_idx}) catch return;
             out.appendSlice(self.allocator, ds) catch return;
-            appendJsonString(self.allocator, &out, tc.args_json) catch return;
+            appendJsonString(self.allocator, out, tc.args_json) catch return;
             out.appendSlice(self.allocator, "}}\n\n") catch return;
             const es = std.fmt.bufPrint(&bbuf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.anth_block_idx}) catch return;
             out.appendSlice(self.allocator, es) catch return;
@@ -748,13 +786,16 @@ const LiveSseSink = struct {
         }
         self.closeAnthBlock();
 
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        if (self.protocol == .anthropic and !self.anth_started) {
+            self.ensureAnthMessageStart(gen.prompt_tokens_count, gen.prompt_cache_hit_tokens);
+        }
+        var out = &self.sse_buf;
+        out.clearRetainingCapacity();
         if (self.protocol == .openai) {
             out.appendSlice(self.allocator, "data: {\"id\":\"chatcmpl-inkling\",\"object\":\"chat.completion.chunk\",\"created\":1764600000,\"model\":") catch return;
-            appendJsonString(self.allocator, &out, self.model_name) catch return;
+            appendJsonString(self.allocator, out, self.model_name) catch return;
             out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":") catch return;
-            appendJsonString(self.allocator, &out, finish_reason) catch return;
+            appendJsonString(self.allocator, out, finish_reason) catch return;
             var ubuf: [224]u8 = undefined;
             const us = std.fmt.bufPrint(&ubuf, "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n", .{
                 gen.prompt_tokens_count,
@@ -765,9 +806,8 @@ const LiveSseSink = struct {
             out.appendSlice(self.allocator, us) catch return;
             self.writeFlush(out.items);
         } else {
-            if (!self.anth_started) self.ensureAnthMessageStart(gen.prompt_tokens_count, gen.prompt_cache_hit_tokens);
             out.appendSlice(self.allocator, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":") catch return;
-            appendJsonString(self.allocator, &out, finish_reason) catch return;
+            appendJsonString(self.allocator, out, finish_reason) catch return;
             var ubuf: [192]u8 = undefined;
             const us = std.fmt.bufPrint(&ubuf, ",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{
                 gen.prompt_tokens_count,
@@ -1082,27 +1122,10 @@ fn handleOpenAiChatCompletionsEx(
     const default_eff: []const u8 = if (grammar_kind != .none and obj.get("reasoning_effort") == null) "0" else "0.2";
     const effort_str = mapReasoningEffort(obj.get("reasoning_effort"), default_eff);
 
-    // Build tool_call_id -> tool_name lookup map from assistant history
+    // Track tool_call_id -> tool_name incrementally in conversation order so later turns
+    // with reused IDs (e.g. `call_1`) never overwrite earlier turns' tool names!
     var call_id_to_name: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer call_id_to_name.deinit(allocator);
-    for (msgs_val.array.items) |m| {
-        if (m != .object) continue;
-        if (m.object.get("tool_calls")) |tcs| {
-            if (tcs == .array) {
-                for (tcs.array.items) |tc| {
-                    if (tc != .object) continue;
-                    const tid = types.getJsonString(tc.object, "id") orelse continue;
-                    if (tc.object.get("function")) |fv| {
-                        if (fv == .object) {
-                            if (types.getJsonString(fv.object, "name")) |fn_name| {
-                                try call_id_to_name.put(allocator, tid, fn_name);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // Render Inkling-2 chat prompt
     var prompt_buf: std.ArrayList(u8) = .empty;
@@ -1194,6 +1217,9 @@ fn handleOpenAiChatCompletionsEx(
                         const fn_v = tc.object.get("function") orelse continue;
                         if (fn_v != .object) continue;
                         const fn_name = types.getJsonString(fn_v.object, "name") orelse continue;
+                        if (types.getJsonString(tc.object, "id")) |tid| {
+                            try call_id_to_name.put(allocator, tid, fn_name);
+                        }
                         try prompt_buf.appendSlice(allocator, role_tok);
                         try prompt_buf.appendSlice(allocator, "<|content_invoke_tool_json|>{\"name\":");
                         try appendJsonString(allocator, &prompt_buf, fn_name);
@@ -1525,25 +1551,11 @@ fn handleAnthropicMessagesEx(
         }
     }
 
-    // Build tool_use_id -> tool_name map from assistant content blocks
+    // Track tool_use_id -> tool_name incrementally in conversation order so later turns
+    // with reused IDs (e.g. `toolu_1`) never corrupt earlier turns' tool_result headers
+    // (which previously broke Turn-3 multi-turn prefix KV cache matching at token 312!).
     var use_id_to_name: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer use_id_to_name.deinit(allocator);
-    for (msgs_val.array.items) |m| {
-        if (m != .object) continue;
-        if (m.object.get("content")) |cv| {
-            if (cv == .array) {
-                for (cv.array.items) |blk| {
-                    if (blk != .object) continue;
-                    const bt = types.getJsonString(blk.object, "type") orelse continue;
-                    if (std.mem.eql(u8, bt, "tool_use")) {
-                        const id = types.getJsonString(blk.object, "id") orelse continue;
-                        const nm = types.getJsonString(blk.object, "name") orelse continue;
-                        try use_id_to_name.put(allocator, id, nm);
-                    }
-                }
-            }
-        }
-    }
 
     // Render Inkling-2 chat prompt
     var prompt_buf: std.ArrayList(u8) = .empty;
@@ -1611,6 +1623,9 @@ fn handleAnthropicMessagesEx(
                             try prompt_buf.appendSlice(allocator, "<|end_message|>");
                         } else if (std.mem.eql(u8, bt, "tool_use")) {
                             const fn_name = types.getJsonString(blk.object, "name") orelse continue;
+                            if (types.getJsonString(blk.object, "id")) |uid| {
+                                try use_id_to_name.put(allocator, uid, fn_name);
+                            }
                             try prompt_buf.appendSlice(allocator, "<|message_model|><|content_invoke_tool_json|>{\"name\":");
                             try appendJsonString(allocator, &prompt_buf, fn_name);
                             try prompt_buf.appendSlice(allocator, ",\"args\":");
@@ -1731,10 +1746,10 @@ fn handleAnthropicMessagesEx(
         try resp_buf.append(allocator, '}');
         emitted_blocks += 1;
     }
-    for (gen.parsed.tool_calls, 0..) |tc, idx| {
+    for (gen.parsed.tool_calls) |tc| {
         if (emitted_blocks > 0) try resp_buf.append(allocator, ',');
         var idbuf: [32]u8 = undefined;
-        const tuid = try std.fmt.bufPrint(&idbuf, "toolu_{d}", .{idx + 1});
+        const tuid = try std.fmt.bufPrint(&idbuf, "toolu_{d}", .{nextToolCallId()});
         try resp_buf.appendSlice(allocator, "{\"type\":\"tool_use\",\"id\":");
         try appendJsonString(allocator, &resp_buf, tuid);
         try resp_buf.appendSlice(allocator, ",\"name\":");
@@ -1798,9 +1813,9 @@ fn formatAnthropicSse(
         try out.appendSlice(allocator, es);
         bidx += 1;
     }
-    for (gen.parsed.tool_calls, 0..) |tc, i| {
+    for (gen.parsed.tool_calls) |tc| {
         var bbuf: [96]u8 = undefined;
-        const bs = try std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ bidx, i + 1 });
+        const bs = try std.fmt.bufPrint(&bbuf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":", .{ bidx, nextToolCallId() });
         try out.appendSlice(allocator, bs);
         try appendJsonString(allocator, &out, tc.name);
         try out.appendSlice(allocator, ",\"input\":{}}}\n\n");
