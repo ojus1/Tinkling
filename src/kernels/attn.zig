@@ -266,7 +266,7 @@ pub const AttnKernels = struct {
         const fa_src = try readSourceFile(allocator, kernel_dir, "flash_attn_inkling.hip");
         defer allocator.free(fa_src);
 
-        const ops_mod = try rtc.compileAndLoad(hip_ctx, allocator, ops_src, "attn_ops.hip", &.{});
+        const ops_mod = try rtc.compileAndLoad(hip_ctx, allocator, ops_src, "attn_ops.hip", &.{"-munsafe-fp-atomics"});
         errdefer hip_ctx.moduleUnload(ops_mod) catch {};
 
         const fa_mod = try rtc.compileAndLoad(hip_ctx, allocator, fa_src, "flash_attn_inkling.hip", &.{});
