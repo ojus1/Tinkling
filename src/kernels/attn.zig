@@ -947,7 +947,7 @@ pub const AttnKernels = struct {
                 @ptrCast(&a_sc),
             };
             const func = if (cfg.sliding_window == 0) self.fn_fa_fwd_global_d128_r16 else self.fn_fa_fwd_swa_d128_r16;
-            try self.hip_ctx.launchKernel(func, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
+            try self.hip_ctx.launchKernel(func, .{ cfg.H_q, q_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
             return;
         }
 
@@ -971,7 +971,7 @@ pub const AttnKernels = struct {
             @ptrCast(&a_pp),
             @ptrCast(&a_sc),
         };
-        try self.hip_ctx.launchKernel(self.fn_fa_fwd, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_fa_fwd, .{ cfg.H_q, q_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     pub fn flashAttnBwd(
@@ -1075,7 +1075,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_sc),
                 };
                 const func = if (cfg.sliding_window == 0) self.fn_fa_bwd_dkv_global_d128_r16 else self.fn_fa_bwd_dkv_swa_d128_r16;
-                try self.hip_ctx.launchKernel(func, .{ k_blocks, cfg.H_kv, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
+                try self.hip_ctx.launchKernel(func, .{ cfg.H_kv, k_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
             } else {
                 var params = [_]?*anyopaque{
                     @ptrCast(&a_q),
@@ -1099,7 +1099,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_pp),
                     @ptrCast(&a_sc),
                 };
-                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv, .{ k_blocks, cfg.H_kv, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv, .{ cfg.H_kv, k_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
             }
         }
 
@@ -1147,7 +1147,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_sc),
                 };
                 const func = if (cfg.sliding_window == 0) self.fn_fa_bwd_dq_global_d128_r16 else self.fn_fa_bwd_dq_swa_d128_r16;
-                try self.hip_ctx.launchKernel(func, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
+                try self.hip_ctx.launchKernel(func, .{ cfg.H_q, q_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params_fast);
             } else {
                 var params = [_]?*anyopaque{
                     @ptrCast(&a_q),
@@ -1172,7 +1172,7 @@ pub const AttnKernels = struct {
                     @ptrCast(&a_pp),
                     @ptrCast(&a_sc),
                 };
-                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq, .{ q_blocks, cfg.H_q, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+                try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq, .{ cfg.H_q, q_blocks, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
             }
         }
     }

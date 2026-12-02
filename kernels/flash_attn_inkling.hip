@@ -20,6 +20,7 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef short bf16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8   __attribute__((ext_vector_type(8)));
+typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
 typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
 typedef float f32x4   __attribute__((ext_vector_type(4)));
 
@@ -100,22 +101,61 @@ __device__ __forceinline__ float dot_bf16x16_u32x4(
     u32x4 b0,
     u32x4 b1
 ) {
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     #pragma unroll
     for (u32 w = 0u; w < 4u; ++w) {
         u32 av = a0[w];
         u32 bv = b0[w];
-        acc = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc);
-        acc = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc);
+        acc0 = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc0);
+        acc1 = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc1);
     }
     #pragma unroll
     for (u32 w = 0u; w < 4u; ++w) {
         u32 av = a1[w];
         u32 bv = b1[w];
-        acc = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc);
-        acc = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc);
+        acc0 = fmaf(__uint_as_float(av << 16), __uint_as_float(bv << 16), acc0);
+        acc1 = fmaf(__uint_as_float(av & 0xffff0000u), __uint_as_float(bv & 0xffff0000u), acc1);
     }
-    return acc;
+    return acc0 + acc1;
+}
+
+__device__ __forceinline__ void unpack_bf16x16_u32x4(u32x4 v0, u32x4 v1, float out[16]) {
+    unpack_bf16x8(v0, out);
+    unpack_bf16x8(v1, out + 8);
+}
+
+__device__ __forceinline__ float dot_f32x16_bf16x16_u32x4(
+    const float a[16],
+    u32x4 b0,
+    u32x4 b1
+) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 bv = b0[w];
+        acc0 = fmaf(a[2u * w],      __uint_as_float(bv << 16),         acc0);
+        acc1 = fmaf(a[2u * w + 1u], __uint_as_float(bv & 0xffff0000u), acc1);
+    }
+    #pragma unroll
+    for (u32 w = 0u; w < 4u; ++w) {
+        u32 bv = b1[w];
+        acc0 = fmaf(a[8u + 2u * w],      __uint_as_float(bv << 16),         acc0);
+        acc1 = fmaf(a[8u + 2u * w + 1u], __uint_as_float(bv & 0xffff0000u), acc1);
+    }
+    return acc0 + acc1;
+}
+
+__device__ __forceinline__ float dot_f32x16(const float a[16], const float b[16]) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    #pragma unroll
+    for (u32 u = 0u; u < 8u; ++u) {
+        acc0 = fmaf(a[2u * u],      b[2u * u],      acc0);
+        acc1 = fmaf(a[2u * u + 1u], b[2u * u + 1u], acc1);
+    }
+    return acc0 + acc1;
 }
 
 __device__ __forceinline__ void accum_drs_u32x4(
@@ -180,6 +220,30 @@ __device__ __forceinline__ bf16x16 load_bf16x16_aligned(const u16* ptr) {
         f[2u * i + 1u] = (short)(w >> 16);
     }
     return f;
+}
+
+__device__ __forceinline__ bf16x16 load_bf16x16_lds(const u16* ptr) {
+    const u32x2* p64 = reinterpret_cast<const u32x2*>(ptr);
+    union {
+        u32x2 v[4];
+        bf16x16 f;
+    } u;
+    u.v[0] = p64[0];
+    u.v[1] = p64[1];
+    u.v[2] = p64[2];
+    u.v[3] = p64[3];
+    return u.f;
+}
+
+__device__ __forceinline__ bf16x16 load_bf16x16_gmem(const u16* ptr) {
+    const u32x4* p128 = reinterpret_cast<const u32x4*>(ptr);
+    union {
+        u32x4 v[2];
+        bf16x16 f;
+    } u;
+    u.v[0] = p128[0];
+    u.v[1] = p128[1];
+    return u.f;
 }
 
 __device__ __forceinline__ bf16x16 load_bf16x16_global(const u16* row_ptr, u32 d_base, u32 D, bool row_valid) {
@@ -281,8 +345,8 @@ extern "C" __global__ void flash_attn_inkling_fwd(
     float scale
 ) {
     // Reverse causal scheduling: launch heaviest Q blocks first to eliminate tail stalls
-    u32 q_blk = (gridDim.x - 1u) - blockIdx.x;
-    u32 h_q = blockIdx.y;
+    u32 h_q = blockIdx.x;
+    u32 q_blk = (gridDim.y - 1u) - blockIdx.y;
     if (h_q >= H_q) return;
 
     u32 q_start = q_blk * FA_FWD_BR;
@@ -732,8 +796,8 @@ extern "C" __global__ void flash_attn_inkling_bwd_dkv(
     u32 pinned_prefix_len,
     float scale
 ) {
-    u32 k_blk = blockIdx.x;
-    u32 h_kv = blockIdx.y;
+    u32 h_kv = blockIdx.x;
+    u32 k_blk = blockIdx.y;
     if (h_kv >= H_kv) return;
 
     u32 k_start = k_blk * FA_BWD_BC;
@@ -1124,8 +1188,8 @@ extern "C" __global__ void flash_attn_inkling_bwd_dq(
     float scale
 ) {
     // Reverse causal scheduling: heaviest Q blocks first
-    u32 q_blk = (gridDim.x - 1u) - blockIdx.x;
-    u32 h_q = blockIdx.y;
+    u32 h_q = blockIdx.x;
+    u32 q_blk = (gridDim.y - 1u) - blockIdx.y;
     if (h_q >= H_q) return;
 
     u32 q_start = q_blk * FA_BWD_BR;
@@ -1522,8 +1586,8 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
     u32 sliding_window,
     float scale
 ) {
-    u32 q_blk = (gridDim.x - 1u) - blockIdx.x;
-    u32 h_q = blockIdx.y;
+    u32 h_q = blockIdx.x;
+    u32 q_blk = (gridDim.y - 1u) - blockIdx.y;
     if (h_q >= H_q) return;
 
     u32 q_start = q_blk * FA_FWD_BR;
@@ -1550,7 +1614,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
     #pragma unroll
     for (u32 dt = 0u; dt < 8u; ++dt) {
         if (q_valid) {
-            q_frag[dt] = load_bf16x16_aligned(q_row_ptr + dt * 16u);
+            q_frag[dt] = load_bf16x16_gmem(q_row_ptr + dt * 16u);
         } else {
             #pragma unroll
             for (u32 k = 0u; k < 16u; ++k) q_frag[dt][k] = 0;
@@ -1568,8 +1632,8 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
         l_reg = 0.0f;
     }
 
-    __shared__ u16 sK[FA_FWD_BC][FA_D_PAD];
-    __shared__ u16 sV_T[128][FA_FWD_VT_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sK[FA_FWD_BC][FA_D_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sV_T[128][FA_FWD_VT_PAD];
     __shared__ __attribute__((aligned(16))) u16 sRP[FA_FWD_BR + FA_FWD_BC][16];
 
     u32 col_grp = tid & 15u;
@@ -1613,7 +1677,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
                 u32 d_off = dt * 16u;
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
-                    bf16x16 kf = load_bf16x16_aligned(&sK[ks * 16u + idx16][d_off]);
+                    bf16x16 kf = load_bf16x16_lds(&sK[ks * 16u + idx16][d_off]);
                     s_sub[ks] = wmma_bf16(kf, qf, s_sub[ks]);
                 }
             }
@@ -1650,18 +1714,15 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 o_frag[dt] *= alpha;
             }
-            bf16x16 p_bf16[4];
             #pragma unroll
             for (u32 ks = 0u; ks < 4u; ++ks) {
-                p_bf16[ks] = f32x8_to_bf16x16_interleaved(s_sub[ks], half);
-            }
-            #pragma unroll
-            for (u32 dt = 0u; dt < 8u; ++dt) {
-                u32 d_row = dt * 16u + idx16;
+                bf16x16 pf = f32x8_to_bf16x16_interleaved(s_sub[ks], half);
+                u32 k_off = ks * 16u;
                 #pragma unroll
-                for (u32 ks = 0u; ks < 4u; ++ks) {
-                    bf16x16 vf = load_bf16x16_aligned(&sV_T[d_row][ks * 16u]);
-                    o_frag[dt] = wmma_bf16(vf, p_bf16[ks], o_frag[dt]);
+                for (u32 dt = 0u; dt < 8u; ++dt) {
+                    u32 d_row = dt * 16u + idx16;
+                    bf16x16 vf = load_bf16x16_lds(&sV_T[d_row][k_off]);
+                    o_frag[dt] = wmma_bf16(vf, pf, o_frag[dt]);
                 }
             }
             __syncthreads();
@@ -1671,13 +1732,18 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
         phase2_start = (win_min / FA_FWD_BC) * FA_FWD_BC;
     }
 
-    // Load thread's rel_states[i, 0..15] into 8 VGPRs only for Rel-Active Phase 2 / SWA
-    u32x4 rs0 = {0u, 0u, 0u, 0u};
-    u32x4 rs1 = {0u, 0u, 0u, 0u};
+    // Load & pre-unpack thread's rel_states[i, 0..15] * LOG2E into 16 FP32 VGPRs for Rel-Active Phase 2 / SWA
+    float rs_f[16];
     if (q_valid) {
         const u16* rsp = rel_states + ((u64)i * H_q + h_q) * 16u;
-        rs0 = *reinterpret_cast<const u32x4*>(rsp);
-        rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+        u32x4 rs0 = *reinterpret_cast<const u32x4*>(rsp);
+        u32x4 rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+        unpack_bf16x16_u32x4(rs0, rs1, rs_f);
+        #pragma unroll
+        for (u32 u = 0u; u < 16u; ++u) rs_f[u] *= FA_LOG2E;
+    } else {
+        #pragma unroll
+        for (u32 u = 0u; u < 16u; ++u) rs_f[u] = 0.0f;
     }
 
     // Phase 2 (Global rel/boundary) or full SWA loop
@@ -1737,7 +1803,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
             u32 d_off = dt * 16u;
             #pragma unroll
             for (u32 ks = 0u; ks < 4u; ++ks) {
-                bf16x16 kf = load_bf16x16_aligned(&sK[ks * 16u + idx16][d_off]);
+                bf16x16 kf = load_bf16x16_lds(&sK[ks * 16u + idx16][d_off]);
                 s_sub[ks] = wmma_bf16(kf, qf, s_sub[ks]);
             }
         }
@@ -1772,7 +1838,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
                     u32 dd = dist_base - kj;
                     u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
                     u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                    float v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
+                    float v = s_sub[ks][r] * scale_log2 + dot_f32x16_bf16x16_u32x4(rs_f, rp0, rp1);
                     s_sub[ks][r] = v;
                     m_local = fmaxf(m_local, v);
                 }
@@ -1793,7 +1859,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
                                 u32 dd = dist - dist_lo;
                                 u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
                                 u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                                v = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, v);
+                                v += dot_f32x16_bf16x16_u32x4(rs_f, rp0, rp1);
                             }
                         }
                         s_sub[ks][r] = v;
@@ -1847,18 +1913,15 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_fast_impl(
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 o_frag[dt] *= alpha;
             }
-            bf16x16 p_bf16[4];
             #pragma unroll
             for (u32 ks = 0u; ks < 4u; ++ks) {
-                p_bf16[ks] = f32x8_to_bf16x16_interleaved(s_sub[ks], half);
-            }
-            #pragma unroll
-            for (u32 dt = 0u; dt < 8u; ++dt) {
-                u32 d_row = dt * 16u + idx16;
+                bf16x16 pf = f32x8_to_bf16x16_interleaved(s_sub[ks], half);
+                u32 k_off = ks * 16u;
                 #pragma unroll
-                for (u32 ks = 0u; ks < 4u; ++ks) {
-                    bf16x16 vf = load_bf16x16_aligned(&sV_T[d_row][ks * 16u]);
-                    o_frag[dt] = wmma_bf16(vf, p_bf16[ks], o_frag[dt]);
+                for (u32 dt = 0u; dt < 8u; ++dt) {
+                    u32 d_row = dt * 16u + idx16;
+                    bf16x16 vf = load_bf16x16_lds(&sV_T[d_row][k_off]);
+                    o_frag[dt] = wmma_bf16(vf, pf, o_frag[dt]);
                 }
             }
         }
@@ -1929,8 +1992,8 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
     u32 sliding_window,
     float scale
 ) {
-    u32 k_blk = blockIdx.x;
-    u32 h_kv = blockIdx.y;
+    u32 h_kv = blockIdx.x;
+    u32 k_blk = blockIdx.y;
     if (h_kv >= H_kv) return;
 
     u32 k_start = k_blk * FA_BWD_BC;
@@ -1956,7 +2019,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
     #pragma unroll
     for (u32 dt = 0u; dt < 8u; ++dt) {
         if (k_valid) {
-            k_frag[dt] = load_bf16x16_aligned(k_row_ptr + dt * 16u);
+            k_frag[dt] = load_bf16x16_gmem(k_row_ptr + dt * 16u);
         } else {
             #pragma unroll
             for (u32 k = 0u; k < 16u; ++k) k_frag[dt][k] = 0;
@@ -1965,10 +2028,10 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
         dv_frag[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     }
 
-    __shared__ u16 sQ[FA_BWD_TILE_K][FA_D_PAD];
-    __shared__ u16 sdO[FA_BWD_TILE_K][FA_D_PAD];
-    __shared__ u16 sQ_T[128][FA_BWD_T_PAD];
-    __shared__ u16 sdO_T[128][FA_BWD_T_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sQ[FA_BWD_TILE_K][FA_D_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sdO[FA_BWD_TILE_K][FA_D_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sQ_T[128][FA_BWD_T_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sdO_T[128][FA_BWD_T_PAD];
     __shared__ float sLSE_log2[FA_BWD_TILE_K];
     __shared__ float sD[FA_BWD_TILE_K];
     __shared__ __attribute__((aligned(16))) u16 sRS[FA_BWD_TILE_K][16];
@@ -2092,15 +2155,21 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 u32 d_off = dt * 16u;
                 bf16x16 kf = k_frag[dt];
-                s_sub[0] = wmma_bf16(load_bf16x16_aligned(&sQ[idx16][d_off]), kf, s_sub[0]);
-                s_sub[1] = wmma_bf16(load_bf16x16_aligned(&sQ[16u + idx16][d_off]), kf, s_sub[1]);
+                s_sub[0] = wmma_bf16(load_bf16x16_lds(&sQ[idx16][d_off]), kf, s_sub[0]);
+                s_sub[1] = wmma_bf16(load_bf16x16_lds(&sQ[16u + idx16][d_off]), kf, s_sub[1]);
             }
             #pragma unroll
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 u32 d_off = dt * 16u;
-                bf16x16 vf = load_bf16x16_global(v_row_ptr, d_off, 128u, k_valid);
-                dp_sub[0] = wmma_bf16(load_bf16x16_aligned(&sdO[idx16][d_off]), vf, dp_sub[0]);
-                dp_sub[1] = wmma_bf16(load_bf16x16_aligned(&sdO[16u + idx16][d_off]), vf, dp_sub[1]);
+                bf16x16 vf;
+                if (k_valid) {
+                    vf = load_bf16x16_gmem(v_row_ptr + d_off);
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 16u; ++k) vf[k] = 0;
+                }
+                dp_sub[0] = wmma_bf16(load_bf16x16_lds(&sdO[idx16][d_off]), vf, dp_sub[0]);
+                dp_sub[1] = wmma_bf16(load_bf16x16_lds(&sdO[16u + idx16][d_off]), vf, dp_sub[1]);
             }
 
             // Overwrite s_sub in-place with P and dp_sub in-place with dS (saves 32 VGPRs!)
@@ -2174,25 +2243,25 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_row = dt * 16u + idx16;
-                    dv_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sdO_T[d_row][0]), p0_bf16, dv_frag[dt]);
+                    dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sdO_T[d_row][0]), p0_bf16, dv_frag[dt]);
                 }
                 bf16x16 p1_bf16 = f32x8_to_bf16x16_interleaved(s_sub[1], half);
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_row = dt * 16u + idx16;
-                    dv_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sdO_T[d_row][16]), p1_bf16, dv_frag[dt]);
+                    dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sdO_T[d_row][16]), p1_bf16, dv_frag[dt]);
                 }
                 bf16x16 ds0_bf16 = f32x8_to_bf16x16_interleaved(dp_sub[0], half);
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_row = dt * 16u + idx16;
-                    dk_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sQ_T[d_row][0]), ds0_bf16, dk_frag[dt]);
+                    dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sQ_T[d_row][0]), ds0_bf16, dk_frag[dt]);
                 }
                 bf16x16 ds1_bf16 = f32x8_to_bf16x16_interleaved(dp_sub[1], half);
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_row = dt * 16u + idx16;
-                    dk_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sQ_T[d_row][16]), ds1_bf16, dk_frag[dt]);
+                    dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sQ_T[d_row][16]), ds1_bf16, dk_frag[dt]);
                 }
             }
             __syncthreads();
@@ -2239,15 +2308,21 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_off = dt * 16u;
                     bf16x16 kf = k_frag[dt];
-                    s_sub[0] = wmma_bf16(load_bf16x16_aligned(&sQ[idx16][d_off]), kf, s_sub[0]);
-                    s_sub[1] = wmma_bf16(load_bf16x16_aligned(&sQ[16u + idx16][d_off]), kf, s_sub[1]);
+                    s_sub[0] = wmma_bf16(load_bf16x16_lds(&sQ[idx16][d_off]), kf, s_sub[0]);
+                    s_sub[1] = wmma_bf16(load_bf16x16_lds(&sQ[16u + idx16][d_off]), kf, s_sub[1]);
                 }
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_off = dt * 16u;
-                    bf16x16 vf = load_bf16x16_global(v_row_ptr, d_off, 128u, k_valid);
-                    dp_sub[0] = wmma_bf16(load_bf16x16_aligned(&sdO[idx16][d_off]), vf, dp_sub[0]);
-                    dp_sub[1] = wmma_bf16(load_bf16x16_aligned(&sdO[16u + idx16][d_off]), vf, dp_sub[1]);
+                    bf16x16 vf;
+                    if (k_valid) {
+                        vf = load_bf16x16_gmem(v_row_ptr + d_off);
+                    } else {
+                        #pragma unroll
+                        for (u32 k = 0u; k < 16u; ++k) vf[k] = 0;
+                    }
+                    dp_sub[0] = wmma_bf16(load_bf16x16_lds(&sdO[idx16][d_off]), vf, dp_sub[0]);
+                    dp_sub[1] = wmma_bf16(load_bf16x16_lds(&sdO[16u + idx16][d_off]), vf, dp_sub[1]);
                 }
 
                 #pragma unroll
@@ -2267,25 +2342,25 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dv_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sdO_T[d_row][0]), p0_bf16, dv_frag[dt]);
+                        dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sdO_T[d_row][0]), p0_bf16, dv_frag[dt]);
                     }
                     bf16x16 p1_bf16 = f32x8_to_bf16x16_interleaved(s_sub[1], half);
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dv_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sdO_T[d_row][16]), p1_bf16, dv_frag[dt]);
+                        dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sdO_T[d_row][16]), p1_bf16, dv_frag[dt]);
                     }
                     bf16x16 ds0_bf16 = f32x8_to_bf16x16_interleaved(dp_sub[0], half);
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dk_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sQ_T[d_row][0]), ds0_bf16, dk_frag[dt]);
+                        dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sQ_T[d_row][0]), ds0_bf16, dk_frag[dt]);
                     }
                     bf16x16 ds1_bf16 = f32x8_to_bf16x16_interleaved(dp_sub[1], half);
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dk_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sQ_T[d_row][16]), ds1_bf16, dk_frag[dt]);
+                        dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sQ_T[d_row][16]), ds1_bf16, dk_frag[dt]);
                     }
                 }
                 __syncthreads();
@@ -2350,15 +2425,21 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_off = dt * 16u;
                     bf16x16 kf = k_frag[dt];
-                    s_sub[0] = wmma_bf16(load_bf16x16_aligned(&sQ[idx16][d_off]), kf, s_sub[0]);
-                    s_sub[1] = wmma_bf16(load_bf16x16_aligned(&sQ[16u + idx16][d_off]), kf, s_sub[1]);
+                    s_sub[0] = wmma_bf16(load_bf16x16_lds(&sQ[idx16][d_off]), kf, s_sub[0]);
+                    s_sub[1] = wmma_bf16(load_bf16x16_lds(&sQ[16u + idx16][d_off]), kf, s_sub[1]);
                 }
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_off = dt * 16u;
-                    bf16x16 vf = load_bf16x16_global(v_row_ptr, d_off, 128u, k_valid);
-                    dp_sub[0] = wmma_bf16(load_bf16x16_aligned(&sdO[idx16][d_off]), vf, dp_sub[0]);
-                    dp_sub[1] = wmma_bf16(load_bf16x16_aligned(&sdO[16u + idx16][d_off]), vf, dp_sub[1]);
+                    bf16x16 vf;
+                    if (k_valid) {
+                        vf = load_bf16x16_gmem(v_row_ptr + d_off);
+                    } else {
+                        #pragma unroll
+                        for (u32 k = 0u; k < 16u; ++k) vf[k] = 0;
+                    }
+                    dp_sub[0] = wmma_bf16(load_bf16x16_lds(&sdO[idx16][d_off]), vf, dp_sub[0]);
+                    dp_sub[1] = wmma_bf16(load_bf16x16_lds(&sdO[16u + idx16][d_off]), vf, dp_sub[1]);
                 }
 
                 #pragma unroll
@@ -2383,25 +2464,25 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_fast_impl(
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dv_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sdO_T[d_row][0]), p0_bf16, dv_frag[dt]);
+                        dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sdO_T[d_row][0]), p0_bf16, dv_frag[dt]);
                     }
                     bf16x16 p1_bf16 = f32x8_to_bf16x16_interleaved(s_sub[1], half);
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dv_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sdO_T[d_row][16]), p1_bf16, dv_frag[dt]);
+                        dv_frag[dt] = wmma_bf16(load_bf16x16_lds(&sdO_T[d_row][16]), p1_bf16, dv_frag[dt]);
                     }
                     bf16x16 ds0_bf16 = f32x8_to_bf16x16_interleaved(dp_sub[0], half);
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dk_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sQ_T[d_row][0]), ds0_bf16, dk_frag[dt]);
+                        dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sQ_T[d_row][0]), ds0_bf16, dk_frag[dt]);
                     }
                     bf16x16 ds1_bf16 = f32x8_to_bf16x16_interleaved(dp_sub[1], half);
                     #pragma unroll
                     for (u32 dt = 0u; dt < 8u; ++dt) {
                         u32 d_row = dt * 16u + idx16;
-                        dk_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sQ_T[d_row][16]), ds1_bf16, dk_frag[dt]);
+                        dk_frag[dt] = wmma_bf16(load_bf16x16_lds(&sQ_T[d_row][16]), ds1_bf16, dk_frag[dt]);
                     }
                 }
                 __syncthreads();
@@ -2476,8 +2557,8 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
     u32 sliding_window,
     float scale
 ) {
-    u32 q_blk = (gridDim.x - 1u) - blockIdx.x;
-    u32 h_q = blockIdx.y;
+    u32 h_q = blockIdx.x;
+    u32 q_blk = (gridDim.y - 1u) - blockIdx.y;
     if (h_q >= H_q) return;
 
     u32 q_start = q_blk * FA_BWD_BR;
@@ -2501,18 +2582,15 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
     const u16* do_row_ptr = dO + ((u64)i * H_q + h_q) * 128u;
 
     bf16x16 q_frag[8];
-    bf16x16 do_frag[8];
     f32x8 dq_frag[8];
     #pragma unroll
     for (u32 dt = 0u; dt < 8u; ++dt) {
         if (q_valid) {
-            q_frag[dt]  = load_bf16x16_aligned(q_row_ptr + dt * 16u);
-            do_frag[dt] = load_bf16x16_aligned(do_row_ptr + dt * 16u);
+            q_frag[dt] = load_bf16x16_gmem(q_row_ptr + dt * 16u);
         } else {
             #pragma unroll
             for (u32 k = 0u; k < 16u; ++k) {
                 q_frag[dt][k] = 0;
-                do_frag[dt][k] = 0;
             }
         }
         dq_frag[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -2526,9 +2604,9 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
         D_val = D_buf[meta_off];
     }
 
-    __shared__ u16 sK[FA_BWD_TILE_K][FA_D_PAD];
-    __shared__ u16 sK_T[128][FA_BWD_T_PAD];
-    __shared__ u16 sV[FA_BWD_TILE_K][FA_D_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sK[FA_BWD_TILE_K][FA_D_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sK_T[128][FA_BWD_T_PAD];
+    __shared__ __attribute__((aligned(8))) u16 sV[FA_BWD_TILE_K][FA_D_PAD];
     __shared__ __attribute__((aligned(16))) u16 sRP[FA_BWD_BR + FA_BWD_TILE_K][16];
 
     u32 col_grp = tid & 15u;
@@ -2575,15 +2653,21 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 u32 d_off = dt * 16u;
                 bf16x16 qf = q_frag[dt];
-                s_sub[0] = wmma_bf16(load_bf16x16_aligned(&sK[idx16][d_off]), qf, s_sub[0]);
-                s_sub[1] = wmma_bf16(load_bf16x16_aligned(&sK[16u + idx16][d_off]), qf, s_sub[1]);
+                s_sub[0] = wmma_bf16(load_bf16x16_lds(&sK[idx16][d_off]), qf, s_sub[0]);
+                s_sub[1] = wmma_bf16(load_bf16x16_lds(&sK[16u + idx16][d_off]), qf, s_sub[1]);
             }
             #pragma unroll
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 u32 d_off = dt * 16u;
-                bf16x16 dof = do_frag[dt];
-                dp_sub[0] = wmma_bf16(load_bf16x16_aligned(&sV[idx16][d_off]), dof, dp_sub[0]);
-                dp_sub[1] = wmma_bf16(load_bf16x16_aligned(&sV[16u + idx16][d_off]), dof, dp_sub[1]);
+                bf16x16 dof;
+                if (q_valid) {
+                    dof = load_bf16x16_gmem(do_row_ptr + d_off);
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 16u; ++k) dof[k] = 0;
+                }
+                dp_sub[0] = wmma_bf16(load_bf16x16_lds(&sV[idx16][d_off]), dof, dp_sub[0]);
+                dp_sub[1] = wmma_bf16(load_bf16x16_lds(&sV[16u + idx16][d_off]), dof, dp_sub[1]);
             }
 
             #pragma unroll
@@ -2600,13 +2684,13 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_row = dt * 16u + idx16;
-                    dq_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sK_T[d_row][0]), ds0_bf16, dq_frag[dt]);
+                    dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][0]), ds0_bf16, dq_frag[dt]);
                 }
                 bf16x16 ds1_bf16 = f32x8_to_bf16x16_interleaved(s_sub[1], half);
                 #pragma unroll
                 for (u32 dt = 0u; dt < 8u; ++dt) {
                     u32 d_row = dt * 16u + idx16;
-                    dq_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sK_T[d_row][16]), ds1_bf16, dq_frag[dt]);
+                    dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][16]), ds1_bf16, dq_frag[dt]);
                 }
             }
             __syncthreads();
@@ -2616,13 +2700,18 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
         phase2_start = (win_min / FA_BWD_TILE_K) * FA_BWD_TILE_K;
     }
 
-    // Load rel_states[i, 0..15] and zero drs_reg[16] only for Phase 2 / SWA
-    u32x4 rs0 = {0u, 0u, 0u, 0u};
-    u32x4 rs1 = {0u, 0u, 0u, 0u};
+    // Load & pre-unpack rel_states[i, 0..15] * LOG2E and zero drs_reg[16] only for Phase 2 / SWA
+    float rs_f[16];
     if (q_valid) {
         const u16* rsp = rel_states + ((u64)i * H_q + h_q) * 16u;
-        rs0 = *reinterpret_cast<const u32x4*>(rsp);
-        rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+        u32x4 rs0 = *reinterpret_cast<const u32x4*>(rsp);
+        u32x4 rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
+        unpack_bf16x16_u32x4(rs0, rs1, rs_f);
+        #pragma unroll
+        for (u32 u = 0u; u < 16u; ++u) rs_f[u] *= FA_LOG2E;
+    } else {
+        #pragma unroll
+        for (u32 u = 0u; u < 16u; ++u) rs_f[u] = 0.0f;
     }
 
     float drs_reg[16];
@@ -2701,15 +2790,21 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
         for (u32 dt = 0u; dt < 8u; ++dt) {
             u32 d_off = dt * 16u;
             bf16x16 qf = q_frag[dt];
-            s_sub[0] = wmma_bf16(load_bf16x16_aligned(&sK[idx16][d_off]), qf, s_sub[0]);
-            s_sub[1] = wmma_bf16(load_bf16x16_aligned(&sK[16u + idx16][d_off]), qf, s_sub[1]);
+            s_sub[0] = wmma_bf16(load_bf16x16_lds(&sK[idx16][d_off]), qf, s_sub[0]);
+            s_sub[1] = wmma_bf16(load_bf16x16_lds(&sK[16u + idx16][d_off]), qf, s_sub[1]);
         }
         #pragma unroll
         for (u32 dt = 0u; dt < 8u; ++dt) {
             u32 d_off = dt * 16u;
-            bf16x16 dof = do_frag[dt];
-            dp_sub[0] = wmma_bf16(load_bf16x16_aligned(&sV[idx16][d_off]), dof, dp_sub[0]);
-            dp_sub[1] = wmma_bf16(load_bf16x16_aligned(&sV[16u + idx16][d_off]), dof, dp_sub[1]);
+            bf16x16 dof;
+            if (q_valid) {
+                dof = load_bf16x16_gmem(do_row_ptr + d_off);
+            } else {
+                #pragma unroll
+                for (u32 k = 0u; k < 16u; ++k) dof[k] = 0;
+            }
+            dp_sub[0] = wmma_bf16(load_bf16x16_lds(&sV[idx16][d_off]), dof, dp_sub[0]);
+            dp_sub[1] = wmma_bf16(load_bf16x16_lds(&sV[16u + idx16][d_off]), dof, dp_sub[1]);
         }
 
         // Overwrite s_sub in-place with dS (saves 16 VGPRs!)
@@ -2733,12 +2828,17 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
                     u32 dd = dist_base - kj;
                     u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
                     u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                    float sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, s_sub[ks][r] * scale_log2);
+                    float rp_f[16];
+                    unpack_bf16x16_u32x4(rp0, rp1, rp_f);
+                    float sc = s_sub[ks][r] * scale_log2 + dot_f32x16(rs_f, rp_f);
                     float p_ij = exp2f(sc - lse_log2);
                     float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
                     s_sub[ks][r] = ds_ij;
                     if (accum_drs) {
-                        accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
+                        #pragma unroll
+                        for (u32 u = 0u; u < 16u; ++u) {
+                            drs_reg[u] = fmaf(ds_ij, rp_f[u], drs_reg[u]);
+                        }
                     }
                 }
             }
@@ -2754,23 +2854,26 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
                     if (att) {
                         float sc = s_sub[ks][r] * scale_log2;
                         bool in_rel = false;
-                        u32x4 rp0 = {0u, 0u, 0u, 0u};
-                        u32x4 rp1 = {0u, 0u, 0u, 0u};
+                        float rp_f[16];
                         if (tile_has_rel) {
                             u32 dist = i - j;
                             if (dist < rel_extent) {
                                 in_rel = true;
                                 u32 dd = dist - dist_lo;
-                                rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
-                                rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
-                                sc = fmaf(dot_bf16x16_u32x4(rs0, rs1, rp0, rp1), FA_LOG2E, sc);
+                                u32x4 rp0 = *reinterpret_cast<const u32x4*>(&sRP[dd][0]);
+                                u32x4 rp1 = *reinterpret_cast<const u32x4*>(&sRP[dd][8]);
+                                unpack_bf16x16_u32x4(rp0, rp1, rp_f);
+                                sc += dot_f32x16(rs_f, rp_f);
                             }
                         }
                         float p_ij = exp2f(sc - lse_log2);
                         float ds_ij = p_ij * (dp_sub[ks][r] - D_val);
                         s_sub[ks][r] = ds_ij;
                         if (in_rel && accum_drs) {
-                            accum_drs_u32x4(drs_reg, ds_ij, rp0, rp1);
+                            #pragma unroll
+                            for (u32 u = 0u; u < 16u; ++u) {
+                                drs_reg[u] = fmaf(ds_ij, rp_f[u], drs_reg[u]);
+                            }
                         }
                     } else {
                         s_sub[ks][r] = 0.0f;
@@ -2784,13 +2887,13 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_fast_impl(
             #pragma unroll
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 u32 d_row = dt * 16u + idx16;
-                dq_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sK_T[d_row][0]), ds0_bf16, dq_frag[dt]);
+                dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][0]), ds0_bf16, dq_frag[dt]);
             }
             bf16x16 ds1_bf16 = f32x8_to_bf16x16_interleaved(s_sub[1], half);
             #pragma unroll
             for (u32 dt = 0u; dt < 8u; ++dt) {
                 u32 d_row = dt * 16u + idx16;
-                dq_frag[dt] = wmma_bf16(load_bf16x16_aligned(&sK_T[d_row][16]), ds1_bf16, dq_frag[dt]);
+                dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][16]), ds1_bf16, dq_frag[dt]);
             }
         }
         __syncthreads();
