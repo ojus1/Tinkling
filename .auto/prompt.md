@@ -68,10 +68,10 @@ We jointly optimize:
 - Real checkpoint (`~/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c`) must remain deterministic and finite.
 
 ## What's Been Tried
-- **Round 5 Merged Baseline (`f99d9d8` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
-  - `combined_score = 100.0` (Round-6 geometric-mean baseline)
+- **Round 6 Merged Baseline (`624153f` — RX 7900 XTX, `T=12,288` + real `TML-d24-varloop-research`):**
+  - `combined_score = 100.0` (Round-7 geometric-mean baseline)
   - `decode_tok_s = 83.19 tok/s` (`12.02 ms/tok`, `447.6 GB/s = 46.6%` of 960 GB/s!) — `36.5x` faster than original `2.28 tok/s`.
   - `dk_64k_48pass_ms = 3.10 ms` (Global 64K = `317 us`, 88% of 960 GB/s).
-  - `train_p3_step_s = 6.96 s` (`1,764.9 tok/s` @ 12K; **`47.75 s` @ 64K** — `2.39x` faster than original `114.21 s`!): top costs are **`48x MoE-128 Chunk-16` (`3.55s` = 51.0%!)**, **`40x SWA-1024 FA2` (`0.96s` = 13.7%)**, **`48x Attn Linear+Ops` (`0.76s` = 11.0%)**, **`8x Global FA2` (`0.71s` = 10.2% @ 12K / `17.8s` = 37.3% @ 64K)**, **`Chunked CE-30` (`0.32s` = 4.6% @ 12K / `1.76s` @ 64K)**, **`96x Rank-64 MessageGate` (`0.28s` = 4.0%)**.
-  - `peak_vram_gib = 19.83 GiB` (< 22.5 GiB), `prefill = 319.1 tok/s`, `ELM fwdbwd = 1026 ms`, `PCIe overlap = 100.0%`.
+  - `train_p3_step_s = 6.84 s` (`1,797 tok/s` @ 12K; **`47.20 s` @ 64K** — `2.42x` faster than original `114.21 s`!): top costs are **`48x MoE-128 Chunk-16` (`3.46s` = 50.7%!)**, **`40x SWA-1024 FA2` (`0.94s` = 13.7%)**, **`48x Attn Linear+Ops` (`0.76s` = 11.2%)**, **`8x Global FA2` (`0.68s` = 10.0% @ 12K / `17.4s` = 36.9% @ 64K)**, **`Chunked CE-30` (`0.32s` = 4.7% @ 12K / `1.71s` @ 64K)**, **`96x Rank-64 MessageGate` (`0.28s` = 4.1%)**.
+  - `peak_vram_gib = 19.83 GiB` (< 22.5 GiB), `prefill = 319.2 tok/s`, `ELM fwdbwd = 1024 ms`, `PCIe overlap = 100.0%`.
   - All 7 `guards-oracle` checks + 5 live GPU Zig suites pass!

@@ -40,34 +40,34 @@ WT_ROOT="$SWARM_DIR/worktrees"
 PID_DIR="$SWARM_DIR/pids"
 LOG_DIR="$SWARM_DIR/logs"
 
-LANES=("moe-r6" "decode-r6" "fa2-r6")
+LANES=("decode-fuse-r7" "moe-train-r7" "fa2-bwd-r7")
 
 lane_files() {
   case "$1" in
-    moe-r6)    echo "kernels/moe_quant.hip src/rocm/hipblaslt.zig kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
-    decode-r6) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
-    fa2-r6)    echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip" ;;
+    decode-fuse-r7) echo "kernels/attn_ops.hip src/model/inkling2.zig src/model/kv_cache.zig src/rocm/hip.zig" ;;
+    moe-train-r7)   echo "kernels/moe_quant.hip src/rocm/hipblaslt.zig kernels/loss_optim.hip src/kernels/moe_loss.zig" ;;
+    fa2-bwd-r7)     echo "kernels/flash_attn_inkling.hip src/kernels/attn.zig kernels/loop_res.hip" ;;
   esac
 }
 
 lane_eval_mode() {
   case "$1" in
-    moe-r6)    echo "real" ;;
-    decode-r6) echo "real" ;;
-    fa2-r6)    echo "real" ;;
+    decode-fuse-r7) echo "real" ;;
+    moe-train-r7)   echo "real" ;;
+    fa2-bwd-r7)     echo "real" ;;
   esac
 }
 
 lane_focus() {
   case "$1" in
-    moe-r6)
-      echo "REAL CHECKPOINT MODE! Attack the #1 training bottleneck (48x MoE-128 Chunk-16 = 3.55s = 51.0% of 12K train!) AND build on Round 5's +14% NVFP4 T=1 MoE decode breakthrough (83.2 -> 95-115+ tok/s!). Top levers: (1) push NVFP4 & MXFP8 T=1 decode MoE in kernels/moe_quant.hip even further (128-bit u32x4 packed nibble loads = 32 elements/load, 2-row/warp sharing s_x/s_act in registers, dual-acc MXFP8 for L20-23, keeping exact OCP [1,32] MXFP8 scales!); (2) speed up 48x MoE-128 Chunk-16 training (51% of 12K!): check if hipBLASLt autotune in src/rocm/hipblaslt.zig misses MoE shapes (e.g. beta!=0 or m<256 or M-bucketed experts) or optimize moe_scatter_add_fwd/bwd, moe_gather_bwd_add, moe_swiglu_softcap_fwd/bwd; (3) optimize CE-30 (0.32s @ 12K / 1.76s @ 64K)."
+    decode-fuse-r7)
+      echo "STRUCTURAL KERNEL FUSION FOR REAL T=1 DECODE (currently 83.2 tok/s = 12.0 ms/tok; micro-tweaking single GEMVs hit a wall in R6 -> go STRUCTURAL!). Inside the captured HIP Graph, each of 48 layers runs ~14 serial kernels = ~670 pipeline-drain barriers (~2.5-3.0 ms/tok of pure bubbles!). Slash kernel count per layer: (1) fuse sconv_static_res_t1 + block_attn_res_t1 + rmsnorm_f32_to_bf16_t1 (or gemv_gated_wo_t1 + sconv_static_res_t1); (2) fuse moe_router_gemv_t1 + moe_router_topk_t1 into ONE kernel; (3) upgrade flash_attn_decode_graph_t1 from 24 blocks -> GQA=3 grouped multi-warp/Split-K; (4) fuse msg_gate_mix_t1 + rmsnorm_f32_to_bf16_t1. Target: 83.2 -> 95-110+ tok/s!"
       ;;
-    decode-r6)
-      echo "REAL CHECKPOINT MODE! Real TML-d24-varloop-research T=1 decode is now 83.19 tok/s (12.02 ms/tok, 447.6 GB/s = 46.6% of 960 GB/s). Push 83.2 -> 95-120+ tok/s! Build on ecb4be5 (2x-pipelined dense GEMVs): (1) push gemv_attn_in_t1, gemv_gated_wo_t1, gemv_lm_head_t1 closer to 700+ GB/s GDDR6 (e.g. 2-way Split-K on wo/attn_in, fused gemv_lm_head_t1 + logits_greedy_stage1 avoiding 804KB FP32 logits VRAM write+read, wider K-unroll, __builtin_amdgcn_fdot2 / v_fma_f32 dual-issue); (2) optimize flash_attn_decode_graph_t1 (currently 24 blocks -> GQA=3 grouped or multi-block inside HIP Graph) and T=1 msg_gate / block_attn_res / sconv kernels."
+    moe-train-r7)
+      echo "STRUCTURAL OPTIMIZATION FOR #1 TRAINING BOTTLENECK (48x MoE-128 Chunk-16 = 3.46-3.53s = 50.7% of 12K train! AND 15.5s of 64K!) + T=1 MoE DECODE! (1) Vectorize moe_scatter_add_bwd_kernel (currently scalar 1-elem/iter!) with u32x4 8x-BF16 loads/stores, fuse moe_chunk_build_map (3 launches -> 1 single-block/multi-block kernel), and optimize moe_gather_bwd_add / moe_scatter_add_fwd; (2) test HIPBLAS_COMPUTE_32F_FAST_16BF or expanded autotune (e.g. checking if any MoE backward GEMMs are skipped) in src/rocm/hipblaslt.zig (MUST pass all 7/7 FP64 guards!); (3) fuse gate+up 2-row/warp sharing s_x/o_scale with LDS E2M1 LUT in moe_decode_w13_swiglu_t1 (keeping exact OCP [1,32] MXFP8 scales!)."
       ;;
-    fa2-r6)
-      echo "REAL CHECKPOINT MODE! FlashAttention-2 is 23.9% of 12K (40x SWA: 0.96s + 8x Global: 0.71s) and 37.3% of 64K (global_bwd = 1740ms vs global_fwd = 484ms = 3.6x slower!). Build on afdabd8: push flash_attn_bwd (bwd_dkdv & bwd_dq) and flash_attn_fwd further (fast exp2f softmax recompute, register/LDS pipelining, occupancy tuning), optimize kernels/loop_res.hip (BlockAttnRes & MessageGate), and push dk_64k_48pass_ms below 3.00ms!"
+    fa2-bwd-r7)
+      echo "Build on Round 6's confirmed 1cf440a win (-78ms/layer = -4.5% on 64K global_bwd, 47.75s -> 47.20s!). Global FA2 bwd (1662ms @ 64K) is still 3.25x slower than fwd (512ms), and SWA+Global FA2 is 23.7% of 12K. Attack kernels/flash_attn_inkling.hip (WITHOUT regressing SWA like unioned-LDS did!): (1) fast exp2f (LOG2E * score) softmax recomputation in bwd_dkdv & bwd_dq; (2) register-cached LSE/D and instruction-level pipelining in bwd_dkdv & bwd_dq; (3) optimize block_attn_res_fwd/bwd in kernels/loop_res.hip."
       ;;
   esac
 }
