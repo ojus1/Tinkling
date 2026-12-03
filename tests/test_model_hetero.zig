@@ -540,4 +540,78 @@ test "8. 3-tier multi-turn PrefixKvCache (Tier-0 VRAM, Tier-1 DDR4, Tier-2 SSD) 
     });
 }
 
+test "9. 128K Tiled forwardBackwardLongSeq exact loss + logprobs + SoftPrompt gradient parity (P=3 VarLoop, D_h=128)" {
+    const alloc = std.testing.allocator;
+    var cfg = model.ModelConfig.syntheticMicro();
+    cfg.loop_config.is_varloop = true;
+    cfg.head_dim = 128;
+    cfg.swa_head_dim = 128;
+    cfg.num_attention_heads = 6;
+    cfg.num_key_value_heads = 2;
+    cfg.swa_num_attention_heads = 6;
+    cfg.swa_num_key_value_heads = 2;
+    cfg.d_rel = 16;
+    cfg.rel_extent = 128;
+    cfg.sliding_window_size = 256;
+
+    const eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    const K_sp: u32 = 8;
+    const T_tok: usize = 504; // T_total = 512 -> 2 chunks of 256!
+    const tokens = try alloc.alloc(u32, T_tok);
+    defer alloc.free(tokens);
+    const targets = try alloc.alloc(i32, T_tok);
+    defer alloc.free(targets);
+    for (0..T_tok) |i| {
+        tokens[i] = @intCast((i * 37 + 13) % cfg.unpadded_vocab_size);
+        targets[i] = @intCast((i * 53 + 7) % cfg.unpadded_vocab_size);
+    }
+
+    var sp_ref = try model.SoftPromptState.init(alloc, &eng.hip_ctx, "sp_ref", .{ .num_tokens = K_sp, .pinned_prefix_swa = false }, cfg.hidden_size);
+    defer sp_ref.deinit();
+    var sp_long = try sp_ref.clone("sp_long", eng.compute_stream);
+    defer sp_long.deinit();
+
+    // 1. Standard full-sequence P=3 forward+backward reference
+    var ref = try eng.forwardBackwardEx(tokens, targets, null, .cross_entropy, null, &sp_ref, 3, false);
+    defer ref.deinit();
+
+    // 2. Tiled 128K forwardBackwardLongSeq with T_chunk = 256 (crosses chunk boundaries for SConv, SWA-256, Global, and P=3!)
+    var long = try eng.forwardBackwardLongSeq(tokens, targets, null, .cross_entropy, null, &sp_long, 3, false, 256);
+    defer long.deinit();
+
+    const loss_diff = @abs(ref.loss - long.loss);
+    var max_lp_diff: f32 = 0.0;
+    for (ref.logprobs, long.logprobs) |a, b| {
+        const d = @abs(a - b);
+        if (d > max_lp_diff) max_lp_diff = d;
+    }
+
+    const g_ref = try alloc.alloc(f32, sp_ref.numElements());
+    defer alloc.free(g_ref);
+    const g_long = try alloc.alloc(f32, sp_long.numElements());
+    defer alloc.free(g_long);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(g_ref), sp_ref.grad_f32);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(g_long), sp_long.grad_f32);
+
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    var max_g_diff: f32 = 0.0;
+    for (g_ref, g_long) |a, b| {
+        const d = @abs(a - b);
+        if (d > max_g_diff) max_g_diff = d;
+        diff_sq += @as(f64, a - b) * @as(f64, a - b);
+        ref_sq += @as(f64, a) * @as(f64, a);
+    }
+    const grad_rel_l2: f64 = @sqrt(diff_sq) / (@sqrt(ref_sq) + 1e-12);
+
+    std.debug.print("[test-model] 128K LongSeq P=3 Parity: loss_diff={e:.3} max_lp_diff={e:.3} grad_rel_l2={e:.3} max_g_diff={e:.3} gnorm_ref={d:.4} gnorm_long={d:.4}\n", .{
+        loss_diff, max_lp_diff, grad_rel_l2, max_g_diff, ref.grad_norm, long.grad_norm,
+    });
+    try std.testing.expect(loss_diff < 5e-3);
+    try std.testing.expect(max_lp_diff < 5e-2);
+    try std.testing.expect(grad_rel_l2 < 1e-2);
+}
+
 

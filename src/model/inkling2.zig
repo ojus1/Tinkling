@@ -11,6 +11,7 @@ const kv_cache_mod = @import("kv_cache.zig");
 const prefix_cache_mod = @import("prefix_kv_cache.zig");
 const dspark_mod = @import("dspark.zig");
 const grammar_mod = @import("grammar.zig");
+const long_seq_train = @import("long_seq_train.zig");
 
 pub const ModelConfig = config.ModelConfig;
 pub const SoftPromptConfig = config.SoftPromptConfig;
@@ -335,7 +336,7 @@ const HelperKernels = struct {
         return @intCast((n + 255) / 256);
     }
 
-    fn addF32Inplace(self: *const HelperKernels, a: ?*anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
+    pub fn addF32Inplace(self: *const HelperKernels, a: ?*anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
         if (n == 0) return;
         var p_a = a;
         var p_b = b;
@@ -353,7 +354,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_add_bf16_to_f32, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn addF32AndBf16ToF32(self: *const HelperKernels, out: ?*anyopaque, a: ?*const anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
+    pub fn addF32AndBf16ToF32(self: *const HelperKernels, out: ?*anyopaque, a: ?*const anyopaque, b: ?*const anyopaque, n: u64, stream: rocm.hip.hipStream_t) !void {
         if (n == 0) return;
         var p_o = out;
         var p_a = a;
@@ -372,7 +373,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_add_bf16_inplace, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn packBlockStates(self: *const HelperKernels, src_blocks: ?*const anyopaque, new_vec: ?*const anyopaque, dst_blocks: ?*anyopaque, T: u32, old_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+    pub fn packBlockStates(self: *const HelperKernels, src_blocks: ?*const anyopaque, new_vec: ?*const anyopaque, dst_blocks: ?*anyopaque, T: u32, old_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
         const total = @as(u64, T) * (old_n + 1) * D;
         if (total == 0) return;
         var p_s = src_blocks;
@@ -385,7 +386,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_pack_block_states, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn sliceBlockStates(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, src_n: u32, start_b: u32, slice_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+    pub fn sliceBlockStates(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, src_n: u32, start_b: u32, slice_n: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
         const total = @as(u64, T) * slice_n * D;
         if (total == 0) return;
         var p_s = src;
@@ -413,7 +414,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_add_block_slice_grad, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn extractQSlice(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, Q: u32, q_idx: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+    pub fn extractQSlice(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, Q: u32, q_idx: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
         const total = @as(u64, T) * D;
         if (total == 0) return;
         var p_s = src;
@@ -426,7 +427,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_extract_q_slice, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn insertQSlice(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, Q: u32, q_idx: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
+    pub fn insertQSlice(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, Q: u32, q_idx: u32, D: u32, stream: rocm.hip.hipStream_t) !void {
         const total = @as(u64, T) * D;
         if (total == 0) return;
         var p_s = src;
@@ -439,7 +440,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_insert_q_slice, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn transposeTHtoHT(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, H: u32, stream: rocm.hip.hipStream_t) !void {
+    pub fn transposeTHtoHT(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, H: u32, stream: rocm.hip.hipStream_t) !void {
         const total = @as(u64, T) * H;
         if (total == 0) return;
         var p_s = src;
@@ -450,7 +451,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_transpose_th_to_ht, .{ grid1d(total), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn transposeHTtoTHBf16(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, H: u32, stream: rocm.hip.hipStream_t) !void {
+    pub fn transposeHTtoTHBf16(self: *const HelperKernels, src: ?*const anyopaque, dst: ?*anyopaque, T: u32, H: u32, stream: rocm.hip.hipStream_t) !void {
         const total = @as(u64, T) * H;
         if (total == 0) return;
         var p_s = src;
@@ -472,7 +473,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_loopcd_extrapolate_f32, .{ grid1d(n), 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn spliceSoftPromptBf16(self: *const HelperKernels, sp_f32: ?*const anyopaque, hidden_bf16: ?*anyopaque, k_elems: u64, stream: rocm.hip.hipStream_t) !void {
+    pub fn spliceSoftPromptBf16(self: *const HelperKernels, sp_f32: ?*const anyopaque, hidden_bf16: ?*anyopaque, k_elems: u64, stream: rocm.hip.hipStream_t) !void {
         if (k_elems == 0) return;
         var p_s = sp_f32;
         var p_h = hidden_bf16;
@@ -2337,7 +2338,7 @@ const HelperKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_moe_small_batch_bwd_w13_scatter, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    fn flashAttnPrefillKvCache(
+    pub fn flashAttnPrefillKvCache(
         self: *const HelperKernels,
         q: ?*const anyopaque,
         k_cache: ?*const anyopaque,
@@ -3503,7 +3504,7 @@ pub const Inkling2Engine = struct {
         return &self.cached_tier_cache.?;
     }
 
-    fn ensurePinnedEmbedBuffer(self: *Inkling2Engine, needed_bytes: usize) ![]u16 {
+    pub fn ensurePinnedEmbedBuffer(self: *Inkling2Engine, needed_bytes: usize) ![]u16 {
         const req = @max(needed_bytes, 4096);
         if (self.pinned_embed_cap_bytes < req or self.pinned_embed_host == null) {
             if (self.pinned_embed_host) |old| self.hip_ctx.hostFree(old) catch {};
@@ -4199,7 +4200,7 @@ pub const Inkling2Engine = struct {
         const conv_slot = if (kv_cache) |kvc| kvc.convSlot(layer_idx, pass_idx) else null;
         const use_t1_prep = use_t1_gemv and K_conv <= 8 and D_h <= 128 and d_rel <= 128;
         const use_tb_prep = use_tb_gemv and K_conv <= 8 and D_h <= 128 and d_rel <= 128;
-        const direct_kv_write = (use_t1_prep or use_tb_prep) and (kv_cache != null) and (pos_offset > 0) and !readonly_cache;
+        const direct_kv_write = (use_t1_prep or use_tb_prep) and (kv_cache != null) and (pos_offset > 0) and !readonly_cache and (lw.is_local or !kv_cache.?.host_offload_global);
 
         if (use_t1_prep) {
             var k_dst: ?*anyopaque = k_clipped;
@@ -4392,14 +4393,21 @@ pub const Inkling2Engine = struct {
             if (T == 1 and pos_offset > 0) {
                 const slot = kvc.kvSlot(layer_idx, pass_idx);
                 if (!readonly_cache) {
-                    if (!direct_kv_write) {
+                    const use_staged_global = !lw.is_local and kvc.host_offload_global;
+                    const staged = if (use_staged_global)
+                        try kvc.acquireGlobalSlot(layer_idx, pass_idx, pos_offset, self.compute_stream)
+                    else
+                        HybridKvCache.StagedGlobalSlot{ .k_gpu = slot.k_gpu.?, .v_gpu = slot.v_gpu.?, .buf_idx = 0, .is_staged = false };
+                    if (use_staged_global) {
+                        try kvc.writeGlobalStagedRange(staged, layer_idx, pass_idx, pos_offset, 1, k_clipped, v_normed, false, self.compute_stream);
+                    } else if (!direct_kv_write) {
                         try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, 1, k_clipped, v_normed, false, self.compute_stream);
                     }
                     if (graph_pos_gpu) |gp| {
                         try self.helpers.flashAttnDecodeGraphT1(
                             q_clipped,
-                            slot.k_gpu,
-                            slot.v_gpu,
+                            staged.k_gpu,
+                            staged.v_gpu,
                             rel_clipped,
                             lw.rel_proj,
                             sink_ht,
@@ -4420,8 +4428,8 @@ pub const Inkling2Engine = struct {
                         const total_kv = @min(pos_offset + 1, slot.capacity);
                         try self.attn.flashAttnDecode(.{
                             .q = q_clipped,
-                            .k_cache = slot.k_gpu.?,
-                            .v_cache = slot.v_gpu.?,
+                            .k_cache = staged.k_gpu,
+                            .v_cache = staged.v_gpu,
                             .rel_states = rel_clipped,
                             .rel_proj = lw.rel_proj,
                             .sink = sink_ht,
@@ -4437,6 +4445,9 @@ pub const Inkling2Engine = struct {
                             .sliding_window = swa_win,
                             .pinned_prefix_len = pin_len,
                         }, self.compute_stream);
+                    }
+                    if (use_staged_global) {
+                        try kvc.releaseGlobalSlotAndPrefetchNext(staged, pos_offset, self.compute_stream);
                     }
                 } else {
                     // Read-only amateur coda pass (LoopCD-Logits): copy past [0..pos_offset) + current amateur K/V into temp buffer
@@ -4473,34 +4484,143 @@ pub const Inkling2Engine = struct {
                 }
             } else {
                 // Prefill / speculative verify path (full `pos_offset == 0` OR incremental cached-KV `pos_offset > 0`)
-                if (!direct_kv_write) {
+                const slot = kvc.kvSlot(layer_idx, pass_idx);
+                const swa_chunk_needs_halo = lw.is_local and (pos_offset > 0) and (T > 1) and !direct_kv_write and (graph_pos_gpu == null) and (pos_offset + T > slot.capacity);
+                const use_staged_global = !lw.is_local and (pos_offset > 0) and kvc.host_offload_global;
+                if (!direct_kv_write and !swa_chunk_needs_halo and !use_staged_global) {
                     try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
                 }
                 if (pos_offset > 0) {
-                    const slot = kvc.kvSlot(layer_idx, pass_idx);
-                    try self.helpers.flashAttnPrefillKvCache(
-                        q_clipped,
-                        slot.k_gpu,
-                        slot.v_gpu,
-                        rel_clipped,
-                        lw.rel_proj,
-                        sink_for_attn,
-                        attn_out,
-                        T,
-                        pos_offset,
-                        slot.capacity,
-                        H_q,
-                        H_kv,
-                        D_h,
-                        rel_ext,
-                        d_rel,
-                        swa_win,
-                        pin_len,
-                        1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
-                        graph_pos_gpu,
-                        sink_is_th,
-                        self.compute_stream,
-                    );
+                    if (swa_chunk_needs_halo) {
+                        // Assemble contiguous `[pin_copy .. pin_copy+halo_len .. pin_copy+halo_len+T]`
+                        // BEFORE writing the new chunk into the SWA ring buffer (avoids overwriting
+                        // earlier chunk keys before the new chunk's first tokens attend to them!).
+                        const tok_bytes = @as(usize, H_kv) * D_h * @sizeOf(u16);
+                        const pin_est = @min(pin_len, @min(slot.capacity, pos_offset));
+                        const max_halo_est = if (swa_win > 1) @min(swa_win - 1, slot.capacity - pin_est) else 0;
+                        const halo_est = @min(pos_offset - pin_est, max_halo_est);
+                        const total_tmp: u32 = pin_est + halo_est + T;
+                        const tmp_k = try self.arena.alloc(@as(usize, total_tmp) * tok_bytes);
+                        const tmp_v = try self.arena.alloc(@as(usize, total_tmp) * tok_bytes);
+                        const halo_info = try kvc.readSwaHaloToContiguous(layer_idx, pass_idx, pos_offset, swa_win, tmp_k, tmp_v, self.compute_stream);
+                        const past_len: u32 = halo_info.pin_copy + halo_info.halo_len;
+                        const new_bytes = @as(usize, T) * tok_bytes;
+                        try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(tmp_k, @as(usize, past_len) * tok_bytes), k_clipped, new_bytes, .DeviceToDevice, self.compute_stream);
+                        try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(tmp_v, @as(usize, past_len) * tok_bytes), v_normed, new_bytes, .DeviceToDevice, self.compute_stream);
+
+                        if (halo_info.pin_copy == 0 and T >= 64 and D_h == 128 and d_rel <= 16) {
+                            try self.attn.flashAttnFwdSwaKvChunk(
+                                q_clipped,
+                                tmp_k,
+                                tmp_v,
+                                rel_clipped,
+                                lw.rel_proj,
+                                sink_for_attn,
+                                attn_out,
+                                null,
+                                T,
+                                past_len + T,
+                                past_len,
+                                H_q,
+                                H_kv,
+                                rel_ext,
+                                swa_win,
+                                1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                                sink_is_th,
+                                self.compute_stream,
+                            );
+                        } else {
+                            try self.helpers.flashAttnPrefillKvCache(
+                                q_clipped,
+                                tmp_k,
+                                tmp_v,
+                                rel_clipped,
+                                lw.rel_proj,
+                                sink_for_attn,
+                                attn_out,
+                                T,
+                                past_len,
+                                past_len + T,
+                                H_q,
+                                H_kv,
+                                D_h,
+                                rel_ext,
+                                d_rel,
+                                swa_win,
+                                halo_info.pin_copy,
+                                1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                                null,
+                                sink_is_th,
+                                self.compute_stream,
+                            );
+                        }
+                        try kvc.writeKvRange(layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
+                    } else if (!lw.is_local and graph_pos_gpu == null and T >= 64 and D_h == 128 and d_rel <= 16) {
+                        const staged = if (use_staged_global)
+                            try kvc.acquireGlobalSlot(layer_idx, pass_idx, pos_offset, self.compute_stream)
+                        else
+                            HybridKvCache.StagedGlobalSlot{ .k_gpu = slot.k_gpu.?, .v_gpu = slot.v_gpu.?, .buf_idx = 0, .is_staged = false };
+                        if (use_staged_global) {
+                            try kvc.writeGlobalStagedRange(staged, layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
+                        }
+                        const t_kv: u32 = @min(pos_offset + T, slot.capacity);
+                        try self.attn.flashAttnFwdGlobalKvChunk(
+                            q_clipped,
+                            staged.k_gpu,
+                            staged.v_gpu,
+                            rel_clipped,
+                            lw.rel_proj,
+                            sink_for_attn,
+                            attn_out,
+                            null,
+                            T,
+                            t_kv,
+                            pos_offset,
+                            H_q,
+                            H_kv,
+                            rel_ext,
+                            1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                            sink_is_th,
+                            self.compute_stream,
+                        );
+                        if (use_staged_global) {
+                            try kvc.releaseGlobalSlotAndPrefetchNext(staged, pos_offset, self.compute_stream);
+                        }
+                    } else {
+                        const staged = if (use_staged_global)
+                            try kvc.acquireGlobalSlot(layer_idx, pass_idx, pos_offset, self.compute_stream)
+                        else
+                            HybridKvCache.StagedGlobalSlot{ .k_gpu = slot.k_gpu.?, .v_gpu = slot.v_gpu.?, .buf_idx = 0, .is_staged = false };
+                        if (use_staged_global) {
+                            try kvc.writeGlobalStagedRange(staged, layer_idx, pass_idx, pos_offset, T, k_clipped, v_normed, readonly_cache, self.compute_stream);
+                        }
+                        try self.helpers.flashAttnPrefillKvCache(
+                            q_clipped,
+                            staged.k_gpu,
+                            staged.v_gpu,
+                            rel_clipped,
+                            lw.rel_proj,
+                            sink_for_attn,
+                            attn_out,
+                            T,
+                            pos_offset,
+                            slot.capacity,
+                            H_q,
+                            H_kv,
+                            D_h,
+                            rel_ext,
+                            d_rel,
+                            swa_win,
+                            pin_len,
+                            1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
+                            graph_pos_gpu,
+                            sink_is_th,
+                            self.compute_stream,
+                        );
+                        if (use_staged_global) {
+                            try kvc.releaseGlobalSlotAndPrefetchNext(staged, pos_offset, self.compute_stream);
+                        }
+                    }
                 } else {
                     try self.attn.flashAttnFwd(.{
                         .q = q_clipped,
@@ -4782,7 +4902,7 @@ pub const Inkling2Engine = struct {
         }
     }
 
-    fn runSparseMoeForward(
+    pub fn runSparseMoeForward(
         self: *Inkling2Engine,
         lw: *const LayerWeights,
         x_bf16: ?*const anyopaque,
@@ -5638,7 +5758,7 @@ pub const Inkling2Engine = struct {
         try self.hip_ctx.memcpyAsync(d_hidden_in_f32, d_hidden_in_accum, td_f32, .DeviceToDevice, self.compute_stream);
     }
 
-    fn runSparseMoeBackward(
+    pub fn runSparseMoeBackward(
         self: *Inkling2Engine,
         lw: *const LayerWeights,
         x_bf16: ?*const anyopaque,
@@ -5961,6 +6081,21 @@ pub const Inkling2Engine = struct {
     /// Full Inkling-2-Mini / Varloop Forward + Backward pass with 3-tier async activation checkpointing
     /// (`rocm.TierCache`), chunked Softcap-30 LM head (CE or Tinker RL losses), and exact `dP [K, D]`
     /// gradient accumulation into `soft_prompt.grad_f32`!
+    pub fn forwardBackwardLongSeq(
+        self: *Inkling2Engine,
+        tokens: []const u32,
+        targets: []const i32,
+        weights_opt: ?[]const f32,
+        loss_type: LossFnType,
+        rl_inputs: ?RlLossInputs,
+        soft_prompt: ?*SoftPromptState,
+        active_passes_opt: ?u32,
+        skip_backward: bool,
+        chunk_size_override: ?u32,
+    ) !ForwardBackwardResult {
+        return long_seq_train.forwardBackwardLongSeq(self, tokens, targets, weights_opt, loss_type, rl_inputs, soft_prompt, active_passes_opt, skip_backward, chunk_size_override);
+    }
+
     pub fn forwardBackward(
         self: *Inkling2Engine,
         tokens: []const u32,
@@ -5993,6 +6128,9 @@ pub const Inkling2Engine = struct {
         const pinned_prefix_len: u32 = if (soft_prompt) |sp| sp.pinnedPrefixLen() else 0;
         const T_tok: u32 = @intCast(tokens.len);
         const T_total: u32 = K_sp + T_tok;
+        if (T_total > 12288) {
+            return self.forwardBackwardLongSeq(tokens, targets, weights_opt, loss_type, rl_inputs, soft_prompt, active_passes_opt, skip_backward, null);
+        }
         const core_start = self.cfg.loop_config.core_start;
         const core_end = self.cfg.loop_config.core_end;
         const core_len = self.cfg.loop_config.coreLayerCount();
@@ -6731,13 +6869,14 @@ pub const Inkling2Engine = struct {
         try self.cfg.validateLoopOverride(params.num_passes, params.loop_share_cache, params.loopcd, false);
 
         const passes = self.cfg.loop_config.clampPasses(params.num_passes);
-        const share_kv = params.loop_share_cache orelse self.cfg.loop_config.loop_share_cache;
         const K_sp: u32 = if (soft_prompt) |sp| sp.num_tokens else 0;
         const pin_len: u32 = if (soft_prompt) |sp| sp.pinnedPrefixLen() else 0;
         const max_seq: u32 = K_sp + @as(u32, @intCast(prompt_tokens.len)) + params.max_tokens + 4;
+        const share_kv = params.loop_share_cache orelse self.cfg.loop_config.loop_share_cache;
 
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| {
+            self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
             self.invalidateDecodeGraph();
             kvc.deinit();
         };
@@ -6761,6 +6900,16 @@ pub const Inkling2Engine = struct {
             }
             break :blk &self.cached_kv.?;
         } else blk: {
+            if (max_seq > 32768) {
+                if (self.cached_kv) |*old| {
+                    try self.hip_ctx.streamSynchronize(self.compute_stream);
+                    self.invalidateDecodeGraph();
+                    self.prefix_cache.invalidateTier0();
+                    if (self.dspark) |ds| ds.invalidateSync();
+                    old.deinit();
+                    self.cached_kv = null;
+                }
+            }
             owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
             break :blk &owned_kv.?;
         };
@@ -6836,40 +6985,95 @@ pub const Inkling2Engine = struct {
         if (prefill_len > prompt_cache_hit) {
             const step_seed0: u64 = if (inv_temp_bits != 0) splitmix64Host(params.seed) else 0;
             const suffix_tokens = prompt_tokens[prompt_cache_hit..];
-            var prefill_hooks: SpecVerifyHooks = undefined;
-            if (dspark_eligible) {
-                const ds = self.dspark.?;
-                prefill_hooks = .{
-                    .dspark = ds,
-                    .taps_gpu = try ds.ensureTapsBuffer(@intCast(suffix_tokens.len)),
-                    .record_sconv_trace = false,
-                    .verify_picks_out = null,
-                };
-                self.active_spec_hooks = &prefill_hooks;
-            }
-            defer self.active_spec_hooks = null;
+            const prefill_chunk_max: usize = 1024;
 
-            loopcd_applied = try self.runInferenceStep(
-                suffix_tokens,
-                if (prompt_cache_hit == 0) soft_prompt else null,
-                prompt_cache_hit,
-                passes,
-                pin_len,
-                params.loopcd,
-                kv_cache,
-                logits_expert,
-                logits_amateur,
-                if (step_use_gpu) &gpu_pick else null,
-                .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed0 },
-                null,
-            );
-            self.active_spec_hooks = null;
-            kv_cache.seq_len = prefill_len;
+            if (suffix_tokens.len > prefill_chunk_max) {
+                // Chunked long-context prefill (supports 32K / 64K / 128K prompts inside existing 1.5 GiB arena!)
+                const sp_prefix_offset: u32 = if (prompt_cache_hit == 0) K_sp else 0;
+                var c_off: usize = 0;
+                while (c_off < suffix_tokens.len) {
+                    const is_first = (c_off == 0);
+                    const max_toks = if (is_first and sp_prefix_offset < prefill_chunk_max) prefill_chunk_max - sp_prefix_offset else prefill_chunk_max;
+                    const c_len = @min(max_toks, suffix_tokens.len - c_off);
+                    const c_end = c_off + c_len;
+                    const is_last = (c_end == suffix_tokens.len);
+                    const chunk_pos_off: u32 = prompt_cache_hit + (if (is_first) 0 else sp_prefix_offset) + @as(u32, @intCast(c_off));
 
-            if (dspark_eligible) {
-                const ds = self.dspark.?;
-                try ds.commitTargetTaps(prefill_hooks.taps_gpu, prompt_cache_hit, @intCast(suffix_tokens.len), &self.blas, self.compute_stream);
-                try ds.recordSyncedTokens(prompt_cache_hit, suffix_tokens);
+                    var prefill_hooks: SpecVerifyHooks = undefined;
+                    if (dspark_eligible) {
+                        const ds = self.dspark.?;
+                        prefill_hooks = .{
+                            .dspark = ds,
+                            .taps_gpu = try ds.ensureTapsBuffer(@intCast(c_len)),
+                            .record_sconv_trace = false,
+                            .verify_picks_out = null,
+                        };
+                        self.active_spec_hooks = &prefill_hooks;
+                    }
+                    defer self.active_spec_hooks = null;
+
+                    const chunk_loopcd = try self.runInferenceStep(
+                        suffix_tokens[c_off..c_end],
+                        if (is_first and prompt_cache_hit == 0) soft_prompt else null,
+                        chunk_pos_off,
+                        passes,
+                        pin_len,
+                        params.loopcd,
+                        kv_cache,
+                        if (is_last) logits_expert else &.{},
+                        if (is_last) logits_amateur else &.{},
+                        if (is_last and step_use_gpu) &gpu_pick else null,
+                        .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed0 },
+                        null,
+                    );
+                    if (is_last) loopcd_applied = chunk_loopcd;
+                    self.active_spec_hooks = null;
+                    kv_cache.seq_len = chunk_pos_off + @as(u32, @intCast(c_len)) + (if (is_first) sp_prefix_offset else 0);
+
+                    if (dspark_eligible) {
+                        const ds = self.dspark.?;
+                        try ds.commitTargetTaps(prefill_hooks.taps_gpu, chunk_pos_off, @intCast(c_len), &self.blas, self.compute_stream);
+                        try ds.recordSyncedTokens(chunk_pos_off, suffix_tokens[c_off..c_end]);
+                    }
+                    c_off = c_end;
+                }
+                kv_cache.seq_len = prefill_len;
+            } else {
+                var prefill_hooks: SpecVerifyHooks = undefined;
+                if (dspark_eligible) {
+                    const ds = self.dspark.?;
+                    prefill_hooks = .{
+                        .dspark = ds,
+                        .taps_gpu = try ds.ensureTapsBuffer(@intCast(suffix_tokens.len)),
+                        .record_sconv_trace = false,
+                        .verify_picks_out = null,
+                    };
+                    self.active_spec_hooks = &prefill_hooks;
+                }
+                defer self.active_spec_hooks = null;
+
+                loopcd_applied = try self.runInferenceStep(
+                    suffix_tokens,
+                    if (prompt_cache_hit == 0) soft_prompt else null,
+                    prompt_cache_hit,
+                    passes,
+                    pin_len,
+                    params.loopcd,
+                    kv_cache,
+                    logits_expert,
+                    logits_amateur,
+                    if (step_use_gpu) &gpu_pick else null,
+                    .{ .inv_temp_bits = inv_temp_bits, .step_seed = step_seed0 },
+                    null,
+                );
+                self.active_spec_hooks = null;
+                kv_cache.seq_len = prefill_len;
+
+                if (dspark_eligible) {
+                    const ds = self.dspark.?;
+                    try ds.commitTargetTaps(prefill_hooks.taps_gpu, prompt_cache_hit, @intCast(suffix_tokens.len), &self.blas, self.compute_stream);
+                    try ds.recordSyncedTokens(prompt_cache_hit, suffix_tokens);
+                }
             }
 
             // Snapshot exact prompt boundary into Tier-1 DDR4 so multi-turn agentic loops hit even if
@@ -7246,6 +7450,7 @@ pub const Inkling2Engine = struct {
         // 2. Decode in lockstep batches (`B <= 4`) reading weights ONCE per step inside a captured HIP Graph!
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| {
+            self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
             self.invalidateDecodeGraph();
             kvc.deinit();
         };
@@ -7267,6 +7472,16 @@ pub const Inkling2Engine = struct {
             }
             break :blk &self.cached_kv.?;
         } else blk: {
+            if (max_seq > 32768) {
+                if (self.cached_kv) |*old| {
+                    try self.hip_ctx.streamSynchronize(self.compute_stream);
+                    self.invalidateDecodeGraph();
+                    self.prefix_cache.invalidateTier0();
+                    if (self.dspark) |ds| ds.invalidateSync();
+                    old.deinit();
+                    self.cached_kv = null;
+                }
+            }
             owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
             break :blk &owned_kv.?;
         };
@@ -7521,7 +7736,7 @@ pub const Inkling2Engine = struct {
         const hq_max: u32 = @max(self.cfg.numHeads(0), self.cfg.numHeads(self.cfg.num_hidden_layers - 1));
         const dh_max: u32 = @max(self.cfg.headDim(0), self.cfg.headDim(self.cfg.num_hidden_layers - 1));
         const within_swa_linear = (self.cfg.sliding_window_size == 0) or (pos_offset + 1 <= self.cfg.sliding_window_size);
-        const can_use_graph = (T == 1) and (pos_offset > 0) and within_swa_linear and
+        const can_use_graph = (T == 1) and (pos_offset > 0) and within_swa_linear and !kv_cache.host_offload_global and
             (pos_offset + 1 <= kv_cache.max_seq_len) and (soft_prompt == null) and
             !use_loopcd and (greedy_pick_out != null) and (save_logits_gpu == null) and
             (self.active_spec_hooks == null) and
@@ -7532,7 +7747,7 @@ pub const Inkling2Engine = struct {
             (self.cfg.d_rel <= 128) and (V > 0) and
             (D % 16 == 0) and (self.cfg.intermediate_size % 16 == 0);
 
-        const can_use_verify_graph = !can_use_graph and (T >= 2 and T <= 8) and (pos_offset > 0) and
+        const can_use_verify_graph = !can_use_graph and (T >= 2 and T <= 8) and (pos_offset > 0) and !kv_cache.host_offload_global and
             (pos_offset + T <= kv_cache.max_seq_len) and (soft_prompt == null) and
             !use_loopcd and (greedy_pick_out == null) and (save_logits_gpu == null) and
             (self.active_spec_hooks != null) and
@@ -7674,7 +7889,8 @@ pub const Inkling2Engine = struct {
         var alt_blocks = try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32));
         var cur_n_blocks: u32 = 0;
 
-        // 1. Prelude
+        // 1. Prelude (kick off async H2D prefetch for first global layer if 128K+ host-offloaded!)
+        try kv_cache.beginStepPrefetch(pos_offset, self.compute_stream);
         var l: u32 = 0;
         while (l < core_start) : (l += 1) {
             try self.runLayerForward(l, 0, T, pos_offset, pinned_prefix_len, cur_h, cur_blocks, cur_n_blocks, null, null, next_h, kv_cache, false, graph_pos_gpu, null);
@@ -7714,6 +7930,10 @@ pub const Inkling2Engine = struct {
 
         const msg_buf = try self.arena.alloc(@as(usize, T) * 4 * D * @sizeOf(f32));
         const attn_res_dual_buf = if (T <= 8 and D <= 4096) try self.arena.alloc(@as(usize, T) * 3 * D * @sizeOf(f32)) else null;
+        const prev_loop_slice_reusable: ?*anyopaque = if (passes > 1 and T > 1)
+            try self.arena.alloc(@as(usize, T) * max_blocks * D * @sizeOf(f32))
+        else
+            null;
 
         var pass_idx: u32 = 0;
         while (pass_idx < passes) : (pass_idx += 1) {
@@ -7726,7 +7946,7 @@ pub const Inkling2Engine = struct {
                     if (T == 1) {
                         prev_loop_slice = rocm.hip.ptrAdd(prev_blocks, @as(usize, start_b) * D * @sizeOf(f32));
                     } else {
-                        prev_loop_slice = try self.arena.alloc(@as(usize, T) * prev_loop_slice_n * D * @sizeOf(f32));
+                        prev_loop_slice = prev_loop_slice_reusable.?;
                         try self.helpers.sliceBlockStates(prev_blocks, prev_loop_slice, T, prev_n_blocks, start_b, prev_loop_slice_n, D, self.compute_stream);
                     }
                 }
@@ -7936,6 +8156,10 @@ pub const Inkling2Engine = struct {
             if (greedy_pick_out) |gp| gp.* = .{ .token = 0, .logprob = 0.0 };
             return;
         }
+        // Intermediate chunked-prefill chunks only populate KV/SConv caches (no LM head needed!)
+        if (last_logits_out.len == 0 and greedy_pick_out == null and save_logits_gpu == null and self.active_spec_hooks == null) {
+            return;
+        }
 
         // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
         const cap = self.cfg.final_logit_softcapping;
@@ -7966,6 +8190,10 @@ pub const Inkling2Engine = struct {
             }
             // DSpark Tap #3 (visit 48 = post final BlockAttnRes + final RMSNorm!)
             try sh.dspark.captureTapBf16(final_norm_all_bf16, sh.taps_gpu, T, 3, self.compute_stream);
+            if (sh.verify_picks_out == null and last_logits_out.len == 0 and greedy_pick_out == null and save_logits_gpu == null) {
+                // Intermediate chunked-prefill chunk with DSpark enabled: Tap #3 captured, skip LM head!
+                return;
+            }
             if (sh.verify_picks_out) |vp| {
                 if (T <= 8 and D <= 4096 and graph_pos_gpu != null and graph_out_pair_gpu != null) {
                     // Fused 384-WG Wave32 v_dot2 LM head + online softcap + exact FP64-LSE greedy (0 [T,V] logits traffic!)

@@ -3886,6 +3886,82 @@ __device__ __forceinline__ void unpack_bf16x8_g(u32x4 v, float out[8]) {
     out[7] = bf16_hi_to_f32(v[3]);
 }
 
+__device__ __forceinline__ void compute_decode_ranges_g3(
+    u32 kv_len,
+    u32 q_pos,
+    u32 sliding_window,
+    u32 pinned_prefix_len,
+    u32 r_start[3],
+    u32 r_end[3],
+    u32 r_dist_base[3]
+) {
+    r_start[0] = 0u; r_end[0] = 0u; r_dist_base[0] = q_pos;
+    r_start[1] = 0u; r_end[1] = 0u; r_dist_base[1] = q_pos;
+    r_start[2] = 0u; r_end[2] = 0u; r_dist_base[2] = q_pos;
+
+    if (sliding_window == 0u) {
+        u32 max_j_excl = (q_pos + 1u < kv_len) ? (q_pos + 1u) : kv_len;
+        r_start[1] = 0u;
+        r_end[1] = max_j_excl;
+        r_dist_base[1] = q_pos;
+        return;
+    }
+
+    if (q_pos < kv_len) {
+        u32 max_j_excl = q_pos + 1u;
+        u32 win_start = (q_pos >= sliding_window - 1u) ? (q_pos - (sliding_window - 1u)) : 0u;
+        u32 pin_end = (pinned_prefix_len < max_j_excl) ? pinned_prefix_len : max_j_excl;
+        if (pin_end == 0u) {
+            r_start[1] = win_start;
+            r_end[1] = max_j_excl;
+            r_dist_base[1] = q_pos;
+        } else if (pin_end >= win_start) {
+            r_start[1] = 0u;
+            r_end[1] = max_j_excl;
+            r_dist_base[1] = q_pos;
+        } else {
+            r_start[0] = 0u;
+            r_end[0] = pin_end;
+            r_dist_base[0] = q_pos;
+            r_start[1] = win_start;
+            r_end[1] = max_j_excl;
+            r_dist_base[1] = q_pos;
+        }
+        return;
+    }
+
+    // Wrapped SWA ring buffer (`q_pos >= kv_len`)
+    u32 pin = (pinned_prefix_len < kv_len) ? pinned_prefix_len : kv_len;
+    u32 ring_cap = kv_len - pin;
+    if (pin > 0u) {
+        r_start[0] = 0u;
+        r_end[0] = pin;
+        r_dist_base[0] = q_pos;
+    }
+    if (ring_cap == 0u) return;
+
+    u32 win_start = (q_pos >= sliding_window - 1u) ? (q_pos - (sliding_window - 1u)) : 0u;
+    u32 ring_oldest = (q_pos + 1u > ring_cap) ? (q_pos + 1u - ring_cap) : pin;
+    u32 win_lo = (win_start > ring_oldest) ? win_start : ring_oldest;
+    if (win_lo < pin) win_lo = pin;
+    if (win_lo > q_pos) return;
+
+    u32 q_ring = (q_pos - pin) % ring_cap;
+    u32 lo_ring = (win_lo - pin) % ring_cap;
+    if (lo_ring <= q_ring) {
+        r_start[1] = pin + lo_ring;
+        r_end[1] = pin + q_ring + 1u;
+        r_dist_base[1] = pin + q_ring;
+    } else {
+        r_start[1] = pin + lo_ring;
+        r_end[1] = kv_len;
+        r_dist_base[1] = pin + q_ring + ring_cap;
+        r_start[2] = pin;
+        r_end[2] = pin + q_ring + 1u;
+        r_dist_base[2] = pin + q_ring;
+    }
+}
+
 __device__ __forceinline__ void compute_decode_ranges_g(
     u32 kv_len,
     u32 q_pos,
@@ -3961,9 +4037,10 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_decode_graph_t1(
     const bool has_fused_rel = (rel_states != nullptr && rel_proj != nullptr && rel_extent > 0u && d_rel > 0u);
     const float scale_log2 = scale * FA_G_LOG2E;
 
-    u32 r_start[2];
-    u32 r_end[2];
-    compute_decode_ranges_g(kv_len, q_pos, sliding_window, pinned_prefix_len, r_start, r_end);
+    u32 r_start[3];
+    u32 r_end[3];
+    u32 r_dist_base[3];
+    compute_decode_ranges_g3(kv_len, q_pos, sliding_window, pinned_prefix_len, r_start, r_end, r_dist_base);
 
     const u64 h_kv_off = (u64)h_kv * kv_stride_h;
 
@@ -4002,11 +4079,12 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_decode_graph_t1(
         float m_w = FA_G_NEG_INF;
         float l_w = 0.0f;
 
-        for (u32 rng = 0u; rng < 2u; ++rng) {
+        for (u32 rng = 0u; rng < 3u; ++rng) {
             u32 ps = r_start[rng];
             u32 pe = r_end[rng];
             if (ps >= pe) continue;
-            bool rng_has_rel = has_fused_rel && ((q_pos - (pe - 1u)) < rel_extent);
+            u32 dbase = r_dist_base[rng];
+            bool rng_has_rel = has_fused_rel && ((dbase - (pe - 1u)) < rel_extent);
 
             if (!rng_has_rel) {
                 for (u32 j = ps + sub_warp; j < pe; j += 16u) {
@@ -4047,7 +4125,7 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_decode_graph_t1(
                     for (u32 c = 0u; c < 8u; ++c) dot = fmaf(q_reg[c], kf[c], dot);
                     dot = sub_warp_reduce_sum_16_g(dot);
 
-                    u32 dist = q_pos - j;
+                    u32 dist = dbase - j;
                     if (dist < rel_extent) {
                         float rp = (sub_lane < d_rel)
                             ? bf16_to_f32(rel_proj[(u64)sub_lane * rel_extent + dist])
@@ -4110,7 +4188,8 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_decode_graph_t1(
         float m_w = FA_G_NEG_INF;
         float l_w = 0.0f;
 
-        for (u32 rng = 0u; rng < 2u; ++rng) {
+        for (u32 rng = 0u; rng < 3u; ++rng) {
+            u32 dbase = r_dist_base[rng];
             for (u32 j = r_start[rng] + warp_id; j < r_end[rng]; j += 8u) {
                 u64 kv_off = (u64)j * kv_stride_t + h_kv_off;
                 float dot = 0.0f;
@@ -4123,7 +4202,7 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_decode_graph_t1(
                 }
                 dot = warp_reduce_sum(dot);
 
-                u32 dist = q_pos - j;
+                u32 dist = dbase - j;
                 if (has_fused_rel && dist < rel_extent) {
                     float rp = (lane < d_rel) ? bf16_to_f32(rel_proj[(u64)lane * rel_extent + dist]) : 0.0f;
                     dot += warp_reduce_sum(rs_val * rp);

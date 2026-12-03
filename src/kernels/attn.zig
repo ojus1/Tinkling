@@ -228,6 +228,8 @@ pub const AttnKernels = struct {
     // kernels/flash_attn_inkling.hip
     fn_fa_fwd: hip.hipFunction_t,
     fn_fa_fwd_global_d128_r16: hip.hipFunction_t,
+    fn_fa_fwd_global_kv_chunk_d128_r16: hip.hipFunction_t,
+    fn_fa_fwd_swa_kv_chunk_d128_r16: hip.hipFunction_t,
     fn_fa_fwd_swa_d128_r16: hip.hipFunction_t,
     fn_fa_fwd_smallt_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_preprocess: hip.hipFunction_t,
@@ -239,6 +241,10 @@ pub const AttnKernels = struct {
     fn_fa_bwd_dq_global_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_dq_swa_d128_r16: hip.hipFunction_t,
     fn_fa_bwd_dq_smallt_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dq_global_kv_chunk_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dq_swa_kv_chunk_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dkv_global_chunk_f32_d128_r16: hip.hipFunction_t,
+    fn_fa_bwd_dkv_swa_chunk_f32_d128_r16: hip.hipFunction_t,
     fn_fa_decode: hip.hipFunction_t,
     fn_fa_decode_splitk_gqa3_d128: hip.hipFunction_t,
     fn_fa_decode_reduce: hip.hipFunction_t,
@@ -302,6 +308,8 @@ pub const AttnKernels = struct {
 
             .fn_fa_fwd = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd"),
             .fn_fa_fwd_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_global_d128_r16"),
+            .fn_fa_fwd_global_kv_chunk_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_global_kv_chunk_d128_r16"),
+            .fn_fa_fwd_swa_kv_chunk_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_swa_kv_chunk_d128_r16"),
             .fn_fa_fwd_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_swa_d128_r16"),
             .fn_fa_fwd_smallt_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_fwd_smallt_d128_r16"),
             .fn_fa_bwd_preprocess = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_preprocess"),
@@ -313,6 +321,10 @@ pub const AttnKernels = struct {
             .fn_fa_bwd_dq_global_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_global_d128_r16"),
             .fn_fa_bwd_dq_swa_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_swa_d128_r16"),
             .fn_fa_bwd_dq_smallt_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_smallt_d128_r16"),
+            .fn_fa_bwd_dq_global_kv_chunk_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_global_kv_chunk_d128_r16"),
+            .fn_fa_bwd_dq_swa_kv_chunk_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dq_swa_kv_chunk_d128_r16"),
+            .fn_fa_bwd_dkv_global_chunk_f32_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_global_chunk_f32_d128_r16"),
+            .fn_fa_bwd_dkv_swa_chunk_f32_d128_r16 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_inkling_bwd_dkv_swa_chunk_f32_d128_r16"),
             .fn_fa_decode = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_inkling"),
             .fn_fa_decode_splitk_gqa3_d128 = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_splitk_gqa3_d128"),
             .fn_fa_decode_reduce = try hip_ctx.moduleGetFunction(fa_mod, "flash_attn_decode_reduce"),
@@ -1397,5 +1409,278 @@ pub const AttnKernels = struct {
             @ptrCast(&a_sc),
         };
         try self.hip_ctx.launchKernel(self.fn_fa_decode, .{ cfg.H_q, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// 128K Chunked Global FlashAttention-2 Forward (RDNA3 WMMA, arbitrary `T_q`, `T_kv`, `q_offset`).
+    pub fn flashAttnFwdGlobalKvChunk(
+        self: *const AttnKernels,
+        q: *const anyopaque,
+        k: *const anyopaque,
+        v: *const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        sink: ?*const anyopaque,
+        o: *anyopaque,
+        lse: ?*anyopaque,
+        T_q: u32,
+        T_kv: u32,
+        q_offset: u32,
+        H_q: u32,
+        H_kv: u32,
+        rel_extent: u32,
+        scale: f32,
+        sink_is_th: bool,
+        stream: hipStream_t,
+    ) Error!void {
+        if (T_q == 0 or T_kv == 0 or H_q == 0 or H_kv == 0) return;
+        var a_q = q;
+        var a_k = k;
+        var a_v = v;
+        var a_rs = rel_states;
+        var a_rp = rel_proj;
+        var a_sk = sink;
+        var a_o = o;
+        var a_lse = lse;
+        var a_tq = T_q;
+        var a_tkv = T_kv;
+        var a_qoff = q_offset;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_re = rel_extent;
+        var a_sc = scale;
+        var a_sth: u32 = if (sink_is_th) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&a_q),    @ptrCast(&a_k),   @ptrCast(&a_v),
+            @ptrCast(&a_rs),   @ptrCast(&a_rp),  @ptrCast(&a_sk),
+            @ptrCast(&a_o),    @ptrCast(&a_lse), @ptrCast(&a_tq),
+            @ptrCast(&a_tkv),  @ptrCast(&a_qoff), @ptrCast(&a_hq),
+            @ptrCast(&a_hkv),  @ptrCast(&a_re),  @ptrCast(&a_sc),
+            @ptrCast(&a_sth),
+        };
+        const gy = ceilDiv(T_q, 128);
+        try self.hip_ctx.launchKernel(self.fn_fa_fwd_global_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// 128K Chunked SWA FlashAttention-2 Forward (RDNA3 WMMA, arbitrary `T_q`, `T_kv`, `q_offset`, `sliding_window`).
+    pub fn flashAttnFwdSwaKvChunk(
+        self: *const AttnKernels,
+        q: *const anyopaque,
+        k: *const anyopaque,
+        v: *const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        sink: ?*const anyopaque,
+        o: *anyopaque,
+        lse: ?*anyopaque,
+        T_q: u32,
+        T_kv: u32,
+        q_offset: u32,
+        H_q: u32,
+        H_kv: u32,
+        rel_extent: u32,
+        sliding_window: u32,
+        scale: f32,
+        sink_is_th: bool,
+        stream: hipStream_t,
+    ) Error!void {
+        if (T_q == 0 or T_kv == 0 or H_q == 0 or H_kv == 0) return;
+        var a_q = q;
+        var a_k = k;
+        var a_v = v;
+        var a_rs = rel_states;
+        var a_rp = rel_proj;
+        var a_sk = sink;
+        var a_o = o;
+        var a_lse = lse;
+        var a_tq = T_q;
+        var a_tkv = T_kv;
+        var a_qoff = q_offset;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_re = rel_extent;
+        var a_sw = sliding_window;
+        var a_sc = scale;
+        var a_sth: u32 = if (sink_is_th) 1 else 0;
+        var params = [_]?*anyopaque{
+            @ptrCast(&a_q),    @ptrCast(&a_k),   @ptrCast(&a_v),
+            @ptrCast(&a_rs),   @ptrCast(&a_rp),  @ptrCast(&a_sk),
+            @ptrCast(&a_o),    @ptrCast(&a_lse), @ptrCast(&a_tq),
+            @ptrCast(&a_tkv),  @ptrCast(&a_qoff), @ptrCast(&a_hq),
+            @ptrCast(&a_hkv),  @ptrCast(&a_re),  @ptrCast(&a_sw),
+            @ptrCast(&a_sc),   @ptrCast(&a_sth),
+        };
+        const gy = ceilDiv(T_q, 128);
+        try self.hip_ctx.launchKernel(self.fn_fa_fwd_swa_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// Preprocess `D_i = dot(dO_i, O_i)` and optional `d_sink_i = -exp(sink_i - LSE_i) * D_i` for a query tile.
+    pub fn flashAttnBwdPreprocess(
+        self: *const AttnKernels,
+        o: *const anyopaque,
+        do: *const anyopaque,
+        lse: *const anyopaque,
+        sink: ?*const anyopaque,
+        d_buf: *anyopaque,
+        d_sink: ?*anyopaque,
+        T_q: u32,
+        H_q: u32,
+        D: u32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (T_q == 0 or H_q == 0) return;
+        var a_o = o;
+        var a_do = do;
+        var a_lse = lse;
+        var a_sk = sink;
+        var a_db = d_buf;
+        var a_dsk = d_sink;
+        var a_t = T_q;
+        var a_hq = H_q;
+        var a_d = D;
+        var params = [_]?*anyopaque{
+            @ptrCast(&a_o),   @ptrCast(&a_do),  @ptrCast(&a_lse),
+            @ptrCast(&a_sk),  @ptrCast(&a_db),  @ptrCast(&a_dsk),
+            @ptrCast(&a_t),   @ptrCast(&a_hq),  @ptrCast(&a_d),
+        };
+        const blocks = ceilDiv(H_q * T_q, 8);
+        try self.hip_ctx.launchKernel(self.fn_fa_bwd_preprocess, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    /// 128K Tiled FlashAttention-2 Backward dQ + d_rel_states (RDNA3 WMMA, Global or SWA).
+    pub fn flashAttnBwdDqKvChunk(
+        self: *const AttnKernels,
+        q: *const anyopaque,
+        k: *const anyopaque,
+        v: *const anyopaque,
+        do: *const anyopaque,
+        lse: *const anyopaque,
+        d_buf: *const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        dq: *anyopaque,
+        d_rel_states: ?*anyopaque,
+        T_q: u32,
+        T_kv: u32,
+        q_offset: u32,
+        H_q: u32,
+        H_kv: u32,
+        rel_extent: u32,
+        sliding_window: u32,
+        scale: f32,
+        stream: hipStream_t,
+    ) Error!void {
+        if (T_q == 0 or T_kv == 0 or H_q == 0 or H_kv == 0) return;
+        var a_q = q;
+        var a_k = k;
+        var a_v = v;
+        var a_do = do;
+        var a_lse = lse;
+        var a_db = d_buf;
+        var a_rs = rel_states;
+        var a_rp = rel_proj;
+        var a_dq = dq;
+        var a_drs = d_rel_states;
+        var a_tq = T_q;
+        var a_tkv = T_kv;
+        var a_qoff = q_offset;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_re = rel_extent;
+        var a_sw = sliding_window;
+        var a_sc = scale;
+        const gy = ceilDiv(T_q, 128);
+        if (sliding_window > 0) {
+            var params = [_]?*anyopaque{
+                @ptrCast(&a_q),   @ptrCast(&a_k),    @ptrCast(&a_v),
+                @ptrCast(&a_do),  @ptrCast(&a_lse),  @ptrCast(&a_db),
+                @ptrCast(&a_rs),  @ptrCast(&a_rp),   @ptrCast(&a_dq),
+                @ptrCast(&a_drs), @ptrCast(&a_tq),   @ptrCast(&a_tkv),
+                @ptrCast(&a_qoff), @ptrCast(&a_hq),  @ptrCast(&a_hkv),
+                @ptrCast(&a_re),  @ptrCast(&a_sw),   @ptrCast(&a_sc),
+            };
+            try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq_swa_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        } else {
+            var params = [_]?*anyopaque{
+                @ptrCast(&a_q),   @ptrCast(&a_k),    @ptrCast(&a_v),
+                @ptrCast(&a_do),  @ptrCast(&a_lse),  @ptrCast(&a_db),
+                @ptrCast(&a_rs),  @ptrCast(&a_rp),   @ptrCast(&a_dq),
+                @ptrCast(&a_drs), @ptrCast(&a_tq),   @ptrCast(&a_tkv),
+                @ptrCast(&a_qoff), @ptrCast(&a_hq),  @ptrCast(&a_hkv),
+                @ptrCast(&a_re),  @ptrCast(&a_sc),
+            };
+            try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq_global_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+    }
+
+    /// 128K Tiled FlashAttention-2 Backward dK/dV FP32 accumulation (RDNA3 WMMA, Global or SWA, zero atomics).
+    pub fn flashAttnBwdDkvChunkF32(
+        self: *const AttnKernels,
+        q: *const anyopaque,
+        k: *const anyopaque,
+        v: *const anyopaque,
+        do: *const anyopaque,
+        lse: *const anyopaque,
+        d_buf: *const anyopaque,
+        rel_states: ?*const anyopaque,
+        rel_proj: ?*const anyopaque,
+        dk_f32: *anyopaque,
+        dv_f32: *anyopaque,
+        T_q: u32,
+        q_offset: u32,
+        T_k: u32,
+        k_offset: u32,
+        H_q: u32,
+        H_kv: u32,
+        rel_extent: u32,
+        sliding_window: u32,
+        scale: f32,
+        accumulate: bool,
+        stream: hipStream_t,
+    ) Error!void {
+        if (T_q == 0 or T_k == 0 or H_q == 0 or H_kv == 0) return;
+        var a_q = q;
+        var a_k = k;
+        var a_v = v;
+        var a_do = do;
+        var a_lse = lse;
+        var a_db = d_buf;
+        var a_rs = rel_states;
+        var a_rp = rel_proj;
+        var a_dk = dk_f32;
+        var a_dv = dv_f32;
+        var a_tq = T_q;
+        var a_qoff = q_offset;
+        var a_tk = T_k;
+        var a_koff = k_offset;
+        var a_hq = H_q;
+        var a_hkv = H_kv;
+        var a_re = rel_extent;
+        var a_sw = sliding_window;
+        var a_sc = scale;
+        var a_acc: u32 = if (accumulate) 1 else 0;
+        const gy = ceilDiv(T_k, 128);
+        if (sliding_window > 0) {
+            var params = [_]?*anyopaque{
+                @ptrCast(&a_q),   @ptrCast(&a_k),    @ptrCast(&a_v),
+                @ptrCast(&a_do),  @ptrCast(&a_lse),  @ptrCast(&a_db),
+                @ptrCast(&a_rs),  @ptrCast(&a_rp),   @ptrCast(&a_dk),
+                @ptrCast(&a_dv),  @ptrCast(&a_tq),   @ptrCast(&a_qoff),
+                @ptrCast(&a_tk),  @ptrCast(&a_koff), @ptrCast(&a_hq),
+                @ptrCast(&a_hkv), @ptrCast(&a_re),   @ptrCast(&a_sw),
+                @ptrCast(&a_sc),  @ptrCast(&a_acc),
+            };
+            try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv_swa_chunk_f32_d128_r16, .{ H_kv, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        } else {
+            var params = [_]?*anyopaque{
+                @ptrCast(&a_q),   @ptrCast(&a_k),    @ptrCast(&a_v),
+                @ptrCast(&a_do),  @ptrCast(&a_lse),  @ptrCast(&a_db),
+                @ptrCast(&a_rs),  @ptrCast(&a_rp),   @ptrCast(&a_dk),
+                @ptrCast(&a_dv),  @ptrCast(&a_tq),   @ptrCast(&a_qoff),
+                @ptrCast(&a_tk),  @ptrCast(&a_koff), @ptrCast(&a_hq),
+                @ptrCast(&a_hkv), @ptrCast(&a_re),   @ptrCast(&a_sc),
+                @ptrCast(&a_acc),
+            };
+            try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv_global_chunk_f32_d128_r16, .{ H_kv, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
     }
 };

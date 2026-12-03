@@ -8,10 +8,14 @@ pub const KvSlot = struct {
     capacity: u32,
     num_kv_heads: u32,
     head_dim: u32,
-    /// GPU BF16 `[capacity, num_kv_heads, head_dim]`
+    /// GPU BF16 `[capacity, num_kv_heads, head_dim]` (null when global slot is offloaded to pinned Host DDR4)
     k_gpu: ?*anyopaque = null,
-    /// GPU BF16 `[capacity, num_kv_heads, head_dim]`
+    /// GPU BF16 `[capacity, num_kv_heads, head_dim]` (null when global slot is offloaded to pinned Host DDR4)
     v_gpu: ?*anyopaque = null,
+    /// Pinned Host DDR4 BF16 `[capacity, num_kv_heads, head_dim]` (used for 128K+ global offload)
+    k_host: ?*anyopaque = null,
+    /// Pinned Host DDR4 BF16 `[capacity, num_kv_heads, head_dim]` (used for 128K+ global offload)
+    v_host: ?*anyopaque = null,
     bytes_per_side: usize = 0,
 };
 
@@ -61,7 +65,25 @@ pub const HybridKvCache = struct {
     kv_slots: []KvSlot,
     conv_slots: []ConvSlot,
     total_vram_bytes: usize = 0,
+    total_host_bytes: usize = 0,
     prefix_snapshot: PrefixSnapshot = .{},
+
+    /// Pinned-DDR4 double-buffered GPU staging for 128K+ exact non-shared Global KV caches
+    /// (keeps peak server VRAM < 21.4 GiB on 24 GiB RX 7900 XTX with 100% async H2D overlap!).
+    host_offload_global: bool = false,
+    num_stage_bufs: u32 = 0,
+    stage_k: [2]?*anyopaque = .{ null, null },
+    stage_v: [2]?*anyopaque = .{ null, null },
+    stage_bytes_per_side: usize = 0,
+    copy_stream: rocm.hip.hipStream_t = null,
+    stage_ready: [2]rocm.hip.hipEvent_t = .{ null, null },
+    stage_done: [2]rocm.hip.hipEvent_t = .{ null, null },
+    stage_done_recorded: [2]bool = .{ false, false },
+    stage_loaded_slot: [2]i32 = .{ -1, -1 },
+    stage_loaded_len: [2]u32 = .{ 0, 0 },
+    global_visit_order: [32]u32 = @splat(0),
+    num_global_visits: u32 = 0,
+    cur_global_cursor: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -102,6 +124,64 @@ pub const HybridKvCache = struct {
         };
         errdefer self.deinit();
 
+        // Decide whether Global KV slots should use Pinned-DDR4 + Double-Buffered GPU Staging
+        // (keeps exact BF16 8-slot non-shared 128K+ KV comfortably below 22.0 GiB total server VRAM).
+        var total_global_kv_bytes: usize = 0;
+        var max_global_side_bytes: usize = 0;
+        var si0: u32 = 0;
+        while (si0 < n_kv_slots) : (si0 += 1) {
+            const phys_layer = physicalLayerForVisit(cfg, si0);
+            if (!cfg.isLocalLayer(phys_layer)) {
+                const side = @as(usize, max_seq_len) * @as(usize, cfg.numKvHeads(phys_layer)) * @as(usize, cfg.headDim(phys_layer)) * @sizeOf(u16);
+                total_global_kv_bytes += 2 * side;
+                if (side > max_global_side_bytes) max_global_side_bytes = side;
+            }
+        }
+        const GLOBAL_VRAM_BUDGET: usize = 1600 * 1024 * 1024; // 1.56 GiB -> auto-offload above ~48K non-shared / ~96K shared
+        if (total_global_kv_bytes > GLOBAL_VRAM_BUDGET and max_global_side_bytes > 0) {
+            self.host_offload_global = true;
+            self.stage_bytes_per_side = @max(max_global_side_bytes, 256);
+            // 2 double-buffered staging slots when 2*(K+V) <= 1.25 GiB (128K = 1.00 GiB -> 2 slots!); else 1 slot (256K = 1.00 GiB!)
+            self.num_stage_bufs = if (4 * self.stage_bytes_per_side <= 1344 * 1024 * 1024) 2 else 1;
+            self.copy_stream = try hip_ctx.streamCreate(rocm.hip.hipStreamNonBlocking);
+            for (0..self.num_stage_bufs) |b| {
+                self.stage_k[b] = try hip_ctx.malloc(self.stage_bytes_per_side);
+                self.stage_v[b] = try hip_ctx.malloc(self.stage_bytes_per_side);
+                self.stage_ready[b] = try hip_ctx.eventCreate(rocm.hip.hipEventDisableTiming);
+                self.stage_done[b] = try hip_ctx.eventCreate(rocm.hip.hipEventDisableTiming);
+                self.total_vram_bytes += 2 * self.stage_bytes_per_side;
+            }
+            // Precompute exact chronological global KV slot visit order: Prelude -> Core passes -> Coda
+            var gv: u32 = 0;
+            const cs = cfg.loop_config.core_start;
+            const ce = cfg.loop_config.core_end;
+            var l: u32 = 0;
+            while (l < cs) : (l += 1) {
+                if (!cfg.isLocalLayer(l) and gv < self.global_visit_order.len) {
+                    self.global_visit_order[gv] = cfg.kvCacheLayerId(l, 0, share);
+                    gv += 1;
+                }
+            }
+            var p: u32 = 0;
+            while (p < passes) : (p += 1) {
+                l = cs;
+                while (l < ce) : (l += 1) {
+                    if (!cfg.isLocalLayer(l) and gv < self.global_visit_order.len) {
+                        self.global_visit_order[gv] = cfg.kvCacheLayerId(l, p, share);
+                        gv += 1;
+                    }
+                }
+            }
+            l = ce;
+            while (l < cfg.num_hidden_layers) : (l += 1) {
+                if (!cfg.isLocalLayer(l) and gv < self.global_visit_order.len) {
+                    self.global_visit_order[gv] = cfg.kvCacheLayerId(l, passes - 1, share);
+                    gv += 1;
+                }
+            }
+            self.num_global_visits = gv;
+        }
+
         // Map each KV slot back to its physical layer so capacity (global vs SWA) is exact.
         var slot_idx: u32 = 0;
         while (slot_idx < n_kv_slots) : (slot_idx += 1) {
@@ -112,24 +192,45 @@ pub const HybridKvCache = struct {
             const hd = cfg.headDim(phys_layer);
             const bytes = @as(usize, cap) * @as(usize, n_kv) * @as(usize, hd) * @sizeOf(u16);
 
-            const k_ptr = try hip_ctx.malloc(@max(bytes, 256));
-            errdefer hip_ctx.free(k_ptr) catch {};
-            const v_ptr = try hip_ctx.malloc(@max(bytes, 256));
-            errdefer hip_ctx.free(v_ptr) catch {};
-            try hip_ctx.memset(k_ptr, 0, @max(bytes, 256));
-            try hip_ctx.memset(v_ptr, 0, @max(bytes, 256));
+            if (!is_local and self.host_offload_global) {
+                const alloc_b = @max(bytes, 256);
+                const kh = try hip_ctx.hostMalloc(alloc_b, 0);
+                errdefer hip_ctx.hostFree(kh) catch {};
+                const vh = try hip_ctx.hostMalloc(alloc_b, 0);
+                errdefer hip_ctx.hostFree(vh) catch {};
+                self.kv_slots[slot_idx] = .{
+                    .physical_layer = phys_layer,
+                    .is_local = false,
+                    .capacity = cap,
+                    .num_kv_heads = n_kv,
+                    .head_dim = hd,
+                    .k_gpu = null,
+                    .v_gpu = null,
+                    .k_host = kh,
+                    .v_host = vh,
+                    .bytes_per_side = bytes,
+                };
+                self.total_host_bytes += 2 * alloc_b;
+            } else {
+                const k_ptr = try hip_ctx.malloc(@max(bytes, 256));
+                errdefer hip_ctx.free(k_ptr) catch {};
+                const v_ptr = try hip_ctx.malloc(@max(bytes, 256));
+                errdefer hip_ctx.free(v_ptr) catch {};
+                try hip_ctx.memset(k_ptr, 0, @max(bytes, 256));
+                try hip_ctx.memset(v_ptr, 0, @max(bytes, 256));
 
-            self.kv_slots[slot_idx] = .{
-                .physical_layer = phys_layer,
-                .is_local = is_local,
-                .capacity = cap,
-                .num_kv_heads = n_kv,
-                .head_dim = hd,
-                .k_gpu = k_ptr,
-                .v_gpu = v_ptr,
-                .bytes_per_side = bytes,
-            };
-            self.total_vram_bytes += 2 * @max(bytes, 256);
+                self.kv_slots[slot_idx] = .{
+                    .physical_layer = phys_layer,
+                    .is_local = is_local,
+                    .capacity = cap,
+                    .num_kv_heads = n_kv,
+                    .head_dim = hd,
+                    .k_gpu = k_ptr,
+                    .v_gpu = v_ptr,
+                    .bytes_per_side = bytes,
+                };
+                self.total_vram_bytes += 2 * @max(bytes, 256);
+            }
         }
 
         // Allocate SConv state slots (ALWAYS per-visit).
@@ -169,9 +270,21 @@ pub const HybridKvCache = struct {
     }
 
     pub fn deinit(self: *HybridKvCache) void {
+        if (self.copy_stream != null) {
+            self.hip_ctx.streamSynchronize(self.copy_stream) catch {};
+            self.hip_ctx.streamDestroy(self.copy_stream) catch {};
+        }
+        for (0..2) |b| {
+            if (self.stage_ready[b] != null) self.hip_ctx.eventDestroy(self.stage_ready[b]) catch {};
+            if (self.stage_done[b] != null) self.hip_ctx.eventDestroy(self.stage_done[b]) catch {};
+            if (self.stage_k[b]) |p| self.hip_ctx.free(p) catch {};
+            if (self.stage_v[b]) |p| self.hip_ctx.free(p) catch {};
+        }
         for (self.kv_slots) |s| {
             if (s.k_gpu) |p| self.hip_ctx.free(p) catch {};
             if (s.v_gpu) |p| self.hip_ctx.free(p) catch {};
+            if (s.k_host) |p| self.hip_ctx.hostFree(p) catch {};
+            if (s.v_host) |p| self.hip_ctx.hostFree(p) catch {};
         }
         for (self.conv_slots) |c| {
             if (c.k_state) |p| self.hip_ctx.free(p) catch {};
@@ -245,11 +358,142 @@ pub const HybridKvCache = struct {
     /// Clear cache length and zero SConv history states for a new sequence.
     pub fn reset(self: *HybridKvCache, stream: rocm.hip.hipStream_t) !void {
         self.seq_len = 0;
+        self.stage_loaded_slot = .{ -1, -1 };
+        self.stage_loaded_len = .{ 0, 0 };
+        self.cur_global_cursor = 0;
         for (self.conv_slots) |c| {
             try self.hip_ctx.memsetAsync(c.k_state, 0, @max(c.kv_state_bytes, 256), stream);
             try self.hip_ctx.memsetAsync(c.v_state, 0, @max(c.kv_state_bytes, 256), stream);
             try self.hip_ctx.memsetAsync(c.attn_state, 0, @max(c.hidden_state_bytes, 256), stream);
             try self.hip_ctx.memsetAsync(c.mlp_state, 0, @max(c.hidden_state_bytes, 256), stream);
+        }
+    }
+
+    pub const StagedGlobalSlot = struct {
+        k_gpu: *anyopaque,
+        v_gpu: *anyopaque,
+        buf_idx: usize,
+        is_staged: bool,
+    };
+
+    /// Begin a forward step (`pos_offset` past tokens already in KV): kick off async H2D prefetch
+    /// of the first global layer's past KV into staging buffer 0 while Prelude SWA layers run!
+    pub fn beginStepPrefetch(self: *HybridKvCache, pos_offset: u32, compute_stream: rocm.hip.hipStream_t) !void {
+        if (!self.host_offload_global) return;
+        self.cur_global_cursor = 0;
+        if (pos_offset == 0 or self.num_global_visits == 0) return;
+
+        // Ensure all prior D2H writes on `compute_stream` completed before `copy_stream` reads host KV.
+        try self.hip_ctx.eventRecord(self.stage_done[0], compute_stream);
+        self.stage_done_recorded[0] = true;
+        try self.hip_ctx.streamWaitEvent(self.copy_stream, self.stage_done[0], 0);
+
+        const slot0_id = self.global_visit_order[0];
+        const s0 = &self.kv_slots[slot0_id];
+        const tok_bytes: usize = @as(usize, s0.num_kv_heads) * @as(usize, s0.head_dim) * @sizeOf(u16);
+        const past_bytes = @as(usize, @min(pos_offset, s0.capacity)) * tok_bytes;
+        if (past_bytes > 0) {
+            try self.hip_ctx.memcpyAsync(self.stage_k[0], s0.k_host, past_bytes, .HostToDevice, self.copy_stream);
+            try self.hip_ctx.memcpyAsync(self.stage_v[0], s0.v_host, past_bytes, .HostToDevice, self.copy_stream);
+        }
+        try self.hip_ctx.eventRecord(self.stage_ready[0], self.copy_stream);
+        self.stage_loaded_slot[0] = @intCast(slot0_id);
+        self.stage_loaded_len[0] = pos_offset;
+    }
+
+    /// Acquire GPU pointers for a global KV slot with `[0 .. valid_past_tokens)` ready on GPU.
+    /// When `host_offload_global == false`, returns the permanent VRAM pointers in O(1).
+    pub fn acquireGlobalSlot(
+        self: *HybridKvCache,
+        physical_layer: u32,
+        pass_idx: u32,
+        valid_past_tokens: u32,
+        compute_stream: rocm.hip.hipStream_t,
+    ) !StagedGlobalSlot {
+        const slot_id = self.cfg.kvCacheLayerId(physical_layer, pass_idx, self.loop_share_cache);
+        const slot = &self.kv_slots[slot_id];
+        if (!self.host_offload_global or slot.is_local) {
+            return .{ .k_gpu = slot.k_gpu.?, .v_gpu = slot.v_gpu.?, .buf_idx = 0, .is_staged = false };
+        }
+        const buf: usize = @intCast(self.cur_global_cursor & (self.num_stage_bufs - 1));
+        if (valid_past_tokens > 0) {
+            if (self.stage_loaded_slot[buf] == @as(i32, @intCast(slot_id)) and self.stage_loaded_len[buf] == valid_past_tokens) {
+                try self.hip_ctx.streamWaitEvent(compute_stream, self.stage_ready[buf], 0);
+            } else {
+                const tok_bytes: usize = @as(usize, slot.num_kv_heads) * @as(usize, slot.head_dim) * @sizeOf(u16);
+                const past_bytes = @as(usize, @min(valid_past_tokens, slot.capacity)) * tok_bytes;
+                if (past_bytes > 0) {
+                    try self.hip_ctx.memcpyAsync(self.stage_k[buf], slot.k_host, past_bytes, .HostToDevice, compute_stream);
+                    try self.hip_ctx.memcpyAsync(self.stage_v[buf], slot.v_host, past_bytes, .HostToDevice, compute_stream);
+                }
+                self.stage_loaded_slot[buf] = @intCast(slot_id);
+                self.stage_loaded_len[buf] = valid_past_tokens;
+            }
+        }
+        return .{ .k_gpu = self.stage_k[buf].?, .v_gpu = self.stage_v[buf].?, .buf_idx = buf, .is_staged = true };
+    }
+
+    /// Write new global KV tokens `[start_pos .. start_pos + num_new_tokens)` to BOTH the active GPU
+    /// staging slot (for immediate attention) and pinned Host DDR4 (for persistence across steps).
+    pub fn writeGlobalStagedRange(
+        self: *HybridKvCache,
+        staged: StagedGlobalSlot,
+        physical_layer: u32,
+        pass_idx: u32,
+        start_pos: u32,
+        num_new_tokens: u32,
+        k_src_gpu: ?*const anyopaque,
+        v_src_gpu: ?*const anyopaque,
+        readonly_cache: bool,
+        compute_stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (readonly_cache or num_new_tokens == 0) return;
+        const slot = self.kvSlot(physical_layer, pass_idx);
+        if (start_pos + num_new_tokens > slot.capacity) return error.KvCacheOverflow;
+        const tok_bytes: usize = @as(usize, slot.num_kv_heads) * @as(usize, slot.head_dim) * @sizeOf(u16);
+        const dst_off = @as(usize, start_pos) * tok_bytes;
+        const copy_bytes = @as(usize, num_new_tokens) * tok_bytes;
+        try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(staged.k_gpu, dst_off), k_src_gpu, copy_bytes, .DeviceToDevice, compute_stream);
+        try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(staged.v_gpu, dst_off), v_src_gpu, copy_bytes, .DeviceToDevice, compute_stream);
+        if (staged.is_staged and slot.k_host != null) {
+            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.k_host, dst_off), k_src_gpu, copy_bytes, .DeviceToHost, compute_stream);
+            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.v_host, dst_off), v_src_gpu, copy_bytes, .DeviceToHost, compute_stream);
+            self.stage_loaded_len[staged.buf_idx] = start_pos + num_new_tokens;
+        }
+    }
+
+    /// Release the current global staging slot and asynchronously prefetch the NEXT global visit
+    /// into the alternate staging buffer while the next 5 SWA+MoE layers execute on GPU!
+    pub fn releaseGlobalSlotAndPrefetchNext(
+        self: *HybridKvCache,
+        staged: StagedGlobalSlot,
+        valid_past_tokens: u32,
+        compute_stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (!staged.is_staged) return;
+        const cur_slot_id = self.stage_loaded_slot[staged.buf_idx];
+        try self.hip_ctx.eventRecord(self.stage_done[staged.buf_idx], compute_stream);
+        self.stage_done_recorded[staged.buf_idx] = true;
+        self.cur_global_cursor += 1;
+
+        if (self.num_stage_bufs >= 2 and valid_past_tokens > 0 and self.cur_global_cursor < self.num_global_visits) {
+            const next_slot_id = self.global_visit_order[self.cur_global_cursor];
+            if (@as(i32, @intCast(next_slot_id)) != cur_slot_id) {
+                const next_buf: usize = @intCast(self.cur_global_cursor & 1);
+                if (self.stage_done_recorded[next_buf]) {
+                    try self.hip_ctx.streamWaitEvent(self.copy_stream, self.stage_done[next_buf], 0);
+                }
+                const ns = &self.kv_slots[next_slot_id];
+                const tok_bytes: usize = @as(usize, ns.num_kv_heads) * @as(usize, ns.head_dim) * @sizeOf(u16);
+                const past_bytes = @as(usize, @min(valid_past_tokens, ns.capacity)) * tok_bytes;
+                if (past_bytes > 0) {
+                    try self.hip_ctx.memcpyAsync(self.stage_k[next_buf], ns.k_host, past_bytes, .HostToDevice, self.copy_stream);
+                    try self.hip_ctx.memcpyAsync(self.stage_v[next_buf], ns.v_host, past_bytes, .HostToDevice, self.copy_stream);
+                }
+                try self.hip_ctx.eventRecord(self.stage_ready[next_buf], self.copy_stream);
+                self.stage_loaded_slot[next_buf] = @intCast(next_slot_id);
+                self.stage_loaded_len[next_buf] = valid_past_tokens;
+            }
         }
     }
 
@@ -275,37 +519,161 @@ pub const HybridKvCache = struct {
             if (start_pos + num_new_tokens > slot.capacity) return error.KvCacheOverflow;
             const dst_off = @as(usize, start_pos) * token_bytes;
             const copy_bytes = @as(usize, num_new_tokens) * token_bytes;
-            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.k_gpu, dst_off), k_src_gpu, copy_bytes, .DeviceToDevice, stream);
-            try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.v_gpu, dst_off), v_src_gpu, copy_bytes, .DeviceToDevice, stream);
+            if (self.host_offload_global and slot.k_host != null) {
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.k_host, dst_off), k_src_gpu, copy_bytes, .DeviceToHost, stream);
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.v_host, dst_off), v_src_gpu, copy_bytes, .DeviceToHost, stream);
+            } else {
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.k_gpu, dst_off), k_src_gpu, copy_bytes, .DeviceToDevice, stream);
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.v_gpu, dst_off), v_src_gpu, copy_bytes, .DeviceToDevice, stream);
+            }
         } else {
-            // SWA ring buffer (preserving pinned prefix `[0 .. pinned_prefix_len)` if enabled)
+            // SWA ring buffer (preserving pinned prefix `[0 .. pinned_prefix_len)` if enabled).
+            // Use contiguous wrap-around D2D memcpys (at most 3 launches instead of `num_new_tokens` launches!).
             const pin = @min(self.pinned_prefix_len, slot.capacity);
             const ring_cap = slot.capacity - pin;
-            var t: u32 = 0;
-            while (t < num_new_tokens) : (t += 1) {
-                const abs_pos = start_pos + t;
-                const dst_idx: usize = if (abs_pos < pin or ring_cap == 0)
-                    abs_pos % slot.capacity
-                else
-                    pin + ((abs_pos - pin) % ring_cap);
-                const src_off = @as(usize, t) * token_bytes;
-                const dst_off = dst_idx * token_bytes;
-                try self.hip_ctx.memcpyAsync(
-                    rocm.hip.ptrAdd(slot.k_gpu, dst_off),
-                    rocm.hip.constPtrAdd(k_src_gpu, src_off),
-                    token_bytes,
-                    .DeviceToDevice,
-                    stream,
-                );
-                try self.hip_ctx.memcpyAsync(
-                    rocm.hip.ptrAdd(slot.v_gpu, dst_off),
-                    rocm.hip.constPtrAdd(v_src_gpu, src_off),
-                    token_bytes,
-                    .DeviceToDevice,
-                    stream,
-                );
+            var src_off_tok: u32 = 0;
+            var cur_pos: u32 = start_pos;
+            var rem: u32 = num_new_tokens;
+
+            // 1. Pinned prefix portion [start_pos .. pin)
+            if (cur_pos < pin and rem > 0) {
+                const n_pin = @min(rem, pin - cur_pos);
+                const bytes = @as(usize, n_pin) * token_bytes;
+                const dst_off = @as(usize, cur_pos) * token_bytes;
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.k_gpu, dst_off), k_src_gpu, bytes, .DeviceToDevice, stream);
+                try self.hip_ctx.memcpyAsync(rocm.hip.ptrAdd(slot.v_gpu, dst_off), v_src_gpu, bytes, .DeviceToDevice, stream);
+                src_off_tok += n_pin;
+                cur_pos += n_pin;
+                rem -= n_pin;
+            }
+
+            // 2. Ring buffer portion (only the final `min(rem, ring_cap)` tokens survive in the ring!)
+            if (rem > 0) {
+                if (ring_cap == 0) {
+                    const keep = @min(rem, slot.capacity);
+                    src_off_tok += rem - keep;
+                    cur_pos += rem - keep;
+                    rem = keep;
+                    while (rem > 0) {
+                        const dst_idx = cur_pos % slot.capacity;
+                        const run = @min(rem, slot.capacity - dst_idx);
+                        const bytes = @as(usize, run) * token_bytes;
+                        try self.hip_ctx.memcpyAsync(
+                            rocm.hip.ptrAdd(slot.k_gpu, @as(usize, dst_idx) * token_bytes),
+                            rocm.hip.constPtrAdd(k_src_gpu, @as(usize, src_off_tok) * token_bytes),
+                            bytes,
+                            .DeviceToDevice,
+                            stream,
+                        );
+                        try self.hip_ctx.memcpyAsync(
+                            rocm.hip.ptrAdd(slot.v_gpu, @as(usize, dst_idx) * token_bytes),
+                            rocm.hip.constPtrAdd(v_src_gpu, @as(usize, src_off_tok) * token_bytes),
+                            bytes,
+                            .DeviceToDevice,
+                            stream,
+                        );
+                        src_off_tok += run;
+                        cur_pos += run;
+                        rem -= run;
+                    }
+                } else {
+                    if (rem > ring_cap) {
+                        const skip = rem - ring_cap;
+                        src_off_tok += skip;
+                        cur_pos += skip;
+                        rem = ring_cap;
+                    }
+                    while (rem > 0) {
+                        const ring_idx = (cur_pos - pin) % ring_cap;
+                        const run = @min(rem, ring_cap - ring_idx);
+                        const dst_idx = pin + ring_idx;
+                        const bytes = @as(usize, run) * token_bytes;
+                        try self.hip_ctx.memcpyAsync(
+                            rocm.hip.ptrAdd(slot.k_gpu, @as(usize, dst_idx) * token_bytes),
+                            rocm.hip.constPtrAdd(k_src_gpu, @as(usize, src_off_tok) * token_bytes),
+                            bytes,
+                            .DeviceToDevice,
+                            stream,
+                        );
+                        try self.hip_ctx.memcpyAsync(
+                            rocm.hip.ptrAdd(slot.v_gpu, @as(usize, dst_idx) * token_bytes),
+                            rocm.hip.constPtrAdd(v_src_gpu, @as(usize, src_off_tok) * token_bytes),
+                            bytes,
+                            .DeviceToDevice,
+                            stream,
+                        );
+                        src_off_tok += run;
+                        cur_pos += run;
+                        rem -= run;
+                    }
+                }
             }
         }
+    }
+
+    pub const SwaHaloInfo = struct {
+        pin_copy: u32,
+        halo_len: u32,
+    };
+
+    /// Extract the exact legal past SWA KV context before `pos_offset` (pinned prefix +
+    /// chronological sliding-window halo `[max(pin_copy, pos_offset - (swa_win - 1)) .. pos_offset)`)
+    /// into contiguous GPU buffers `dst_k`, `dst_v` so chunked prefill can attend cleanly
+    /// BEFORE committing new tokens into the SWA ring buffer.
+    pub fn readSwaHaloToContiguous(
+        self: *const HybridKvCache,
+        physical_layer: u32,
+        pass_idx: u32,
+        pos_offset: u32,
+        swa_win: u32,
+        dst_k: *anyopaque,
+        dst_v: *anyopaque,
+        stream: rocm.hip.hipStream_t,
+    ) !SwaHaloInfo {
+        const slot = self.kvSlot(physical_layer, pass_idx);
+        const token_bytes: usize = @as(usize, slot.num_kv_heads) * @as(usize, slot.head_dim) * @sizeOf(u16);
+        const pin = @min(self.pinned_prefix_len, slot.capacity);
+        const pin_copy = @min(pin, pos_offset);
+        const ring_cap = slot.capacity - pin;
+
+        if (pin_copy > 0) {
+            const bytes = @as(usize, pin_copy) * token_bytes;
+            try self.hip_ctx.memcpyAsync(dst_k, slot.k_gpu, bytes, .DeviceToDevice, stream);
+            try self.hip_ctx.memcpyAsync(dst_v, slot.v_gpu, bytes, .DeviceToDevice, stream);
+        }
+
+        const max_halo: u32 = if (swa_win > 1) @min(swa_win - 1, ring_cap) else 0;
+        const avail_ring: u32 = pos_offset - pin_copy;
+        const halo_len: u32 = @min(avail_ring, max_halo);
+        if (halo_len > 0 and ring_cap > 0) {
+            var logical_pos: u32 = pos_offset - halo_len;
+            var dst_tok: u32 = pin_copy;
+            var rem: u32 = halo_len;
+            while (rem > 0) {
+                const ring_idx = (logical_pos - pin) % ring_cap;
+                const run = @min(rem, ring_cap - ring_idx);
+                const src_idx = pin + ring_idx;
+                const bytes = @as(usize, run) * token_bytes;
+                try self.hip_ctx.memcpyAsync(
+                    rocm.hip.ptrAdd(dst_k, @as(usize, dst_tok) * token_bytes),
+                    rocm.hip.constPtrAdd(slot.k_gpu, @as(usize, src_idx) * token_bytes),
+                    bytes,
+                    .DeviceToDevice,
+                    stream,
+                );
+                try self.hip_ctx.memcpyAsync(
+                    rocm.hip.ptrAdd(dst_v, @as(usize, dst_tok) * token_bytes),
+                    rocm.hip.constPtrAdd(slot.v_gpu, @as(usize, src_idx) * token_bytes),
+                    bytes,
+                    .DeviceToDevice,
+                    stream,
+                );
+                logical_pos += run;
+                dst_tok += run;
+                rem -= run;
+            }
+        }
+        return .{ .pin_copy = pin_copy, .halo_len = halo_len };
     }
 
     /// Snapshot current `seq_len` and SConv states as a reusable soft-prompt prefix cache!

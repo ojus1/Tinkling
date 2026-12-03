@@ -1407,13 +1407,15 @@ pub const HipBlasLt = struct {
         var max_ws: u64 = self.workspace_bytes;
         try checkStatus(self.hipblasLtMatmulPreferenceSetAttribute(pref, @intFromEnum(MatmulPrefAttr.MAX_WORKSPACE_BYTES), &max_ws, @sizeOf(u64)), "MatmulPrefSet(MAX_WS)");
 
-        // Targeted heuristic autotuning strictly for large warmed training GEMMs
-        // (Chunked CE-30 m=1024, V=201024; MoE-128 Chunk-16 m=768..4096; and warmed
-        // full-sequence forward Attn/router projections). Never runs on small prefill/
-        // decode shapes (m < 512) or unwarmed large transposed backward projections.
+        // Targeted heuristic autotuning strictly for canonical aligned GEMM shapes
+        // (Chunked CE-30 m=1024 V=201024; canonical chunk prefill/training m % 128 == 0;
+        // and full-sequence forward Attn/router projections). Never runs on arbitrary
+        // Zipfian MoE expert counts (`m_e % 128 != 0`) or arbitrary prompt tails so real
+        // long-context prompts never stall on 256-candidate live autotuning!
         const work: u128 = @as(u128, key.m) * @as(u128, key.n) * @as(u128, key.k) * @as(u128, key.batch_count);
+        const is_canonical_m: bool = (key.m % 128 == 0) or (key.n >= 65536) or (key.k >= 65536);
         const is_target_shape: bool =
-            (key.m >= 512 and key.m <= 4096 and (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000)) or
+            (key.m >= 512 and key.m <= 4096 and is_canonical_m and (key.n >= 65536 or key.k >= 65536 or work >= 500_000_000)) or
             (key.m > 4096 and (!key.trans_b or key.n <= 128) and work >= 500_000_000);
         const ptrs_safe: bool = a_ptr != null and b_ptr != null and d_ptr != null and
             @intFromPtr(a_ptr.?) != @intFromPtr(d_ptr.?) and

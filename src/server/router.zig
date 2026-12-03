@@ -64,13 +64,13 @@ pub fn dispatch(
             const models = [_]types.SupportedModel{
                 .{
                     .model_name = "thinkingmachines/Inkling-2-Mini",
-                    .max_context_length = 65536,
+                    .max_context_length = 131072,
                     .trainable = true,
                     .sampleable = true,
                 },
                 .{
                     .model_name = "thinkingmachines/TML-d24-varloop-research",
-                    .max_context_length = 65536,
+                    .max_context_length = 131072,
                     .trainable = true,
                     .sampleable = true,
                 },

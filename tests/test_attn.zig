@@ -1483,3 +1483,229 @@ test "Standalone logScale crossing pos=8192 on RX 7900 XTX" {
     try copyDtoH(&gpu.hip, u16, got_y, d_y);
     try std.testing.expect(compareBf16ToRef(got_y, ref_y).rel_l2 < 5e-3);
 }
+
+test "128K Chunked FlashAttention-2 Fwd+Bwd exact parity vs full-sequence (Global & SWA)" {
+    const gpu = try SharedGpu.get();
+    const alloc = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(0x128C_CAFE);
+
+    const T: u32 = 768;
+    const CHUNK: u32 = 256;
+    const H_q: u32 = 24;
+    const H_kv: u32 = 8;
+    const D: u32 = 128;
+    const d_rel: u32 = 16;
+    const rel_extent: u32 = 512;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const h_q = try alloc.alloc(u16, T * H_q * D);
+    defer alloc.free(h_q);
+    const h_k = try alloc.alloc(u16, T * H_kv * D);
+    defer alloc.free(h_k);
+    const h_v = try alloc.alloc(u16, T * H_kv * D);
+    defer alloc.free(h_v);
+    const h_do = try alloc.alloc(u16, T * H_q * D);
+    defer alloc.free(h_do);
+    const h_rs = try alloc.alloc(u16, T * H_q * d_rel);
+    defer alloc.free(h_rs);
+    const h_rp = try alloc.alloc(u16, d_rel * rel_extent);
+    defer alloc.free(h_rp);
+    const h_sink = try alloc.alloc(f32, @as(usize, H_q) * T);
+    defer alloc.free(h_sink);
+
+    fillRandomBf16(&rng, h_q, 0.7);
+    fillRandomBf16(&rng, h_k, 0.7);
+    fillRandomBf16(&rng, h_v, 0.7);
+    fillRandomBf16(&rng, h_do, 0.7);
+    fillRandomBf16(&rng, h_rs, 0.3);
+    fillRandomBf16(&rng, h_rp, 0.3);
+    fillRandomF32(&rng, h_sink, 0.5);
+
+    const d_q = try allocAndCopyHtoD(&gpu.hip, u16, h_q);
+    defer gpu.hip.free(d_q) catch {};
+    const d_k = try allocAndCopyHtoD(&gpu.hip, u16, h_k);
+    defer gpu.hip.free(d_k) catch {};
+    const d_v = try allocAndCopyHtoD(&gpu.hip, u16, h_v);
+    defer gpu.hip.free(d_v) catch {};
+    const d_do = try allocAndCopyHtoD(&gpu.hip, u16, h_do);
+    defer gpu.hip.free(d_do) catch {};
+    const d_rs = try allocAndCopyHtoD(&gpu.hip, u16, h_rs);
+    defer gpu.hip.free(d_rs) catch {};
+    const d_rp = try allocAndCopyHtoD(&gpu.hip, u16, h_rp);
+    defer gpu.hip.free(d_rp) catch {};
+    const d_sink = try allocAndCopyHtoD(&gpu.hip, f32, h_sink);
+    defer gpu.hip.free(d_sink) catch {};
+
+    // Full-sequence reference buffers
+    const d_o_ref = try gpu.hip.malloc(T * H_q * D * @sizeOf(u16));
+    defer gpu.hip.free(d_o_ref) catch {};
+    const d_lse_ref = try gpu.hip.malloc(@as(usize, H_q) * T * @sizeOf(f32));
+    defer gpu.hip.free(d_lse_ref) catch {};
+    const d_D_ref = try gpu.hip.malloc(@as(usize, H_q) * T * @sizeOf(f32));
+    defer gpu.hip.free(d_D_ref) catch {};
+    const d_dq_ref = try gpu.hip.malloc(T * H_q * D * @sizeOf(u16));
+    defer gpu.hip.free(d_dq_ref) catch {};
+    const d_dk_ref = try gpu.hip.malloc(T * H_kv * D * @sizeOf(u16));
+    defer gpu.hip.free(d_dk_ref) catch {};
+    const d_dv_ref = try gpu.hip.malloc(T * H_kv * D * @sizeOf(u16));
+    defer gpu.hip.free(d_dv_ref) catch {};
+    const d_drs_ref = try gpu.hip.malloc(T * H_q * d_rel * @sizeOf(u16));
+    defer gpu.hip.free(d_drs_ref) catch {};
+    const d_dsink_ref = try gpu.hip.malloc(@as(usize, H_q) * T * @sizeOf(f32));
+    defer gpu.hip.free(d_dsink_ref) catch {};
+
+    // Chunked test buffers
+    const d_o_chk = try gpu.hip.malloc(T * H_q * D * @sizeOf(u16));
+    defer gpu.hip.free(d_o_chk) catch {};
+    const d_dq_chk = try gpu.hip.malloc(T * H_q * D * @sizeOf(u16));
+    defer gpu.hip.free(d_dq_chk) catch {};
+    const d_drs_chk = try gpu.hip.malloc(T * H_q * d_rel * @sizeOf(u16));
+    defer gpu.hip.free(d_drs_chk) catch {};
+    const d_dk_f32 = try gpu.hip.malloc(T * H_kv * D * @sizeOf(f32));
+    defer gpu.hip.free(d_dk_f32) catch {};
+    const d_dv_f32 = try gpu.hip.malloc(T * H_kv * D * @sizeOf(f32));
+    defer gpu.hip.free(d_dv_f32) catch {};
+    const d_lse_tile = try gpu.hip.malloc(@as(usize, H_q) * CHUNK * @sizeOf(f32));
+    defer gpu.hip.free(d_lse_tile) catch {};
+    const d_D_tile = try gpu.hip.malloc(@as(usize, H_q) * CHUNK * @sizeOf(f32));
+    defer gpu.hip.free(d_D_tile) catch {};
+    const d_sink_tile = try gpu.hip.malloc(@as(usize, H_q) * CHUNK * @sizeOf(f32));
+    defer gpu.hip.free(d_sink_tile) catch {};
+    const d_dsink_tile = try gpu.hip.malloc(@as(usize, H_q) * CHUNK * @sizeOf(f32));
+    defer gpu.hip.free(d_dsink_tile) catch {};
+
+    const h_sink_tile = try alloc.alloc(f32, @as(usize, H_q) * CHUNK);
+    defer alloc.free(h_sink_tile);
+    const h_o_ref = try alloc.alloc(u16, T * H_q * D);
+    defer alloc.free(h_o_ref);
+    const h_o_chk = try alloc.alloc(u16, T * H_q * D);
+    defer alloc.free(h_o_chk);
+    const h_dq_ref = try alloc.alloc(u16, T * H_q * D);
+    defer alloc.free(h_dq_ref);
+    const h_dq_chk = try alloc.alloc(u16, T * H_q * D);
+    defer alloc.free(h_dq_chk);
+    const h_drs_ref = try alloc.alloc(u16, T * H_q * d_rel);
+    defer alloc.free(h_drs_ref);
+    const h_drs_chk = try alloc.alloc(u16, T * H_q * d_rel);
+    defer alloc.free(h_drs_chk);
+    const h_dk_ref = try alloc.alloc(u16, T * H_kv * D);
+    defer alloc.free(h_dk_ref);
+    const h_dv_ref = try alloc.alloc(u16, T * H_kv * D);
+    defer alloc.free(h_dv_ref);
+    const h_dk_chk = try alloc.alloc(f32, T * H_kv * D);
+    defer alloc.free(h_dk_chk);
+    const h_dv_chk = try alloc.alloc(f32, T * H_kv * D);
+    defer alloc.free(h_dv_chk);
+
+    const modes = [_]u32{ 0, 384 }; // Global & SWA-384
+    for (modes) |sw| {
+        const cfg = attn.FlashAttnConfig{
+            .T = T,
+            .H_q = H_q,
+            .H_kv = H_kv,
+            .D = D,
+            .rel_extent = rel_extent,
+            .d_rel = d_rel,
+            .sliding_window = sw,
+            .scale = scale,
+        };
+        try gpu.kernels.flashAttnFwd(.{
+            .q = d_q, .k = d_k, .v = d_v,
+            .rel_states = d_rs, .rel_proj = d_rp, .sink = d_sink,
+            .o = d_o_ref, .lse = d_lse_ref,
+        }, cfg, null);
+        try gpu.kernels.flashAttnBwd(.{
+            .q = d_q, .k = d_k, .v = d_v, .o = d_o_ref, .do = d_do,
+            .lse = d_lse_ref, .d_buf = d_D_ref,
+            .rel_states = d_rs, .rel_proj = d_rp, .sink = d_sink,
+            .dq = d_dq_ref, .dk = d_dk_ref, .dv = d_dv_ref,
+            .d_rel_states = d_drs_ref, .d_sink = d_dsink_ref,
+        }, cfg, null);
+
+        // Run chunked fwd + chunked bwd (Q tiles of 256 against full K/V, K tiles of 256 accumulating across Q tiles!)
+        var q_off: u32 = 0;
+        var q_idx: u32 = 0;
+        while (q_off < T) : ({ q_off += CHUNK; q_idx += 1; }) {
+            for (0..H_q) |h| {
+                @memcpy(h_sink_tile[h * CHUNK ..][0..CHUNK], h_sink[h * T + q_off ..][0..CHUNK]);
+            }
+            try gpu.hip.memcpyHtoD(d_sink_tile, std.mem.sliceAsBytes(h_sink_tile));
+
+            const q_p = rocm.hip.constPtrAdd(d_q, @as(usize, q_off) * H_q * D * @sizeOf(u16)).?;
+            const do_p = rocm.hip.constPtrAdd(d_do, @as(usize, q_off) * H_q * D * @sizeOf(u16)).?;
+            const rs_p = rocm.hip.constPtrAdd(d_rs, @as(usize, q_off) * H_q * d_rel * @sizeOf(u16)).?;
+            const o_p = rocm.hip.ptrAdd(d_o_chk, @as(usize, q_off) * H_q * D * @sizeOf(u16)).?;
+            const dq_p = rocm.hip.ptrAdd(d_dq_chk, @as(usize, q_off) * H_q * D * @sizeOf(u16)).?;
+            const drs_p = rocm.hip.ptrAdd(d_drs_chk, @as(usize, q_off) * H_q * d_rel * @sizeOf(u16)).?;
+
+            if (sw > 0) {
+                try gpu.kernels.flashAttnFwdSwaKvChunk(q_p, d_k, d_v, rs_p, d_rp, d_sink_tile, o_p, d_lse_tile, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, sw, scale, false, null);
+            } else {
+                try gpu.kernels.flashAttnFwdGlobalKvChunk(q_p, d_k, d_v, rs_p, d_rp, d_sink_tile, o_p, d_lse_tile, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, scale, false, null);
+            }
+            try gpu.kernels.flashAttnBwdPreprocess(o_p, do_p, d_lse_tile, d_sink_tile, d_D_tile, d_dsink_tile, CHUNK, H_q, D, null);
+            try gpu.kernels.flashAttnBwdDqKvChunk(q_p, d_k, d_v, do_p, d_lse_tile, d_D_tile, rs_p, d_rp, dq_p, drs_p, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, sw, scale, null);
+            // Accumulate dK/dV across all K chunks [0..T) from this Q chunk
+            try gpu.kernels.flashAttnBwdDkvChunkF32(q_p, d_k, d_v, do_p, d_lse_tile, d_D_tile, rs_p, d_rp, d_dk_f32, d_dv_f32, CHUNK, q_off, T, 0, H_q, H_kv, rel_extent, sw, scale, q_idx > 0, null);
+        }
+        try gpu.hip.deviceSynchronize();
+
+        try copyDtoH(&gpu.hip, u16, h_o_ref, d_o_ref);
+        try copyDtoH(&gpu.hip, u16, h_o_chk, d_o_chk);
+        try copyDtoH(&gpu.hip, u16, h_dq_ref, d_dq_ref);
+        try copyDtoH(&gpu.hip, u16, h_dq_chk, d_dq_chk);
+        try copyDtoH(&gpu.hip, u16, h_drs_ref, d_drs_ref);
+        try copyDtoH(&gpu.hip, u16, h_drs_chk, d_drs_chk);
+        try copyDtoH(&gpu.hip, u16, h_dk_ref, d_dk_ref);
+        try copyDtoH(&gpu.hip, u16, h_dv_ref, d_dv_ref);
+        try copyDtoH(&gpu.hip, f32, h_dk_chk, d_dk_f32);
+        try copyDtoH(&gpu.hip, f32, h_dv_chk, d_dv_f32);
+
+        const ref_o_f32 = try alloc.alloc(f32, h_o_ref.len);
+        defer alloc.free(ref_o_f32);
+        const ref_dq_f32 = try alloc.alloc(f32, h_dq_ref.len);
+        defer alloc.free(ref_dq_f32);
+        const ref_drs_f32 = try alloc.alloc(f32, h_drs_ref.len);
+        defer alloc.free(ref_drs_f32);
+        const ref_dk_f32 = try alloc.alloc(f32, h_dk_ref.len);
+        defer alloc.free(ref_dk_f32);
+        const ref_dv_f32 = try alloc.alloc(f32, h_dv_ref.len);
+        defer alloc.free(ref_dv_f32);
+        for (h_o_ref, 0..) |x, idx| ref_o_f32[idx] = bf16ToF32(x);
+        for (h_dq_ref, 0..) |x, idx| ref_dq_f32[idx] = bf16ToF32(x);
+        for (h_drs_ref, 0..) |x, idx| ref_drs_f32[idx] = bf16ToF32(x);
+        for (h_dk_ref, 0..) |x, idx| ref_dk_f32[idx] = bf16ToF32(x);
+        for (h_dv_ref, 0..) |x, idx| ref_dv_f32[idx] = bf16ToF32(x);
+
+        const e_o = compareBf16ToRef(h_o_chk, ref_o_f32).rel_l2;
+        const e_dq = compareBf16ToRef(h_dq_chk, ref_dq_f32).rel_l2;
+        const e_drs = compareBf16ToRef(h_drs_chk, ref_drs_f32).rel_l2;
+        const e_dk = compareF32ToRef(h_dk_chk, ref_dk_f32).rel_l2;
+        const e_dv = compareF32ToRef(h_dv_chk, ref_dv_f32).rel_l2;
+        if (e_o >= 2e-3 or e_dq >= 5e-3 or e_drs >= 5e-3 or e_dk >= 5e-3 or e_dv >= 5e-3) {
+            std.debug.print("CHUNK PARITY sw={d}: O={e:.3} dQ={e:.3} dRS={e:.3} dK={e:.3} dV={e:.3}\n", .{ sw, e_o, e_dq, e_drs, e_dk, e_dv });
+            var first_bad: usize = h_drs_chk.len;
+            var max_d: f32 = 0.0;
+            for (h_drs_chk, 0..) |x, idx| {
+                const diff = @abs(bf16ToF32(x) - ref_drs_f32[idx]);
+                if (std.math.isNan(diff) or diff > 0.05) {
+                    if (first_bad == h_drs_chk.len) first_bad = idx;
+                }
+                if (diff > max_d or std.math.isNan(diff)) max_d = diff;
+            }
+            if (first_bad < h_drs_chk.len) {
+                const t_bad = first_bad / (H_q * d_rel);
+                const h_bad = (first_bad / d_rel) % H_q;
+                const u_bad = first_bad % d_rel;
+                std.debug.print("  first_bad idx={d} (t={d}, h={d}, u={d}): ref={d:.5} chk={d:.5} max_d={e:.3}\n", .{
+                    first_bad, t_bad, h_bad, u_bad, ref_drs_f32[first_bad], bf16ToF32(h_drs_chk[first_bad]), max_d,
+                });
+            }
+        }
+        try std.testing.expect(e_o < 2e-3);
+        try std.testing.expect(e_dq < 5e-3);
+        try std.testing.expect(e_drs < 5e-3);
+        try std.testing.expect(e_dk < 5e-3);
+        try std.testing.expect(e_dv < 5e-3);
+    }
+}

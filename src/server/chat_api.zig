@@ -1039,7 +1039,8 @@ fn runChatGeneration(
     live_sink: ?*LiveSseSink,
 ) !GenOutput {
     const prompt_ids = try tok.encode(allocator, prompt_text);
-    errdefer allocator.free(prompt_ids);
+    var owns_prompt_ids = true;
+    errdefer if (owns_prompt_ids) allocator.free(prompt_ids);
     const prompt_len = prompt_ids.len;
     if (live_sink) |ls| {
         ls.prompt_tokens_count = prompt_len;
@@ -1055,18 +1056,28 @@ fn runChatGeneration(
         if (tok.id_end_message) |id| try stop_ids.append(allocator, id);
     }
 
+    const owned_stop_ids = try stop_ids.toOwnedSlice(allocator);
+    var owns_req_fields = true;
+    const base_model_dup = try allocator.dupe(u8, model_name);
+    errdefer if (owns_req_fields) allocator.free(base_model_dup);
+    const model_id_dup = if (scheduler.lookupModelSpec(model_name) != null) try allocator.dupe(u8, model_name) else null;
+    errdefer if (owns_req_fields) if (model_id_dup) |m| allocator.free(m);
+    errdefer if (owns_req_fields) allocator.free(owned_stop_ids);
+    const grammar_spec_dup = if (grammar_spec) |gs| try allocator.dupe(u8, gs) else null;
+    errdefer if (owns_req_fields) if (grammar_spec_dup) |g| allocator.free(g);
+
     const req = types.ParsedSampleRequest{
-        .base_model = try allocator.dupe(u8, model_name),
-        .model_id = if (scheduler.lookupModelSpec(model_name) != null) try allocator.dupe(u8, model_name) else null,
+        .base_model = base_model_dup,
+        .model_id = model_id_dup,
         .num_samples = 1,
         .prompt_tokens = prompt_ids,
         .max_tokens = @max(max_tokens, 1),
         .temperature = temperature,
         .top_p = top_p,
         .seed = seed,
-        .stop_tokens = try stop_ids.toOwnedSlice(allocator),
+        .stop_tokens = owned_stop_ids,
         .grammar_kind = grammar_kind,
-        .grammar_spec = if (grammar_spec) |gs| try allocator.dupe(u8, gs) else null,
+        .grammar_spec = grammar_spec_dup,
         .grammar_trigger_token = grammar_trigger_tok,
         .on_token = if (live_sink != null) LiveSseSink.onTokenCallback else null,
         .on_token_ctx = if (live_sink) |ls| @ptrCast(ls) else null,
@@ -1080,6 +1091,9 @@ fn runChatGeneration(
     defer if (live_sink) |ls| ls.detachAsync();
 
     const req_id = try scheduler.submitJob(.{ .sample = req }, null);
+    // Scheduler now owns `req` (including `prompt_ids`, `owned_stop_ids`, and duped strings)
+    owns_prompt_ids = false;
+    owns_req_fields = false;
     defer scheduler.allocator.free(req_id);
 
     const outcome = try scheduler.retrieveFutureWait(allocator, req_id, 600_000);
