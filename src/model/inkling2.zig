@@ -222,12 +222,14 @@ const HelperKernels = struct {
     fn_moe_router_gemv_t1: rocm.hip.hipFunction_t,
     fn_moe_router_topk_t1: rocm.hip.hipFunction_t,
     fn_flash_attn_decode_graph_t1: rocm.hip.hipFunction_t,
-    // Batched B <= 4 shared-prefix GRPO decode kernels loaded from `attn.ops_mod`
+    // Batched B <= 8 shared-prefix GRPO & DSpark verify kernels loaded from `attn.ops_mod`
     fn_gemv_attn_in_b: rocm.hip.hipFunction_t,
     fn_gemv_gated_wo_b: rocm.hip.hipFunction_t,
     fn_gemv_lm_head_b: rocm.hip.hipFunction_t,
+    fn_gemv_lm_head_sample_stage1_b: rocm.hip.hipFunction_t,
     fn_moe_router_gemv_b: rocm.hip.hipFunction_t,
     fn_moe_batch_dedup_experts: rocm.hip.hipFunction_t,
+    fn_moe_router_topk_dedup_b: rocm.hip.hipFunction_t,
     fn_moe_decode_w13_swiglu_dedup_b: rocm.hip.hipFunction_t,
     fn_moe_decode_w2_reduce_dedup_b: rocm.hip.hipFunction_t,
     fn_attn_prep_kv_b: rocm.hip.hipFunction_t,
@@ -297,8 +299,10 @@ const HelperKernels = struct {
             .fn_gemv_attn_in_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_attn_in_b"),
             .fn_gemv_gated_wo_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_gated_wo_b"),
             .fn_gemv_lm_head_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_lm_head_b"),
+            .fn_gemv_lm_head_sample_stage1_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "gemv_lm_head_sample_stage1_b"),
             .fn_moe_router_gemv_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_gemv_b"),
             .fn_moe_batch_dedup_experts = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_batch_dedup_experts"),
+            .fn_moe_router_topk_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_topk_dedup_b"),
             .fn_moe_decode_w13_swiglu_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w13_swiglu_dedup_b"),
             .fn_moe_decode_w2_reduce_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w2_reduce_dedup_b"),
             .fn_attn_prep_kv_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_b"),
@@ -1549,8 +1553,16 @@ const HelperKernels = struct {
             @ptrCast(&a_d),   @ptrCast(&a_mq),  @ptrCast(&a_mg),  @ptrCast(&a_mr),  @ptrCast(&a_ms),
             @ptrCast(&a_mk),  @ptrCast(&a_mv),  @ptrCast(&a_mkd), @ptrCast(&a_mvd),
         };
-        const smem: u32 = B * D * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_gemv_attn_in_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_gemv_attn_in_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    inline fn computeWoKTile(B: u32, K: u32) u32 {
+        const full_bytes: usize = @as(usize, B) * @as(usize, K) * @sizeOf(u16);
+        if (full_bytes <= 16384) return K;
+        const max_tile: u32 = @intCast((16384 / (@as(usize, B) * @sizeOf(u16))) & ~@as(usize, 255));
+        const clamped_max: u32 = @max(@as(u32, 256), max_tile);
+        if ((K & 511) == 0 and (K >> 1) <= clamped_max) return K >> 1;
+        return @min(K, clamped_max);
     }
 
     fn gemvGatedWoB(
@@ -1571,6 +1583,7 @@ const HelperKernels = struct {
         stream: rocm.hip.hipStream_t,
     ) !void {
         if (B == 0 or D == 0) return;
+        const k_tile = computeWoKTile(B, K);
         var p_a = attn_out;
         var p_g = gate_pre;
         var p_w = wo;
@@ -1582,15 +1595,17 @@ const HelperKernels = struct {
         var a_b = B;
         var a_d = D;
         var a_k = K;
+        var a_kt = k_tile;
         var a_kc = K_conv;
         var a_upd: u32 = if (update_state) 1 else 0;
         var params = [_]?*anyopaque{
             @ptrCast(&p_a),  @ptrCast(&p_g),  @ptrCast(&p_w),  @ptrCast(&p_o),
             @ptrCast(&p_sw), @ptrCast(&p_st), @ptrCast(&p_ri), @ptrCast(&p_ro),
-            @ptrCast(&a_b),  @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kc), @ptrCast(&a_upd),
+            @ptrCast(&a_b),  @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kt),
+            @ptrCast(&a_kc), @ptrCast(&a_upd),
         };
         const gx: u32 = (D + 7) / 8;
-        const smem: u32 = B * K * @sizeOf(u16);
+        const smem: u32 = B * k_tile * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
 
@@ -1618,8 +1633,118 @@ const HelperKernels = struct {
             @ptrCast(&a_v), @ptrCast(&a_d), @ptrCast(&a_sc),
         };
         const gx: u32 = (V + 15) / 16;
-        const smem: u32 = B * D * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
+    fn gemvLmHeadSampleLseB(
+        self: *const HelperKernels,
+        B: u32,
+        x: ?*const anyopaque,
+        w: ?*const anyopaque,
+        io_params: ?*const anyopaque,
+        io_mode: u32,
+        part_max: ?*anyopaque,
+        part_key: ?*anyopaque,
+        part_idx: ?*anyopaque,
+        part_pick_s: ?*anyopaque,
+        part_sum: ?*anyopaque,
+        out_pairs: ?*anyopaque,
+        V: u32,
+        D: u32,
+        softcap: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or V == 0) return;
+        const n_parts: u32 = @min(@as(u32, 384), (V + 15) / 16);
+        var p_x = x;
+        var p_w = w;
+        var p_io = io_params;
+        var p_pm = part_max;
+        var p_pk = part_key;
+        var p_pi = part_idx;
+        var p_ps_s = part_pick_s;
+        var p_ps = part_sum;
+        var a_b = B;
+        var a_v = V;
+        var a_d = D;
+        var a_sc = softcap;
+        var a_iom = io_mode;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_x),    @ptrCast(&p_w),   @ptrCast(&p_io),   @ptrCast(&p_pm),
+            @ptrCast(&p_pk),   @ptrCast(&p_pi),  @ptrCast(&p_ps_s), @ptrCast(&p_ps),
+            @ptrCast(&a_b),    @ptrCast(&a_v),   @ptrCast(&a_d),    @ptrCast(&a_sc),
+            @ptrCast(&a_iom),
+        };
+        try self.hip_ctx.launchKernel(self.fn_gemv_lm_head_sample_stage1_b, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params1);
+
+        var p_pm2: ?*const anyopaque = part_max;
+        var p_pk2: ?*const anyopaque = part_key;
+        var p_pi2: ?*const anyopaque = part_idx;
+        var p_ps_s2: ?*const anyopaque = part_pick_s;
+        var p_ps2: ?*const anyopaque = part_sum;
+        var p_op = out_pairs;
+        var a_np = n_parts;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_pm2), @ptrCast(&p_pk2), @ptrCast(&p_pi2), @ptrCast(&p_ps_s2),
+            @ptrCast(&p_ps2), @ptrCast(&p_op),  @ptrCast(&a_np),
+        };
+        try self.hip_ctx.launchKernel(self.fn_logits_sample_stage2_b, .{ 1, B, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
+    }
+
+    fn moeRouterGemvTopkDedupB(
+        self: *const HelperKernels,
+        B: u32,
+        x_bf16: ?*const anyopaque,
+        router_w: ?*const anyopaque,
+        gate_bias: ?*const anyopaque,
+        sig_buf: ?*anyopaque,
+        sel_buf: ?*anyopaque,
+        topk_indices: ?*anyopaque,
+        topk_weights: ?*anyopaque,
+        uniq_exp: ?*anyopaque,
+        uniq_bmask: ?*anyopaque,
+        uniq_kslot: ?*anyopaque,
+        n_uniq_out: ?*anyopaque,
+        D: u32,
+        E: u32,
+        K: u32,
+        route_scale: f32,
+        stream: rocm.hip.hipStream_t,
+    ) !void {
+        if (B == 0 or E == 0 or K == 0) return;
+        var p_x = x_bf16;
+        var p_rw = router_w;
+        var p_gb = gate_bias;
+        var p_sig = sig_buf;
+        var p_sel = sel_buf;
+        var a_b = B;
+        var a_d = D;
+        var a_e = E;
+        var params1 = [_]?*anyopaque{
+            @ptrCast(&p_x), @ptrCast(&p_rw), @ptrCast(&p_gb), @ptrCast(&p_sig), @ptrCast(&p_sel),
+            @ptrCast(&a_b), @ptrCast(&a_d),  @ptrCast(&a_e),
+        };
+        const gx: u32 = (E + 1) / 2;
+        try self.hip_ctx.launchKernel(self.fn_moe_router_gemv_b, .{ gx, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params1);
+
+        var p_sig2: ?*const anyopaque = sig_buf;
+        var p_sel2: ?*const anyopaque = sel_buf;
+        var p_ti = topk_indices;
+        var p_tw = topk_weights;
+        var p_ue = uniq_exp;
+        var p_um = uniq_bmask;
+        var p_uk = uniq_kslot;
+        var p_nu = n_uniq_out;
+        var a_b2 = B;
+        var a_ei: i32 = @intCast(E);
+        var a_ki: i32 = @intCast(K);
+        var a_rs = route_scale;
+        var params2 = [_]?*anyopaque{
+            @ptrCast(&p_sig2), @ptrCast(&p_sel2), @ptrCast(&p_ti), @ptrCast(&p_tw),
+            @ptrCast(&p_ue),   @ptrCast(&p_um),   @ptrCast(&p_uk), @ptrCast(&p_nu),
+            @ptrCast(&a_b2),   @ptrCast(&a_ei),   @ptrCast(&a_ki), @ptrCast(&a_rs),
+        };
+        try self.hip_ctx.launchKernel(self.fn_moe_router_topk_dedup_b, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params2);
     }
 
     fn moeRouterGemvTopkB(
@@ -1652,8 +1777,7 @@ const HelperKernels = struct {
             @ptrCast(&a_b), @ptrCast(&a_d),  @ptrCast(&a_e),
         };
         const gx: u32 = (E + 1) / 2;
-        const smem: u32 = B * D * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_moe_router_gemv_b, .{ gx, 1, 1 }, .{ 64, 1, 1 }, smem, stream, &params1);
+        try self.hip_ctx.launchKernel(self.fn_moe_router_gemv_b, .{ gx, 1, 1 }, .{ 64, 1, 1 }, 0, stream, &params1);
 
         var p_sig2: ?*const anyopaque = sig_buf;
         var p_sel2: ?*const anyopaque = sel_buf;
@@ -1738,8 +1862,7 @@ const HelperKernels = struct {
         };
         const gx: u32 = @intCast((@as(usize, @intCast(I)) + 7) / 8);
         const gy: u32 = B * @as(u32, @intCast(K_top));
-        const smem: u32 = B * @as(u32, @intCast(D)) * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_moe_decode_w13_swiglu_dedup_b, .{ gx, gy, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w13_swiglu_dedup_b, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn moeDecodeW2ReduceDedupB(
@@ -1785,8 +1908,7 @@ const HelperKernels = struct {
             @ptrCast(&a_i),   @ptrCast(&a_k),   @ptrCast(&a_fmt), @ptrCast(&a_den),
         };
         const gx: u32 = @intCast((@as(usize, @intCast(D)) + 7) / 8);
-        const smem: u32 = B * @as(u32, @intCast(I)) * @sizeOf(u16);
-        try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_dedup_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w2_reduce_dedup_b, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn attnPrepKvB(
@@ -2344,6 +2466,7 @@ const HelperKernels = struct {
         stream: rocm.hip.hipStream_t,
     ) !void {
         if (T == 0 or D == 0) return;
+        const k_tile = computeWoKTile(T, K);
         var p_a = attn_out;
         var p_g = gate_pre;
         var p_w = wo;
@@ -2355,15 +2478,17 @@ const HelperKernels = struct {
         var a_t = T;
         var a_d = D;
         var a_k = K;
+        var a_kt = k_tile;
         var a_kc = K_conv;
         var a_upd: u32 = if (update_state) 1 else 0;
         var params = [_]?*anyopaque{
             @ptrCast(&p_a),  @ptrCast(&p_g),  @ptrCast(&p_w),  @ptrCast(&p_sw),
             @ptrCast(&p_st), @ptrCast(&p_tr), @ptrCast(&p_ri), @ptrCast(&p_ro),
-            @ptrCast(&a_t),  @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kc), @ptrCast(&a_upd),
+            @ptrCast(&a_t),  @ptrCast(&a_d),  @ptrCast(&a_k),  @ptrCast(&a_kt),
+            @ptrCast(&a_kc), @ptrCast(&a_upd),
         };
         const gx: u32 = (D + 7) / 8;
-        const smem: u32 = T * K * @sizeOf(u16);
+        const smem: u32 = T * k_tile * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_gemv_gated_wo_seq_t, .{ gx, 1, 1 }, .{ 256, 1, 1 }, smem, stream, &params);
     }
 
@@ -7771,7 +7896,6 @@ pub const Inkling2Engine = struct {
         // Final BlockAttnRes + Final RMSNorm + Last-token LM head + softcap(30.0)
         const cap = self.cfg.final_logit_softcapping;
         const last_norm_bf16 = try self.arena.alloc(@as(usize, D) * @sizeOf(u16));
-        const logits_gpu = try self.arena.alloc(@as(usize, V) * @sizeOf(f32));
         if (T == 1 and D <= 4096 and cur_n_blocks + 1 <= 16 and (self.active_spec_hooks == null or readonly_cache)) {
             try self.helpers.blockAttnResT1(
                 cur_blocks, cur_h, self.weights.final_query_f32, null,
@@ -7799,19 +7923,21 @@ pub const Inkling2Engine = struct {
             // DSpark Tap #3 (visit 48 = post final BlockAttnRes + final RMSNorm!)
             try sh.dspark.captureTapBf16(final_norm_all_bf16, sh.taps_gpu, T, 3, self.compute_stream);
             if (sh.verify_picks_out) |vp| {
-                // Batched T<=8 LM head + GPU greedy + exact softcap30 logprob (0 [T,V] D2H copy!)
-                const all_logits_f32 = try self.arena.alloc(@as(usize, T) * V * @sizeOf(f32));
                 if (T <= 8 and D <= 4096 and graph_pos_gpu != null and graph_out_pair_gpu != null) {
-                    // Graph-captured Wave32 v_dot2 LM head + fused softcap + batched GPU greedy FP64-LSE!
-                    try self.helpers.gemvLmHeadB(T, final_norm_all_bf16, self.weights.lm_head_w, all_logits_f32, V, D, cap, self.compute_stream);
-                    const part_max = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f32));
-                    const part_key = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f32));
-                    const part_idx = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(u32));
-                    const part_pick_s = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f32));
-                    const part_sum = try self.arena.alloc(@as(usize, T) * 256 * @sizeOf(f64));
-                    try self.helpers.logitsSampleLseB(T, all_logits_f32, graph_pos_gpu, part_max, part_key, part_idx, part_pick_s, part_sum, graph_out_pair_gpu, V, self.compute_stream);
+                    // Fused 384-WG Wave32 v_dot2 LM head + online softcap + exact FP64-LSE greedy (0 [T,V] logits traffic!)
+                    const part_max = try self.arena.alloc(@as(usize, T) * 384 * @sizeOf(f32));
+                    const part_key = try self.arena.alloc(@as(usize, T) * 384 * @sizeOf(f32));
+                    const part_idx = try self.arena.alloc(@as(usize, T) * 384 * @sizeOf(u32));
+                    const part_pick_s = try self.arena.alloc(@as(usize, T) * 384 * @sizeOf(f32));
+                    const part_sum = try self.arena.alloc(@as(usize, T) * 384 * @sizeOf(f64));
+                    try self.helpers.gemvLmHeadSampleLseB(
+                        T, final_norm_all_bf16, self.weights.lm_head_w, graph_pos_gpu, 0,
+                        part_max, part_key, part_idx, part_pick_s, part_sum, graph_out_pair_gpu,
+                        V, D, cap, self.compute_stream,
+                    );
                     return;
                 }
+                const all_logits_f32 = try self.arena.alloc(@as(usize, T) * V * @sizeOf(f32));
                 if (T <= 8 and D <= 4096) {
                     try self.helpers.gemvLmHeadB(T, final_norm_all_bf16, self.weights.lm_head_w, all_logits_f32, V, D, 0.0, self.compute_stream);
                 } else {
@@ -7829,6 +7955,45 @@ pub const Inkling2Engine = struct {
             try self.helpers.rmsnormF32ToBf16T1(1, last_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
         }
 
+        if (D <= 4096 and save_logits_gpu == null and greedy_pick_out != null) {
+            const gp = greedy_pick_out.?;
+            const io_gpu: *anyopaque = if (graph_pos_gpu != null)
+                self.decode_graph_io_gpu.?
+            else blk: {
+                const buf = try self.ensureDecodeGraphIoGpu();
+                const host_io = try self.ensurePinnedSampleIo();
+                host_io[0] = pos_offset;
+                host_io[1] = gpu_sample_spec.inv_temp_bits;
+                host_io[2] = @truncate(gpu_sample_spec.step_seed);
+                host_io[3] = @truncate(gpu_sample_spec.step_seed >> 32);
+                try self.hip_ctx.memcpyAsync(buf, @ptrCast(host_io), 4 * @sizeOf(u32), .HostToDevice, self.compute_stream);
+                break :blk buf;
+            };
+            const part_max = try self.arena.alloc(384 * @sizeOf(f32));
+            const part_key = try self.arena.alloc(384 * @sizeOf(f32));
+            const part_idx = try self.arena.alloc(384 * @sizeOf(u32));
+            const part_pick_s = try self.arena.alloc(384 * @sizeOf(f32));
+            const part_sum = try self.arena.alloc(384 * @sizeOf(f64));
+            const out_pair = if (graph_out_pair_gpu) |gop| gop else try self.arena.alloc(2 * @sizeOf(u32));
+            try self.helpers.gemvLmHeadSampleLseB(
+                1, last_norm_bf16, self.weights.lm_head_w, io_gpu, 1,
+                part_max, part_key, part_idx, part_pick_s, part_sum, out_pair,
+                V, D, cap, self.compute_stream,
+            );
+            if (graph_out_pair_gpu != null) {
+                return;
+            }
+            const host_pair = try self.ensurePinnedSamplePair();
+            try self.hip_ctx.memcpyAsync(@ptrCast(host_pair), out_pair, 2 * @sizeOf(u32), .DeviceToHost, self.compute_stream);
+            try self.hip_ctx.streamSynchronize(self.compute_stream);
+            gp.* = .{
+                .token = host_pair[0],
+                .logprob = @bitCast(host_pair[1]),
+            };
+            return;
+        }
+
+        const logits_gpu = try self.arena.alloc(@as(usize, V) * @sizeOf(f32));
         if (D <= 4096) {
             // Custom 4-rows/warp Wave32 BF16 GEMV + fused softcap on GPU (bypasses slow M=1 hipBLASLt & CPU tanh!)
             try self.helpers.gemvLmHeadT1(last_norm_bf16, self.weights.lm_head_w, logits_gpu, V, D, cap, self.compute_stream);
@@ -8427,16 +8592,12 @@ pub const Inkling2Engine = struct {
         const n_uniq_buf = try self.arena.alloc(@sizeOf(u32));
         const act_bf16 = try self.arena.alloc(max_slots * I * @sizeOf(u16));
 
-        try self.helpers.moeRouterGemvTopkB(
+        try self.helpers.moeRouterGemvTopkDedupB(
             B, x_bf16, lw.router_w, lw.router_bias_f32,
             sig_buf, sel_buf, topk_idx, topk_w,
+            uniq_exp, uniq_bmask, uniq_kslot, n_uniq_buf,
             @intCast(D), @intCast(E), @intCast(K_top),
             self.cfg.route_scale, self.compute_stream,
-        );
-
-        try self.helpers.moeBatchDedupExperts(
-            topk_idx, uniq_exp, uniq_bmask, uniq_kslot, n_uniq_buf,
-            B, @intCast(K_top), self.compute_stream,
         );
 
         const fmt_i: i32 = switch (lw.expert_format) {
@@ -8501,7 +8662,6 @@ pub const Inkling2Engine = struct {
         }
 
         const last_norm_bf16 = try self.arena.alloc(@as(usize, B) * D * @sizeOf(u16));
-        const logits_gpu = try self.arena.alloc(@as(usize, B) * V * @sizeOf(f32));
         if (cur_n_blocks + 1 <= 16) {
             try self.helpers.blockAttnResB(
                 B, cur_blocks, cur_h, self.weights.final_query_f32, null,
@@ -8515,14 +8675,16 @@ pub const Inkling2Engine = struct {
             try self.helpers.rmsnormF32ToBf16B(B, 1, final_res_f32, self.weights.final_norm_w, last_norm_bf16, null, null, null, null, null, null, D, self.cfg.rms_norm_eps, self.compute_stream);
         }
 
-        try self.helpers.gemvLmHeadB(B, last_norm_bf16, self.weights.lm_head_w, logits_gpu, V, D, self.cfg.final_logit_softcapping, self.compute_stream);
-
-        const part_max = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f32));
-        const part_key = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f32));
-        const part_idx = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(u32));
-        const part_pick_s = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f32));
-        const part_sum = try self.arena.alloc(@as(usize, B) * 256 * @sizeOf(f64));
-        try self.helpers.logitsSampleLseB(B, logits_gpu, batch_io_gpu, part_max, part_key, part_idx, part_pick_s, part_sum, batch_out_pairs_gpu, V, self.compute_stream);
+        const part_max = try self.arena.alloc(@as(usize, B) * 384 * @sizeOf(f32));
+        const part_key = try self.arena.alloc(@as(usize, B) * 384 * @sizeOf(f32));
+        const part_idx = try self.arena.alloc(@as(usize, B) * 384 * @sizeOf(u32));
+        const part_pick_s = try self.arena.alloc(@as(usize, B) * 384 * @sizeOf(f32));
+        const part_sum = try self.arena.alloc(@as(usize, B) * 384 * @sizeOf(f64));
+        try self.helpers.gemvLmHeadSampleLseB(
+            B, last_norm_bf16, self.weights.lm_head_w, batch_io_gpu, 0,
+            part_max, part_key, part_idx, part_pick_s, part_sum, batch_out_pairs_gpu,
+            V, D, self.cfg.final_logit_softcapping, self.compute_stream,
+        );
     }
 };
 
