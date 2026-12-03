@@ -217,6 +217,8 @@ const HelperKernels = struct {
     fn_sconv_static_res_t1: rocm.hip.hipFunction_t,
     fn_msg_gate_down_t1: rocm.hip.hipFunction_t,
     fn_msg_gate_mix_t1: rocm.hip.hipFunction_t,
+    fn_msg_gate_down_b: rocm.hip.hipFunction_t,
+    fn_msg_gate_mix_b: rocm.hip.hipFunction_t,
     fn_block_attn_res_t1: rocm.hip.hipFunction_t,
     fn_block_attn_res_dual_t1: rocm.hip.hipFunction_t,
     fn_moe_router_gemv_t1: rocm.hip.hipFunction_t,
@@ -291,6 +293,8 @@ const HelperKernels = struct {
             .fn_sconv_static_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "sconv_static_res_t1"),
             .fn_msg_gate_down_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_down_t1"),
             .fn_msg_gate_mix_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_mix_t1"),
+            .fn_msg_gate_down_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_down_b"),
+            .fn_msg_gate_mix_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "msg_gate_mix_b"),
             .fn_block_attn_res_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "block_attn_res_t1"),
             .fn_block_attn_res_dual_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "block_attn_res_dual_t1"),
             .fn_moe_router_gemv_t1 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_gemv_t1"),
@@ -1307,12 +1311,15 @@ const HelperKernels = struct {
         m2: ?*const anyopaque,
         dw2: ?*const anyopaque,
         gl2: ?*anyopaque,
+        h_stride_d: u32,
+        m_stride_d: u32,
         D: u32,
         R: u32,
         eps: f32,
         stream: rocm.hip.hipStream_t,
     ) !void {
         if (B == 0 or n_gates == 0 or D == 0 or R == 0) return;
+        const gx: u32 = (R + 1) / 2;
         var p_h0 = h0;
         var p_m0 = m0;
         var p_dw0 = dw0;
@@ -1328,14 +1335,27 @@ const HelperKernels = struct {
         var a_d = D;
         var a_r = R;
         var a_eps = eps;
-        var params = [_]?*anyopaque{
-            @ptrCast(&p_h0),  @ptrCast(&p_m0),  @ptrCast(&p_dw0), @ptrCast(&p_gl0),
-            @ptrCast(&p_h1),  @ptrCast(&p_m1),  @ptrCast(&p_dw1), @ptrCast(&p_gl1),
-            @ptrCast(&p_h2),  @ptrCast(&p_m2),  @ptrCast(&p_dw2), @ptrCast(&p_gl2),
-            @ptrCast(&a_d),   @ptrCast(&a_r),   @ptrCast(&a_eps),
-        };
-        const gx: u32 = (R + 1) / 2;
-        try self.hip_ctx.launchKernel(self.fn_msg_gate_down_t1, .{ gx, n_gates, B }, .{ 64, 1, 1 }, 0, stream, &params);
+        if (B == 1) {
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h0),  @ptrCast(&p_m0),  @ptrCast(&p_dw0), @ptrCast(&p_gl0),
+                @ptrCast(&p_h1),  @ptrCast(&p_m1),  @ptrCast(&p_dw1), @ptrCast(&p_gl1),
+                @ptrCast(&p_h2),  @ptrCast(&p_m2),  @ptrCast(&p_dw2), @ptrCast(&p_gl2),
+                @ptrCast(&a_d),   @ptrCast(&a_r),   @ptrCast(&a_eps),
+            };
+            try self.hip_ctx.launchKernel(self.fn_msg_gate_down_t1, .{ gx, n_gates, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
+        } else {
+            var a_b = B;
+            var a_hs = h_stride_d;
+            var a_ms = m_stride_d;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h0),  @ptrCast(&p_m0),  @ptrCast(&p_dw0), @ptrCast(&p_gl0),
+                @ptrCast(&p_h1),  @ptrCast(&p_m1),  @ptrCast(&p_dw1), @ptrCast(&p_gl1),
+                @ptrCast(&p_h2),  @ptrCast(&p_m2),  @ptrCast(&p_dw2), @ptrCast(&p_gl2),
+                @ptrCast(&a_b),   @ptrCast(&a_hs),  @ptrCast(&a_ms),
+                @ptrCast(&a_d),   @ptrCast(&a_r),   @ptrCast(&a_eps),
+            };
+            try self.hip_ctx.launchKernel(self.fn_msg_gate_down_b, .{ gx, n_gates, 1 }, .{ 64, 1, 1 }, 0, stream, &params);
+        }
     }
 
     fn msgGateMixB(
@@ -1360,11 +1380,14 @@ const HelperKernels = struct {
         fw2: ?*const anyopaque,
         gw2: ?*const anyopaque,
         out2: ?*anyopaque,
+        h_stride_d: u32,
+        m_stride_d: u32,
         D: u32,
         R: u32,
         stream: rocm.hip.hipStream_t,
     ) !void {
         if (B == 0 or n_gates == 0 or D == 0 or R == 0) return;
+        const gx: u32 = (D + 15) / 16;
         var p_h0 = h0;
         var p_m0 = m0;
         var p_gl0 = gl0;
@@ -1385,14 +1408,26 @@ const HelperKernels = struct {
         var p_o2 = out2;
         var a_d = D;
         var a_r = R;
-        var params = [_]?*anyopaque{
-            @ptrCast(&p_h0), @ptrCast(&p_m0), @ptrCast(&p_gl0), @ptrCast(&p_fw0), @ptrCast(&p_gw0), @ptrCast(&p_o0),
-            @ptrCast(&p_h1), @ptrCast(&p_m1), @ptrCast(&p_gl1), @ptrCast(&p_fw1), @ptrCast(&p_gw1), @ptrCast(&p_o1),
-            @ptrCast(&p_h2), @ptrCast(&p_m2), @ptrCast(&p_gl2), @ptrCast(&p_fw2), @ptrCast(&p_gw2), @ptrCast(&p_o2),
-            @ptrCast(&a_d),  @ptrCast(&a_r),
-        };
-        const gx: u32 = (D + 15) / 16;
-        try self.hip_ctx.launchKernel(self.fn_msg_gate_mix_t1, .{ gx, n_gates, B }, .{ 128, 1, 1 }, 0, stream, &params);
+        if (B == 1) {
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h0), @ptrCast(&p_m0), @ptrCast(&p_gl0), @ptrCast(&p_fw0), @ptrCast(&p_gw0), @ptrCast(&p_o0),
+                @ptrCast(&p_h1), @ptrCast(&p_m1), @ptrCast(&p_gl1), @ptrCast(&p_fw1), @ptrCast(&p_gw1), @ptrCast(&p_o1),
+                @ptrCast(&p_h2), @ptrCast(&p_m2), @ptrCast(&p_gl2), @ptrCast(&p_fw2), @ptrCast(&p_gw2), @ptrCast(&p_o2),
+                @ptrCast(&a_d),  @ptrCast(&a_r),
+            };
+            try self.hip_ctx.launchKernel(self.fn_msg_gate_mix_t1, .{ gx, n_gates, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        } else {
+            var a_b = B;
+            var a_hs = h_stride_d;
+            var a_ms = m_stride_d;
+            var params = [_]?*anyopaque{
+                @ptrCast(&p_h0), @ptrCast(&p_m0), @ptrCast(&p_gl0), @ptrCast(&p_fw0), @ptrCast(&p_gw0), @ptrCast(&p_o0),
+                @ptrCast(&p_h1), @ptrCast(&p_m1), @ptrCast(&p_gl1), @ptrCast(&p_fw1), @ptrCast(&p_gw1), @ptrCast(&p_o1),
+                @ptrCast(&p_h2), @ptrCast(&p_m2), @ptrCast(&p_gl2), @ptrCast(&p_fw2), @ptrCast(&p_gw2), @ptrCast(&p_o2),
+                @ptrCast(&a_b),  @ptrCast(&a_hs), @ptrCast(&a_ms),  @ptrCast(&a_d),   @ptrCast(&a_r),
+            };
+            try self.hip_ctx.launchKernel(self.fn_msg_gate_mix_b, .{ gx, n_gates, 1 }, .{ 128, 1, 1 }, 0, stream, &params);
+        }
     }
 
     fn blockAttnResB(
@@ -3879,7 +3914,9 @@ pub const Inkling2Engine = struct {
         var k_norm_bf16: *anyopaque = q_norm_bf16;
         var v_norm_bf16: *anyopaque = q_norm_bf16;
         var mlp_msg_f32: ?*const anyopaque = null;
+        var mlp_msg_stride_d: u32 = D;
         const use_tb_bar = (save_act == null) and (T >= 1 and T <= 8 and D <= 4096 and n_blocks + 1 <= 16);
+        const use_fast_mg_b = (save_act == null and T <= 8 and D <= 4096 and R <= 128);
 
         if (use_tb_bar and lw.attn_query_f32 != null and messages_f32 == null) {
             // Fused T<=8 BlockAttnRes + fp32ToBf16 + RMSNorm in 1 launch (zero FP32 intermediate!)
@@ -3906,6 +3943,7 @@ pub const Inkling2Engine = struct {
             var q_in_f32: ?*const anyopaque = hidden_in_f32;
             var k_in_f32: ?*const anyopaque = hidden_in_f32;
             var v_in_f32: ?*const anyopaque = hidden_in_f32;
+            var h_mg_stride_d: u32 = D;
             if (lw.attn_query_f32) |aq| {
                 const nq: u32 = if (lw.is_local) 1 else 3;
                 const res_out: ?*const anyopaque = if (precomputed_attn_res) |pre| pre else blk: {
@@ -3928,11 +3966,12 @@ pub const Inkling2Engine = struct {
                     q_in_f32 = res_out;
                     k_in_f32 = res_out;
                     v_in_f32 = res_out;
-                } else if (T == 1) {
-                    // Zero-copy slice views of contiguous [1, 3, D] FP32 buffer
+                } else if (T == 1 or (use_fast_mg_b and messages_f32 != null)) {
+                    // Zero-copy strided slice views of [T, 3, D] FP32 buffer (eliminates 3 extractQSlice launches!)
                     q_in_f32 = res_out;
                     k_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, D) * @sizeOf(f32));
                     v_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, 2) * D * @sizeOf(f32));
+                    h_mg_stride_d = 3 * D;
                 } else {
                     const qb = if (save_act != null and messages_f32 != null) save_act.?.q_pre_mg.? else try self.arena.alloc(td_f32);
                     const kb = if (save_act != null and messages_f32 != null) save_act.?.k_pre_mg.? else try self.arena.alloc(td_f32);
@@ -3952,12 +3991,13 @@ pub const Inkling2Engine = struct {
                 var mk: ?*const anyopaque = null;
                 var mv: ?*const anyopaque = null;
                 var mm: ?*const anyopaque = null;
-                if (T == 1) {
-                    // Zero-copy slice views of contiguous [1, 4, D] FP32 buffer
+                if (T == 1 or use_fast_mg_b) {
+                    // Zero-copy strided slice views of [T, 4, D] FP32 buffer (eliminates 4 extractQSlice launches!)
                     mq = msgs;
                     mk = rocm.hip.constPtrAdd(msgs, @as(usize, D) * @sizeOf(f32));
                     mv = rocm.hip.constPtrAdd(msgs, @as(usize, 2) * D * @sizeOf(f32));
                     mm = rocm.hip.constPtrAdd(msgs, @as(usize, 3) * D * @sizeOf(f32));
+                    mlp_msg_stride_d = 4 * D;
                 } else {
                     const mq_b = try self.arena.alloc(td_f32);
                     const mk_b = try self.arena.alloc(td_f32);
@@ -3977,8 +4017,8 @@ pub const Inkling2Engine = struct {
                 const q_mg = try self.arena.alloc(td_f32);
                 const k_mg = try self.arena.alloc(td_f32);
                 const v_mg = try self.arena.alloc(td_f32);
-                if (save_act == null and T <= 8 and D <= 4096 and R <= 128) {
-                    // Multi-block vectorized 3-gate fused T<=8 MessageGate (2 launches across 96 CUs instead of 6!)
+                if (use_fast_mg_b) {
+                    // Batched weight-sharing + zero-copy strided 3-gate T<=8 MessageGate
                     const gl0 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                     const gl1 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                     const gl2 = try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
@@ -3988,6 +4028,7 @@ pub const Inkling2Engine = struct {
                         q_in_f32, mq, lw.controllers[0].down_w, gl0,
                         k_in_f32, mk, lw.controllers[1].down_w, gl1,
                         v_in_f32, mv, lw.controllers[2].down_w, gl2,
+                        h_mg_stride_d, mlp_msg_stride_d,
                         D, R, eps, self.compute_stream,
                     );
                     try self.helpers.msgGateMixB(
@@ -3996,6 +4037,7 @@ pub const Inkling2Engine = struct {
                         q_in_f32, mq, gl0, lw.controllers[0].forget_w, lw.controllers[0].gain_w, q_mg,
                         k_in_f32, mk, gl1, lw.controllers[1].forget_w, lw.controllers[1].gain_w, k_mg,
                         v_in_f32, mv, gl2, lw.controllers[2].forget_w, lw.controllers[2].gain_w, v_mg,
+                        h_mg_stride_d, mlp_msg_stride_d,
                         D, R, self.compute_stream,
                     );
                 } else if (save_act) |sa| {
@@ -4647,13 +4689,14 @@ pub const Inkling2Engine = struct {
             if (mlp_msg_f32) |mm| {
                 const g_lat = if (save_act) |sa| sa.glat_bufs[3].? else try self.arena.alloc(@as(usize, T) * R * @sizeOf(f32));
                 const mlp_mg = try self.arena.alloc(td_f32);
-                if (save_act == null and T <= 8 and D <= 4096 and R <= 128) {
+                if (use_fast_mg_b) {
                     try self.helpers.msgGateDownB(
                         T,
                         1,
                         mlp_in_f32, mm, lw.controllers[3].down_w, g_lat,
                         null, null, null, null,
                         null, null, null, null,
+                        D, mlp_msg_stride_d,
                         D, R, eps, self.compute_stream,
                     );
                     try self.helpers.msgGateMixB(
@@ -4662,6 +4705,7 @@ pub const Inkling2Engine = struct {
                         mlp_in_f32, mm, g_lat, lw.controllers[3].forget_w, lw.controllers[3].gain_w, mlp_mg,
                         null, null, null, null, null, null,
                         null, null, null, null, null, null,
+                        D, mlp_msg_stride_d,
                         D, R, self.compute_stream,
                     );
                 } else {
@@ -8360,6 +8404,7 @@ pub const Inkling2Engine = struct {
             var q_in_f32: ?*const anyopaque = hidden_in_f32;
             var k_in_f32: ?*const anyopaque = hidden_in_f32;
             var v_in_f32: ?*const anyopaque = hidden_in_f32;
+            var h_mg_stride_d: u32 = D;
             if (lw.attn_query_f32) |aq| {
                 const nq: u32 = if (lw.is_local) 1 else 3;
                 const res_out: ?*const anyopaque = if (precomputed_attn_res) |pre| pre else blk: {
@@ -8379,6 +8424,12 @@ pub const Inkling2Engine = struct {
                     q_in_f32 = res_out;
                     k_in_f32 = res_out;
                     v_in_f32 = res_out;
+                } else if (B == 1 or messages_f32 != null) {
+                    // Zero-copy strided slice views of [B, 3, D] FP32 buffer (eliminates 3 extractQSlice launches!)
+                    q_in_f32 = res_out;
+                    k_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, D) * @sizeOf(f32));
+                    v_in_f32 = rocm.hip.constPtrAdd(res_out, @as(usize, 2) * D * @sizeOf(f32));
+                    h_mg_stride_d = 3 * D;
                 } else {
                     const qb = try self.arena.alloc(bd_f32);
                     const kb = try self.arena.alloc(bd_f32);
@@ -8393,14 +8444,11 @@ pub const Inkling2Engine = struct {
             }
 
             if (messages_f32) |msgs| {
-                const mq = try self.arena.alloc(bd_f32);
-                const mk = try self.arena.alloc(bd_f32);
-                const mv = try self.arena.alloc(bd_f32);
-                const mm = try self.arena.alloc(bd_f32);
-                try self.helpers.extractQSlice(msgs, mq, B, 4, 0, D, self.compute_stream);
-                try self.helpers.extractQSlice(msgs, mk, B, 4, 1, D, self.compute_stream);
-                try self.helpers.extractQSlice(msgs, mv, B, 4, 2, D, self.compute_stream);
-                try self.helpers.extractQSlice(msgs, mm, B, 4, 3, D, self.compute_stream);
+                // Zero-copy strided slice views of [B, 4, D] FP32 buffer (eliminates 4 extractQSlice launches!)
+                const mq = msgs;
+                const mk = rocm.hip.constPtrAdd(msgs, @as(usize, D) * @sizeOf(f32));
+                const mv = rocm.hip.constPtrAdd(msgs, @as(usize, 2) * D * @sizeOf(f32));
+                const mm = rocm.hip.constPtrAdd(msgs, @as(usize, 3) * D * @sizeOf(f32));
                 mlp_msg_f32 = mm;
 
                 const q_mg = try self.arena.alloc(bd_f32);
@@ -8414,6 +8462,7 @@ pub const Inkling2Engine = struct {
                     q_in_f32, mq, lw.controllers[0].down_w, gl0,
                     k_in_f32, mk, lw.controllers[1].down_w, gl1,
                     v_in_f32, mv, lw.controllers[2].down_w, gl2,
+                    h_mg_stride_d, 4 * D,
                     D, R, eps, self.compute_stream,
                 );
                 try self.helpers.msgGateMixB(
@@ -8421,6 +8470,7 @@ pub const Inkling2Engine = struct {
                     q_in_f32, mq, gl0, lw.controllers[0].forget_w, lw.controllers[0].gain_w, q_mg,
                     k_in_f32, mk, gl1, lw.controllers[1].forget_w, lw.controllers[1].gain_w, k_mg,
                     v_in_f32, mv, gl2, lw.controllers[2].forget_w, lw.controllers[2].gain_w, v_mg,
+                    h_mg_stride_d, 4 * D,
                     D, R, self.compute_stream,
                 );
                 q_in_f32 = q_mg;
@@ -8541,6 +8591,7 @@ pub const Inkling2Engine = struct {
                     mlp_in_f32, mm, lw.controllers[3].down_w, g_lat,
                     null, null, null, null,
                     null, null, null, null,
+                    D, 4 * D,
                     D, R, eps, self.compute_stream,
                 );
                 try self.helpers.msgGateMixB(
@@ -8548,6 +8599,7 @@ pub const Inkling2Engine = struct {
                     mlp_in_f32, mm, g_lat, lw.controllers[3].forget_w, lw.controllers[3].gain_w, mlp_mg,
                     null, null, null, null, null, null,
                     null, null, null, null, null, null,
+                    D, 4 * D,
                     D, R, self.compute_stream,
                 );
                 mlp_in_f32 = mlp_mg;
