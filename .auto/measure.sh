@@ -107,6 +107,10 @@ if not d.get("dspark_parity_ok", True):
     print("DSPARK PARITY GUARD FAILED: dspark_parity_ok=false", file=sys.stderr)
     sys.exit(1)
 
+if d["mode"] == "real_checkpoint" and float(d.get("dspark_avg_tok_per_step", 0.0)) < 2.0:
+    print(f"DSPARK ACCEPTANCE GUARD FAILED: avg_tok_per_step={d.get('dspark_avg_tok_per_step')} < 2.0", file=sys.stderr)
+    sys.exit(1)
+
 peak_vram = max(float(t["peak_vram_gib"]), float(d["peak_vram_gib"]))
 if peak_vram >= 22.5:
     print(f"VRAM GUARD FAILED: peak_vram_gib={peak_vram:.3f} >= 22.5", file=sys.stderr)

@@ -35,4 +35,17 @@ for suite in test-rocm test-attn test-moe test-model test-server; do
   }
 done
 
-echo "ALL CHECKS PASSED (guards-oracle + verify_math_ref + 5 Zig GPU/server suites)"
+# 4. Real-weight 32K Long-Context Inference (1.5K + 32K NIAH + post-32K cached multi-turn)
+#    & 32K P=3 Tiled Training verification (always runs for real-checkpoint swarm optimizers!)
+DEFAULT_MODEL_DIR="$HOME/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/422ff4f8301c1e26ffbc3ec999a16f4bb450e78c"
+MODEL_DIR="${INKLING_MODEL_DIR:-$DEFAULT_MODEL_DIR}"
+if [[ "${AR_SKIP_32K:-0}" != "1" && -d "$MODEL_DIR" ]]; then
+  OUT="$(python3 tests/test_long_context.py --mode swarm32k --model-dir "$MODEL_DIR" 2>&1)" || {
+    echo "FAILED suite: test_long_context --mode swarm32k" >&2
+    echo "$OUT" | tail -n 60 >&2
+    exit 1
+  }
+  echo "$OUT" | grep -q '"pass": true' || { echo "swarm32k failed: $OUT" >&2; exit 1; }
+fi
+
+echo "ALL CHECKS PASSED (11 FP64 guards-oracle + verify_math_ref + 5 Zig suites + 32K NIAH & 32K P=3 training)"

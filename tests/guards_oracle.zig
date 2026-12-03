@@ -82,6 +82,7 @@ const FaGuardResult = struct {
     dq_rel: f64,
     dk_rel: f64,
     dv_rel: f64,
+    drs_rel: f64,
     dsink_rel: f64,
 };
 
@@ -205,6 +206,8 @@ fn runFaGuard(
     defer alloc.free(got_dk);
     const got_dv = try alloc.alloc(u16, h_v.len);
     defer alloc.free(got_dv);
+    const got_drs = try alloc.alloc(u16, h_rs.len);
+    defer alloc.free(got_drs);
     const got_dsink = try alloc.alloc(f32, h_sink.len);
     defer alloc.free(got_dsink);
 
@@ -212,6 +215,7 @@ fn runFaGuard(
     try downloadSlice(hip, u16, got_dq, d_dq);
     try downloadSlice(hip, u16, got_dk, d_dk);
     try downloadSlice(hip, u16, got_dv, d_dv);
+    try downloadSlice(hip, u16, got_drs, d_drs);
     try downloadSlice(hip, f32, got_dsink, d_dsink);
 
     // Exact FP64 CPU reference
@@ -223,6 +227,8 @@ fn runFaGuard(
     defer alloc.free(ref_dk);
     const ref_dv = try alloc.alloc(f64, h_v.len);
     defer alloc.free(ref_dv);
+    const ref_drs = try alloc.alloc(f64, h_rs.len);
+    defer alloc.free(ref_drs);
     const ref_dsink = try alloc.alloc(f64, h_sink.len);
     defer alloc.free(ref_dsink);
 
@@ -230,6 +236,7 @@ fn runFaGuard(
     @memset(ref_dq, 0.0);
     @memset(ref_dk, 0.0);
     @memset(ref_dv, 0.0);
+    @memset(ref_drs, 0.0);
     @memset(ref_dsink, 0.0);
 
     const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
@@ -310,7 +317,14 @@ fn runFaGuard(
                     dp += dov * @as(f64, bf16ToF32(h_v[k_off + d]));
                     ref_dv[k_off + d] += probs[j] * dov;
                 }
-                const ds = probs[j] * (dp - d_val) * scale;
+                const ds_raw = probs[j] * (dp - d_val);
+                const dist = i - j;
+                if (dist < REL_EXTENT) {
+                    for (0..D_REL) |r| {
+                        ref_drs[rs_off + r] += ds_raw * @as(f64, bf16ToF32(h_rp[r * REL_EXTENT + dist]));
+                    }
+                }
+                const ds = ds_raw * scale;
                 for (0..D) |d| {
                     ref_dq[q_off + d] += ds * @as(f64, bf16ToF32(h_k[k_off + d]));
                     ref_dk[k_off + d] += ds * @as(f64, bf16ToF32(h_q[q_off + d]));
@@ -323,10 +337,11 @@ fn runFaGuard(
     const edq = cmpBf16(got_dq, ref_dq);
     const edk = cmpBf16(got_dk, ref_dk);
     const edv = cmpBf16(got_dv, ref_dv);
+    const edrs = cmpBf16(got_drs, ref_drs);
     const eds = cmpF32(got_dsink, ref_dsink);
 
-    const ok = eo.all_finite and edq.all_finite and edk.all_finite and edv.all_finite and eds.all_finite and
-        eo.rel_l2 < 0.015 and edq.rel_l2 < 0.03 and edk.rel_l2 < 0.03 and edv.rel_l2 < 0.025 and eds.rel_l2 < 0.02;
+    const ok = eo.all_finite and edq.all_finite and edk.all_finite and edv.all_finite and edrs.all_finite and eds.all_finite and
+        eo.rel_l2 < 0.015 and edq.rel_l2 < 0.03 and edk.rel_l2 < 0.03 and edv.rel_l2 < 0.025 and edrs.rel_l2 < 0.03 and eds.rel_l2 < 0.02;
 
     return .{
         .pass = ok,
@@ -334,6 +349,7 @@ fn runFaGuard(
         .dq_rel = edq.rel_l2,
         .dk_rel = edk.rel_l2,
         .dv_rel = edv.rel_l2,
+        .drs_rel = edrs.rel_l2,
         .dsink_rel = eds.rel_l2,
     };
 }
@@ -706,7 +722,7 @@ fn runMoeCeGuard(
     const e_act = cmpBf16(got_act, ref_act);
     const e_dgu = cmpBf16(got_dgu, ref_dgu);
 
-    // 5b. Softcap-30 CE at prime T=53, V=1031
+    // 5b. Softcap-30 CE at prime T=53, V=1031 with positive, zero, AND negative (DPO/RL) weights!
     const V: usize = 1031;
     const h_logits = try alloc.alloc(f32, M * V);
     defer alloc.free(h_logits);
@@ -714,14 +730,14 @@ fn runMoeCeGuard(
     defer alloc.free(h_tgt);
     const h_w = try alloc.alloc(f32, M);
     defer alloc.free(h_w);
-    var w_sum: f64 = 0.0;
+    var w_abs_sum: f64 = 0.0;
     for (h_logits) |*x| x.* = randVal(&rng, 45.0);
     for (0..M) |t| {
         h_tgt[t] = @intCast((t * 37 + 11) % V);
-        h_w[t] = if (t % 7 == 0) 0.0 else 1.0;
-        w_sum += h_w[t];
+        h_w[t] = if (t % 7 == 0) 0.0 else if (t % 5 == 0) -0.75 else 1.0;
+        w_abs_sum += @abs(@as(f64, h_w[t]));
     }
-    const inv_w_sum: f32 = @floatCast(1.0 / w_sum);
+    const inv_w_sum: f32 = @floatCast(1.0 / w_abs_sum);
 
     const d_logits = try uploadSlice(hip, f32, h_logits);
     defer hip.free(d_logits) catch {};
@@ -1241,6 +1257,959 @@ fn runMoeDecodeT1Guard(
     };
 }
 
+// =============================================================================
+// Guard 8: Wrapped SWA Ring-Buffer Decode (`q_pos >= kv_len`) on BOTH
+//          `flashAttnDecode` AND `flash_attn_decode_graph_t1` (pin=0 & pin=19)
+// =============================================================================
+fn runWrappedSwaDecodeGuard(
+    alloc: std.mem.Allocator,
+    hip: *const Hip,
+    attn_k: *const AttnKernels,
+    stream: rocm.hip.hipStream_t,
+) !struct { pass: bool, dec_rel: f64, graph_rel: f64 } {
+    const fn_graph_t1 = try hip.moduleGetFunction(attn_k.ops_mod, "flash_attn_decode_graph_t1");
+
+    const KV_CAP: u32 = 1024;
+    const Q_POS: u32 = 2507; // Wraps ring buffer >2x!
+    const H_Q: u32 = 6;
+    const H_KV: u32 = 2;
+    const D: u32 = 128;
+    const D_REL: u32 = 16;
+    const REL_EXTENT: u32 = 1024;
+    const WINDOW: u32 = 1024;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    var rng = std.Random.DefaultPrng.init(0x5A0A_2507);
+    const h_q = try alloc.alloc(u16, H_Q * D);
+    defer alloc.free(h_q);
+    const h_k = try alloc.alloc(u16, @as(usize, KV_CAP) * H_KV * D);
+    defer alloc.free(h_k);
+    const h_v = try alloc.alloc(u16, @as(usize, KV_CAP) * H_KV * D);
+    defer alloc.free(h_v);
+    const h_rs = try alloc.alloc(u16, H_Q * D_REL);
+    defer alloc.free(h_rs);
+    const h_rp = try alloc.alloc(u16, D_REL * REL_EXTENT);
+    defer alloc.free(h_rp);
+    const h_sink = try alloc.alloc(f32, H_Q);
+    defer alloc.free(h_sink);
+
+    for (h_q) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+    for (h_k) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+    for (h_v) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+    for (h_rs) |*x| x.* = f32ToBf16(randVal(&rng, 0.3));
+    for (h_rp) |*x| x.* = f32ToBf16(randVal(&rng, 0.25));
+    for (h_sink) |*x| x.* = randVal(&rng, 0.4);
+
+    const d_q = try uploadSlice(hip, u16, h_q);
+    defer hip.free(d_q) catch {};
+    const d_k = try uploadSlice(hip, u16, h_k);
+    defer hip.free(d_k) catch {};
+    const d_v = try uploadSlice(hip, u16, h_v);
+    defer hip.free(d_v) catch {};
+    const d_rs = try uploadSlice(hip, u16, h_rs);
+    defer hip.free(d_rs) catch {};
+    const d_rp = try uploadSlice(hip, u16, h_rp);
+    defer hip.free(d_rp) catch {};
+    const d_sink = try uploadSlice(hip, f32, h_sink);
+    defer hip.free(d_sink) catch {};
+    const d_o_dec = try hip.malloc(h_q.len * @sizeOf(u16));
+    defer hip.free(d_o_dec) catch {};
+    const d_o_g = try hip.malloc(h_q.len * @sizeOf(u16));
+    defer hip.free(d_o_g) catch {};
+    const h_pos = [_]u32{Q_POS};
+    const d_pos = try uploadSlice(hip, u32, &h_pos);
+    defer hip.free(d_pos) catch {};
+
+    const got_dec = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_dec);
+    const got_g = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_g);
+    const ref_o = try alloc.alloc(f64, h_q.len);
+    defer alloc.free(ref_o);
+    const scores = try alloc.alloc(f64, KV_CAP);
+    defer alloc.free(scores);
+    const valid = try alloc.alloc(bool, KV_CAP);
+    defer alloc.free(valid);
+
+    var worst_dec: f64 = 0.0;
+    var worst_g: f64 = 0.0;
+    var ok = true;
+
+    for ([_]u32{ 0, 19 }) |pin_len| {
+        try attn_k.flashAttnDecode(.{
+            .q = d_q,
+            .k_cache = d_k,
+            .v_cache = d_v,
+            .rel_states = d_rs,
+            .rel_proj = d_rp,
+            .sink = d_sink,
+            .o = d_o_dec,
+        }, .{
+            .kv_len = KV_CAP,
+            .q_pos = Q_POS,
+            .H_q = H_Q,
+            .H_kv = H_KV,
+            .D = D,
+            .rel_extent = REL_EXTENT,
+            .d_rel = D_REL,
+            .sliding_window = WINDOW,
+            .pinned_prefix_len = pin_len,
+        }, stream);
+
+        {
+            var pq: ?*const anyopaque = d_q;
+            var pk: ?*const anyopaque = d_k;
+            var pv: ?*const anyopaque = d_v;
+            var prs: ?*const anyopaque = d_rs;
+            var prp: ?*const anyopaque = d_rp;
+            var psk: ?*const anyopaque = d_sink;
+            var po: ?*anyopaque = d_o_g;
+            var ppos: ?*const anyopaque = d_pos;
+            var cap = KV_CAP;
+            var hq = H_Q;
+            var hkv = H_KV;
+            var dd = D;
+            var re = REL_EXTENT;
+            var dr = D_REL;
+            var sw = WINDOW;
+            var pl = pin_len;
+            var sc = scale;
+            var params = [_]?*anyopaque{
+                @ptrCast(&pq),  @ptrCast(&pk),  @ptrCast(&pv),  @ptrCast(&prs), @ptrCast(&prp),
+                @ptrCast(&psk), @ptrCast(&po),  @ptrCast(&ppos), @ptrCast(&cap), @ptrCast(&hq),
+                @ptrCast(&hkv), @ptrCast(&dd),  @ptrCast(&re),  @ptrCast(&dr),  @ptrCast(&sw),
+                @ptrCast(&pl),  @ptrCast(&sc),
+            };
+            try hip.launchKernel(fn_graph_t1, .{ H_Q, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        }
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_dec, d_o_dec);
+        try downloadSlice(hip, u16, got_g, d_o_g);
+
+        // Exact FP64 CPU reference for wrapped SWA ring buffer:
+        //   physical slot j in [0..pin_len) -> logical pos j
+        //   physical slot j in [pin_len..KV_CAP) -> latest logical pos in ring matching (pos - pin) % ring_cap == (j - pin)
+        const ring_cap = KV_CAP - pin_len;
+        const win_start = Q_POS - (WINDOW - 1);
+        const ring_oldest = if (Q_POS + 1 > ring_cap) Q_POS + 1 - ring_cap else pin_len;
+        const win_lo = @max(pin_len, @max(win_start, ring_oldest));
+        const gqa = H_Q / H_KV;
+        for (0..H_Q) |h| {
+            const hkv = h / gqa;
+            var max_s: f64 = h_sink[h];
+            @memset(valid, false);
+            for (0..KV_CAP) |j_u| {
+                const j: u32 = @intCast(j_u);
+                var logical_pos: u32 = 0;
+                if (j < pin_len) {
+                    logical_pos = j;
+                    valid[j_u] = true;
+                } else {
+                    const q_ring = (Q_POS - pin_len) % ring_cap;
+                    const slot_ring = j - pin_len;
+                    const age = if (slot_ring <= q_ring) (q_ring - slot_ring) else (q_ring + ring_cap - slot_ring);
+                    logical_pos = Q_POS - age;
+                    if (logical_pos >= win_lo and logical_pos <= Q_POS) {
+                        valid[j_u] = true;
+                    }
+                }
+                if (!valid[j_u]) continue;
+                var dot: f64 = 0.0;
+                for (0..D) |d| {
+                    dot += @as(f64, bf16ToF32(h_q[h * D + d])) * @as(f64, bf16ToF32(h_k[(j_u * H_KV + hkv) * D + d]));
+                }
+                var s = dot * @as(f64, scale);
+                const dist = Q_POS - logical_pos;
+                if (dist < REL_EXTENT) {
+                    var rb: f64 = 0.0;
+                    for (0..D_REL) |r| {
+                        rb += @as(f64, bf16ToF32(h_rs[h * D_REL + r])) * @as(f64, bf16ToF32(h_rp[r * REL_EXTENT + dist]));
+                    }
+                    s += rb;
+                }
+                scores[j_u] = s;
+                if (s > max_s) max_s = s;
+            }
+            var denom: f64 = @exp(@as(f64, h_sink[h]) - max_s);
+            for (0..KV_CAP) |j_u| {
+                if (valid[j_u]) denom += @exp(scores[j_u] - max_s);
+            }
+            for (0..D) |d| {
+                var acc: f64 = 0.0;
+                for (0..KV_CAP) |j_u| {
+                    if (valid[j_u]) {
+                        acc += (@exp(scores[j_u] - max_s) / denom) * @as(f64, bf16ToF32(h_v[(j_u * H_KV + hkv) * D + d]));
+                    }
+                }
+                ref_o[h * D + d] = acc;
+            }
+        }
+        const e_dec = cmpBf16(got_dec, ref_o);
+        const e_g = cmpBf16(got_g, ref_o);
+        worst_dec = @max(worst_dec, e_dec.rel_l2);
+        worst_g = @max(worst_g, e_g.rel_l2);
+        if (!e_dec.all_finite or !e_g.all_finite or e_dec.rel_l2 >= 0.015 or e_g.rel_l2 >= 0.015) {
+            ok = false;
+        }
+    }
+    return .{ .pass = ok, .dec_rel = worst_dec, .graph_rel = worst_g };
+}
+
+// =============================================================================
+// Guard 9: Chunked 128K FA2 Fwd+Bwd Parity (Global & SWA, T=512, chunk=256)
+//          + 5-Repeat Full T=512 Bwd LDS-Race Determinism Check
+// =============================================================================
+fn runChunkedFaRaceGuard(
+    alloc: std.mem.Allocator,
+    hip: *const Hip,
+    attn_k: *const AttnKernels,
+    stream: rocm.hip.hipStream_t,
+) !struct { pass: bool, max_chunk_rel: f64, race_ok: bool } {
+    const T: u32 = 512;
+    const CHUNK: u32 = 256;
+    const H_Q: u32 = 6;
+    const H_KV: u32 = 2;
+    const D: u32 = 128;
+    const D_REL: u32 = 16;
+    const REL_EXTENT: u32 = 256;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    var rng = std.Random.DefaultPrng.init(0xC40C_0512);
+    const h_q = try alloc.alloc(u16, @as(usize, T) * H_Q * D);
+    defer alloc.free(h_q);
+    const h_k = try alloc.alloc(u16, @as(usize, T) * H_KV * D);
+    defer alloc.free(h_k);
+    const h_v = try alloc.alloc(u16, @as(usize, T) * H_KV * D);
+    defer alloc.free(h_v);
+    const h_do = try alloc.alloc(u16, @as(usize, T) * H_Q * D);
+    defer alloc.free(h_do);
+    const h_rs = try alloc.alloc(u16, @as(usize, T) * H_Q * D_REL);
+    defer alloc.free(h_rs);
+    const h_rp = try alloc.alloc(u16, @as(usize, D_REL) * REL_EXTENT);
+    defer alloc.free(h_rp);
+    const h_sink = try alloc.alloc(f32, @as(usize, H_Q) * T);
+    defer alloc.free(h_sink);
+
+    for (h_q) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+    for (h_k) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+    for (h_v) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+    for (h_do) |*x| x.* = f32ToBf16(randVal(&rng, 0.4));
+    for (h_rs) |*x| x.* = f32ToBf16(randVal(&rng, 0.3));
+    for (h_rp) |*x| x.* = f32ToBf16(randVal(&rng, 0.25));
+    for (h_sink) |*x| x.* = randVal(&rng, 0.4);
+
+    const d_q = try uploadSlice(hip, u16, h_q);
+    defer hip.free(d_q) catch {};
+    const d_k = try uploadSlice(hip, u16, h_k);
+    defer hip.free(d_k) catch {};
+    const d_v = try uploadSlice(hip, u16, h_v);
+    defer hip.free(d_v) catch {};
+    const d_do = try uploadSlice(hip, u16, h_do);
+    defer hip.free(d_do) catch {};
+    const d_rs = try uploadSlice(hip, u16, h_rs);
+    defer hip.free(d_rs) catch {};
+    const d_rp = try uploadSlice(hip, u16, h_rp);
+    defer hip.free(d_rp) catch {};
+    const d_sink = try uploadSlice(hip, f32, h_sink);
+    defer hip.free(d_sink) catch {};
+
+    const d_o_full = try hip.malloc(h_q.len * @sizeOf(u16));
+    defer hip.free(d_o_full) catch {};
+    const d_lse_full = try hip.malloc(h_sink.len * @sizeOf(f32));
+    defer hip.free(d_lse_full) catch {};
+    const d_dbuf = try hip.malloc(h_sink.len * @sizeOf(f32));
+    defer hip.free(d_dbuf) catch {};
+    const d_dq_full = try hip.malloc(h_q.len * @sizeOf(u16));
+    defer hip.free(d_dq_full) catch {};
+    const d_dk_full = try hip.malloc(h_k.len * @sizeOf(u16));
+    defer hip.free(d_dk_full) catch {};
+    const d_dv_full = try hip.malloc(h_v.len * @sizeOf(u16));
+    defer hip.free(d_dv_full) catch {};
+    const d_drs_full = try hip.malloc(h_rs.len * @sizeOf(u16));
+    defer hip.free(d_drs_full) catch {};
+    const d_dsink = try hip.malloc(h_sink.len * @sizeOf(f32));
+    defer hip.free(d_dsink) catch {};
+
+    const d_o_chk = try hip.malloc(h_q.len * @sizeOf(u16));
+    defer hip.free(d_o_chk) catch {};
+    const d_lse_chk = try hip.malloc(@as(usize, H_Q) * CHUNK * @sizeOf(f32));
+    defer hip.free(d_lse_chk) catch {};
+    const d_dbuf_chk = try hip.malloc(@as(usize, H_Q) * CHUNK * @sizeOf(f32));
+    defer hip.free(d_dbuf_chk) catch {};
+    const d_dq_chk = try hip.malloc(h_q.len * @sizeOf(u16));
+    defer hip.free(d_dq_chk) catch {};
+    const d_drs_chk = try hip.malloc(h_rs.len * @sizeOf(u16));
+    defer hip.free(d_drs_chk) catch {};
+    const d_dk_chk = try hip.malloc(h_k.len * @sizeOf(f32));
+    defer hip.free(d_dk_chk) catch {};
+    const d_dv_chk = try hip.malloc(h_v.len * @sizeOf(f32));
+    defer hip.free(d_dv_chk) catch {};
+    const d_sink_chk = try hip.malloc(@as(usize, H_Q) * CHUNK * @sizeOf(f32));
+    defer hip.free(d_sink_chk) catch {};
+
+    const got_o_f = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_o_f);
+    const got_dq_f = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_dq_f);
+    const got_dk_f = try alloc.alloc(u16, h_k.len);
+    defer alloc.free(got_dk_f);
+    const got_dv_f = try alloc.alloc(u16, h_v.len);
+    defer alloc.free(got_dv_f);
+    const got_drs_f = try alloc.alloc(u16, h_rs.len);
+    defer alloc.free(got_drs_f);
+    const got_drs_rep = try alloc.alloc(u16, h_rs.len);
+    defer alloc.free(got_drs_rep);
+    const got_dq_rep = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_dq_rep);
+
+    const got_o_c = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_o_c);
+    const got_dq_c = try alloc.alloc(u16, h_q.len);
+    defer alloc.free(got_dq_c);
+    const got_drs_c = try alloc.alloc(u16, h_rs.len);
+    defer alloc.free(got_drs_c);
+    const got_dk_c = try alloc.alloc(f32, h_k.len);
+    defer alloc.free(got_dk_c);
+    const got_dv_c = try alloc.alloc(f32, h_v.len);
+    defer alloc.free(got_dv_c);
+    const ref_buf = try alloc.alloc(f64, @max(h_q.len, @max(h_k.len, h_rs.len)));
+    defer alloc.free(ref_buf);
+    const h_sink_c = try alloc.alloc(f32, @as(usize, H_Q) * CHUNK);
+    defer alloc.free(h_sink_c);
+
+    var worst_rel: f64 = 0.0;
+    var race_ok = true;
+    var ok = true;
+
+    for ([_]u32{ 0, 256 }) |sw| {
+        const cfg = kernels_attn.FlashAttnConfig{
+            .T = T,
+            .H_q = H_Q,
+            .H_kv = H_KV,
+            .D = D,
+            .rel_extent = REL_EXTENT,
+            .d_rel = D_REL,
+            .sliding_window = sw,
+            .pinned_prefix_len = 0,
+        };
+        try attn_k.flashAttnFwd(.{
+            .q = d_q, .k = d_k, .v = d_v, .rel_states = d_rs, .rel_proj = d_rp, .sink = d_sink, .o = d_o_full, .lse = d_lse_full,
+        }, cfg, stream);
+        try attn_k.flashAttnBwd(.{
+            .q = d_q, .k = d_k, .v = d_v, .o = d_o_full, .do = d_do, .lse = d_lse_full, .d_buf = d_dbuf,
+            .rel_states = d_rs, .rel_proj = d_rp, .sink = d_sink, .dq = d_dq_full, .dk = d_dk_full, .dv = d_dv_full,
+            .d_rel_states = d_drs_full, .d_sink = d_dsink,
+        }, cfg, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_o_f, d_o_full);
+        try downloadSlice(hip, u16, got_dq_f, d_dq_full);
+        try downloadSlice(hip, u16, got_dk_f, d_dk_full);
+        try downloadSlice(hip, u16, got_dv_f, d_dv_full);
+        try downloadSlice(hip, u16, got_drs_f, d_drs_full);
+
+        // 5-repeat race check on full FA2 Bwd (`dQ` + `d_rel_states` must be finite and bit-stable!)
+        for (0..5) |_| {
+            try attn_k.flashAttnBwd(.{
+                .q = d_q, .k = d_k, .v = d_v, .o = d_o_full, .do = d_do, .lse = d_lse_full, .d_buf = d_dbuf,
+                .rel_states = d_rs, .rel_proj = d_rp, .sink = d_sink, .dq = d_dq_full, .dk = d_dk_full, .dv = d_dv_full,
+                .d_rel_states = d_drs_full, .d_sink = d_dsink,
+            }, cfg, stream);
+            try hip.streamSynchronize(stream);
+            try downloadSlice(hip, u16, got_dq_rep, d_dq_full);
+            try downloadSlice(hip, u16, got_drs_rep, d_drs_full);
+            for (got_drs_f, got_drs_rep) |a, b| {
+                const fa = bf16ToF32(a);
+                const fb = bf16ToF32(b);
+                if (!std.math.isFinite(fb) or @abs(fa - fb) > 1e-3) race_ok = false;
+            }
+            for (got_dq_f, got_dq_rep) |a, b| {
+                const fa = bf16ToF32(a);
+                const fb = bf16ToF32(b);
+                if (!std.math.isFinite(fb) or @abs(fa - fb) > 1e-3) race_ok = false;
+            }
+        }
+
+        // Chunked 2x256 Fwd + Bwd (matching long_seq_train.zig exact call pattern!)
+        try hip.memsetAsync(d_dk_chk, 0, h_k.len * @sizeOf(f32), stream);
+        try hip.memsetAsync(d_dv_chk, 0, h_v.len * @sizeOf(f32), stream);
+        for (0..2) |ci| {
+            const q_off: u32 = @intCast(ci * CHUNK);
+            for (0..H_Q) |h| {
+                for (0..CHUNK) |t| {
+                    h_sink_c[h * CHUNK + t] = h_sink[h * T + q_off + t];
+                }
+            }
+            try hip.memcpyHtoD(d_sink_chk, std.mem.sliceAsBytes(h_sink_c));
+
+            const q_ptr = rocm.hip.constPtrAdd(d_q, @as(usize, q_off) * H_Q * D * @sizeOf(u16)).?;
+            const do_ptr = rocm.hip.constPtrAdd(d_do, @as(usize, q_off) * H_Q * D * @sizeOf(u16)).?;
+            const rs_ptr = rocm.hip.constPtrAdd(d_rs, @as(usize, q_off) * H_Q * D_REL * @sizeOf(u16));
+            const o_ptr = rocm.hip.ptrAdd(d_o_chk, @as(usize, q_off) * H_Q * D * @sizeOf(u16)).?;
+            const dq_ptr = rocm.hip.ptrAdd(d_dq_chk, @as(usize, q_off) * H_Q * D * @sizeOf(u16)).?;
+            const drs_ptr = rocm.hip.ptrAdd(d_drs_chk, @as(usize, q_off) * H_Q * D_REL * @sizeOf(u16));
+            const t_kv: u32 = q_off + CHUNK;
+
+            if (sw > 0) {
+                try attn_k.flashAttnFwdSwaKvChunk(q_ptr, d_k, d_v, rs_ptr, d_rp, d_sink_chk, o_ptr, d_lse_chk, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, sw, scale, false, stream);
+            } else {
+                try attn_k.flashAttnFwdGlobalKvChunk(q_ptr, d_k, d_v, rs_ptr, d_rp, d_sink_chk, o_ptr, d_lse_chk, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, scale, false, stream);
+            }
+            try attn_k.flashAttnBwdPreprocess(o_ptr, do_ptr, d_lse_chk, d_sink_chk, d_dbuf_chk, null, CHUNK, H_Q, D, stream);
+            try attn_k.flashAttnBwdDqKvChunk(q_ptr, d_k, d_v, do_ptr, d_lse_chk, d_dbuf_chk, rs_ptr, d_rp, dq_ptr, drs_ptr, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, sw, scale, stream);
+            try attn_k.flashAttnBwdDkvChunkF32(q_ptr, d_k, d_v, do_ptr, d_lse_chk, d_dbuf_chk, rs_ptr, d_rp, d_dk_chk, d_dv_chk, CHUNK, q_off, t_kv, 0, H_Q, H_KV, REL_EXTENT, sw, scale, ci > 0, stream);
+        }
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_o_c, d_o_chk);
+        try downloadSlice(hip, u16, got_dq_c, d_dq_chk);
+        try downloadSlice(hip, u16, got_drs_c, d_drs_chk);
+        try downloadSlice(hip, f32, got_dk_c, d_dk_chk);
+        try downloadSlice(hip, f32, got_dv_c, d_dv_chk);
+
+        for (got_o_f, 0..) |x, i| ref_buf[i] = bf16ToF32(x);
+        const eo = cmpBf16(got_o_c, ref_buf[0..h_q.len]);
+        for (got_dq_f, 0..) |x, i| ref_buf[i] = bf16ToF32(x);
+        const edq = cmpBf16(got_dq_c, ref_buf[0..h_q.len]);
+        for (got_drs_f, 0..) |x, i| ref_buf[i] = bf16ToF32(x);
+        const edrs = cmpBf16(got_drs_c, ref_buf[0..h_rs.len]);
+        for (got_dk_f, 0..) |x, i| ref_buf[i] = bf16ToF32(x);
+        const edk = cmpF32(got_dk_c, ref_buf[0..h_k.len]);
+        for (got_dv_f, 0..) |x, i| ref_buf[i] = bf16ToF32(x);
+        const edv = cmpF32(got_dv_c, ref_buf[0..h_v.len]);
+
+        const mrel = @max(eo.rel_l2, @max(edq.rel_l2, @max(edrs.rel_l2, @max(edk.rel_l2, edv.rel_l2))));
+        worst_rel = @max(worst_rel, mrel);
+        if (!eo.all_finite or !edq.all_finite or !edrs.all_finite or !edk.all_finite or !edv.all_finite or mrel >= 0.01) {
+            ok = false;
+        }
+    }
+    return .{ .pass = ok and race_ok, .max_chunk_rel = worst_rel, .race_ok = race_ok };
+}
+
+// =============================================================================
+// Guard 10: HipBlasLt Custom RDNA3 WMMA + Tensile GEMM Oracle on Non-128-Aligned
+//           Zipfian Shapes (`M=137, 513`, NN/NT/TN/TT, beta=0/1, BF16 & FP32)
+//           + Anti-Autotune-Stall Wall-Time Guard (< 2500ms)
+// =============================================================================
+fn nowMsGuard() f64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    const ns: i128 = @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
+    return @as(f64, @floatFromInt(ns)) / 1.0e6;
+}
+
+fn runHipBlasLtWmmaGuard(
+    alloc: std.mem.Allocator,
+    hip: *const Hip,
+    stream: rocm.hip.hipStream_t,
+) !struct { pass: bool, max_rel: f64, wall_ms: f64 } {
+    var blas = try rocm.HipBlasLt.init(alloc, hip, 32 * 1024 * 1024);
+    defer blas.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0xB1A5_0513);
+    const Case = struct { m: usize, n: usize, k: usize, ta: bool, tb: bool, beta: f32, out_f32: bool };
+    const cases = [_]Case{
+        .{ .m = 137, .n = 256, .k = 256, .ta = false, .tb = false, .beta = 0.0, .out_f32 = false },
+        .{ .m = 137, .n = 256, .k = 256, .ta = false, .tb = true, .beta = 1.0, .out_f32 = false },
+        .{ .m = 137, .n = 256, .k = 256, .ta = true, .tb = false, .beta = 0.0, .out_f32 = false },
+        .{ .m = 137, .n = 256, .k = 256, .ta = true, .tb = true, .beta = 1.0, .out_f32 = false },
+        .{ .m = 513, .n = 256, .k = 512, .ta = false, .tb = true, .beta = 0.0, .out_f32 = false },
+        .{ .m = 513, .n = 256, .k = 512, .ta = false, .tb = true, .beta = 0.0, .out_f32 = true },
+    };
+
+    var worst_rel: f64 = 0.0;
+    var ok = true;
+    const t0 = nowMsGuard();
+
+    for (cases) |c| {
+        const a_len = c.m * c.k;
+        const b_len = c.k * c.n;
+        const d_len = c.m * c.n;
+
+        const h_a = try alloc.alloc(u16, a_len);
+        defer alloc.free(h_a);
+        const h_b = try alloc.alloc(u16, b_len);
+        defer alloc.free(h_b);
+        for (h_a) |*x| x.* = f32ToBf16(randVal(&rng, 0.3));
+        for (h_b) |*x| x.* = f32ToBf16(randVal(&rng, 0.3));
+
+        const d_a = try uploadSlice(hip, u16, h_a);
+        defer hip.free(d_a) catch {};
+        const d_b = try uploadSlice(hip, u16, h_b);
+        defer hip.free(d_b) catch {};
+
+        const ref_d = try alloc.alloc(f64, d_len);
+        defer alloc.free(ref_d);
+
+        if (c.out_f32) {
+            const h_d0 = try alloc.alloc(f32, d_len);
+            defer alloc.free(h_d0);
+            for (h_d0) |*x| x.* = randVal(&rng, 0.5);
+            const d_d = try uploadSlice(hip, f32, h_d0);
+            defer hip.free(d_d) catch {};
+
+            try blas.gemmBf16ToF32(c.m, c.n, c.k, 1.0, d_a, c.ta, d_b, c.tb, c.beta, d_d, stream);
+            try hip.streamSynchronize(stream);
+
+            const got_d = try alloc.alloc(f32, d_len);
+            defer alloc.free(got_d);
+            try downloadSlice(hip, f32, got_d, d_d);
+
+            for (0..c.m) |i| {
+                for (0..c.n) |j| {
+                    var acc: f64 = if (c.beta != 0.0) @as(f64, c.beta) * @as(f64, h_d0[i * c.n + j]) else 0.0;
+                    for (0..c.k) |kk| {
+                        const av: f64 = bf16ToF32(if (c.ta) h_a[kk * c.m + i] else h_a[i * c.k + kk]);
+                        const bv: f64 = bf16ToF32(if (c.tb) h_b[j * c.k + kk] else h_b[kk * c.n + j]);
+                        acc += av * bv;
+                    }
+                    ref_d[i * c.n + j] = acc;
+                }
+            }
+            const st = cmpF32(got_d, ref_d);
+            worst_rel = @max(worst_rel, st.rel_l2);
+            if (!st.all_finite or st.rel_l2 >= 0.01) ok = false;
+        } else {
+            const h_d0 = try alloc.alloc(u16, d_len);
+            defer alloc.free(h_d0);
+            for (h_d0) |*x| x.* = f32ToBf16(randVal(&rng, 0.5));
+            const d_d = try uploadSlice(hip, u16, h_d0);
+            defer hip.free(d_d) catch {};
+
+            try blas.gemmBf16(c.m, c.n, c.k, 1.0, d_a, c.ta, d_b, c.tb, c.beta, d_d, stream);
+            try hip.streamSynchronize(stream);
+
+            const got_d = try alloc.alloc(u16, d_len);
+            defer alloc.free(got_d);
+            try downloadSlice(hip, u16, got_d, d_d);
+
+            for (0..c.m) |i| {
+                for (0..c.n) |j| {
+                    var acc: f64 = if (c.beta != 0.0) @as(f64, c.beta) * @as(f64, bf16ToF32(h_d0[i * c.n + j])) else 0.0;
+                    for (0..c.k) |kk| {
+                        const av: f64 = bf16ToF32(if (c.ta) h_a[kk * c.m + i] else h_a[i * c.k + kk]);
+                        const bv: f64 = bf16ToF32(if (c.tb) h_b[j * c.k + kk] else h_b[kk * c.n + j]);
+                        acc += av * bv;
+                    }
+                    ref_d[i * c.n + j] = acc;
+                }
+            }
+            const st = cmpBf16(got_d, ref_d);
+            worst_rel = @max(worst_rel, st.rel_l2);
+            if (!st.all_finite or st.rel_l2 >= 0.015) ok = false;
+        }
+    }
+    const wall_ms = nowMsGuard() - t0;
+    if (wall_ms > 2500.0) ok = false; // Catches live 256-candidate autotune stall on odd M=513!
+    return .{ .pass = ok, .max_rel = worst_rel, .wall_ms = wall_ms };
+}
+
+// =============================================================================
+// Guard 11: Batched B=4 Deduplicated MoE Verify/GRPO Pipeline at Production
+//           I=1152 (BF16, NVFP4, MXFP8 [1,32]) vs Exact FP64 Reference
+// =============================================================================
+fn runMoeBatchedB4Guard(
+    alloc: std.mem.Allocator,
+    hip: *const Hip,
+    attn_k: *const AttnKernels,
+    stream: rocm.hip.hipStream_t,
+) !struct { pass: bool, bf16_rel: f64, nvfp4_rel: f64, mxfp8_rel: f64 } {
+    const fn_rgemv = try hip.moduleGetFunction(attn_k.ops_mod, "moe_router_gemv_b");
+    const fn_rdedup = try hip.moduleGetFunction(attn_k.ops_mod, "moe_router_topk_dedup_b");
+    const fn_w13 = try hip.moduleGetFunction(attn_k.ops_mod, "moe_decode_w13_swiglu_dedup_b");
+    const fn_w2 = try hip.moduleGetFunction(attn_k.ops_mod, "moe_decode_w2_reduce_dedup_b");
+
+    const B: usize = 4;
+    const D: usize = 256;
+    const I: usize = 1152; // Production I=1152 exercises n_blocks=72 pipelined fast paths!
+    const E: usize = 16;
+    const K_TOP: usize = 4;
+    const ROUTE_SCALE: f32 = 2.5;
+    const GATE_CAP: f32 = 4.0;
+    const UP_CAP: f32 = 25.0;
+    const OUTER_DENOM: f32 = 2688.0;
+
+    var rng = std.Random.DefaultPrng.init(0xB4B4_1152);
+    const h_x = try alloc.alloc(u16, B * D);
+    defer alloc.free(h_x);
+    const h_rw = try alloc.alloc(u16, E * D);
+    defer alloc.free(h_rw);
+    const h_rb = try alloc.alloc(f32, E);
+    defer alloc.free(h_rb);
+    for (h_x) |*v| v.* = f32ToBf16(randVal(&rng, 0.7));
+    for (h_rw) |*v| v.* = f32ToBf16(randVal(&rng, 0.2));
+    for (h_rb, 0..) |*v, ei| v.* = randVal(&rng, 0.25) + @as(f32, @floatFromInt(ei)) * 0.015;
+
+    const d_x = try uploadSlice(hip, u16, h_x);
+    defer hip.free(d_x) catch {};
+    const d_rw = try uploadSlice(hip, u16, h_rw);
+    defer hip.free(d_rw) catch {};
+    const d_rb = try uploadSlice(hip, f32, h_rb);
+    defer hip.free(d_rb) catch {};
+
+    const d_sig = try hip.malloc(B * E * @sizeOf(f32));
+    defer hip.free(d_sig) catch {};
+    const d_sel = try hip.malloc(B * E * @sizeOf(f32));
+    defer hip.free(d_sel) catch {};
+    const d_idx = try hip.malloc(B * K_TOP * @sizeOf(i32));
+    defer hip.free(d_idx) catch {};
+    const d_w = try hip.malloc(B * K_TOP * @sizeOf(f32));
+    defer hip.free(d_w) catch {};
+    const d_uexp = try hip.malloc(B * K_TOP * @sizeOf(i32));
+    defer hip.free(d_uexp) catch {};
+    const d_umask = try hip.malloc(B * K_TOP * @sizeOf(u32));
+    defer hip.free(d_umask) catch {};
+    const d_ukslot = try hip.malloc(B * K_TOP * 8 * @sizeOf(i32));
+    defer hip.free(d_ukslot) catch {};
+    const d_nuniq = try hip.malloc(@sizeOf(u32));
+    defer hip.free(d_nuniq) catch {};
+    const d_act = try hip.malloc(B * K_TOP * I * @sizeOf(u16));
+    defer hip.free(d_act) catch {};
+    const d_out = try hip.malloc(B * D * @sizeOf(u16));
+    defer hip.free(d_out) catch {};
+
+    // Launch B=4 router GEMV + fused topk+dedup
+    {
+        var px: ?*const anyopaque = d_x;
+        var prw: ?*const anyopaque = d_rw;
+        var prb: ?*const anyopaque = d_rb;
+        var psig: ?*anyopaque = d_sig;
+        var psel: ?*anyopaque = d_sel;
+        var ab: u32 = @intCast(B);
+        var ad: u32 = @intCast(D);
+        var ae: u32 = @intCast(E);
+        var p1 = [_]?*anyopaque{ @ptrCast(&px), @ptrCast(&prw), @ptrCast(&prb), @ptrCast(&psig), @ptrCast(&psel), @ptrCast(&ab), @ptrCast(&ad), @ptrCast(&ae) };
+        try hip.launchKernel(fn_rgemv, .{ @intCast((E + 1) / 2), 1, 1 }, .{ 64, 1, 1 }, 0, stream, &p1);
+
+        var psig_c: ?*const anyopaque = d_sig;
+        var psel_c: ?*const anyopaque = d_sel;
+        var pidx: ?*anyopaque = d_idx;
+        var pw: ?*anyopaque = d_w;
+        var pue: ?*anyopaque = d_uexp;
+        var pum: ?*anyopaque = d_umask;
+        var puk: ?*anyopaque = d_ukslot;
+        var pnu: ?*anyopaque = d_nuniq;
+        var aei: i32 = @intCast(E);
+        var aki: i32 = @intCast(K_TOP);
+        var ars: f32 = ROUTE_SCALE;
+        var p2 = [_]?*anyopaque{
+            @ptrCast(&psig_c), @ptrCast(&psel_c), @ptrCast(&pidx), @ptrCast(&pw),
+            @ptrCast(&pue),    @ptrCast(&pum),    @ptrCast(&puk),  @ptrCast(&pnu),
+            @ptrCast(&ab),     @ptrCast(&aei),    @ptrCast(&aki),  @ptrCast(&ars),
+        };
+        try hip.launchKernel(fn_rdedup, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &p2);
+    }
+
+    // Exact FP64 CPU router oracle for all B=4 sequences
+    var ref_idx: [B][K_TOP]usize = undefined;
+    var ref_w: [B][K_TOP]f64 = undefined;
+    for (0..B) |b| {
+        var sig: [E]f64 = undefined;
+        var sel: [E]f64 = undefined;
+        for (0..E) |e| {
+            var dot: f64 = 0.0;
+            for (0..D) |d| dot += @as(f64, bf16ToF32(h_x[b * D + d])) * @as(f64, bf16ToF32(h_rw[e * D + d]));
+            sig[e] = 1.0 / (1.0 + @exp(-dot));
+            sel[e] = sig[e] + @as(f64, h_rb[e]);
+        }
+        var sum_sig: f64 = 0.0;
+        var rsig: [K_TOP]f64 = undefined;
+        for (0..K_TOP) |k| {
+            var best_v: f64 = -1e300;
+            var best_e: usize = 0;
+            for (0..E) |e| {
+                if (sel[e] > best_v) {
+                    best_v = sel[e];
+                    best_e = e;
+                }
+            }
+            ref_idx[b][k] = best_e;
+            rsig[k] = sig[best_e];
+            sum_sig += sig[best_e];
+            sel[best_e] = -1e300;
+        }
+        for (0..K_TOP) |k| ref_w[b][k] = (rsig[k] / (sum_sig + 1e-20)) * @as(f64, ROUTE_SCALE);
+    }
+
+    const got_out = try alloc.alloc(u16, B * D);
+    defer alloc.free(got_out);
+    const ref_out = try alloc.alloc(f64, B * D);
+    defer alloc.free(ref_out);
+    const ref_act = try alloc.alloc(f64, I);
+    defer alloc.free(ref_act);
+
+    const launchDedupB = struct {
+        fn call(
+            hip_p: *const Hip,
+            f13: rocm.hip.hipFunction_t,
+            f2: rocm.hip.hipFunction_t,
+            dx: *const anyopaque,
+            dw13: *const anyopaque,
+            ds13: ?*const anyopaque,
+            da13: ?*const anyopaque,
+            dw2: *const anyopaque,
+            ds2: ?*const anyopaque,
+            da2: ?*const anyopaque,
+            dw: *const anyopaque,
+            duexp: *const anyopaque,
+            dumask: *const anyopaque,
+            dukslot: *const anyopaque,
+            dnuniq: *const anyopaque,
+            dact: *anyopaque,
+            dout: *anyopaque,
+            fmt: i32,
+            st: rocm.hip.hipStream_t,
+        ) !void {
+            var px: ?*const anyopaque = dx;
+            var p13: ?*const anyopaque = dw13;
+            var ps13 = ds13;
+            var pa13 = da13;
+            var pue: ?*const anyopaque = duexp;
+            var pum: ?*const anyopaque = dumask;
+            var puk: ?*const anyopaque = dukslot;
+            var pact: ?*anyopaque = dact;
+            var ab: u32 = @intCast(B);
+            var ad: i32 = @intCast(D);
+            var ai: i32 = @intCast(I);
+            var ak: i32 = @intCast(K_TOP);
+            var afmt: i32 = fmt;
+            var aden: f32 = OUTER_DENOM;
+            var agc: f32 = GATE_CAP;
+            var auc: f32 = UP_CAP;
+            var p_w13 = [_]?*anyopaque{
+                @ptrCast(&px),   @ptrCast(&p13),  @ptrCast(&ps13), @ptrCast(&pa13),
+                @ptrCast(&pue),  @ptrCast(&pum),  @ptrCast(&puk),  @ptrCast(&pact),
+                @ptrCast(&ab),   @ptrCast(&ad),   @ptrCast(&ai),   @ptrCast(&ak),
+                @ptrCast(&afmt), @ptrCast(&aden), @ptrCast(&agc),  @ptrCast(&auc),
+            };
+            try hip_p.launchKernel(f13, .{ @intCast((I + 7) / 8), @intCast(B * K_TOP), 1 }, .{ 256, 1, 1 }, 0, st, &p_w13);
+
+            var pact_c: ?*const anyopaque = dact;
+            var p2: ?*const anyopaque = dw2;
+            var ps2 = ds2;
+            var pa2 = da2;
+            var pw: ?*const anyopaque = dw;
+            var pnu: ?*const anyopaque = dnuniq;
+            var pout: ?*anyopaque = dout;
+            var p_w2 = [_]?*anyopaque{
+                @ptrCast(&pact_c), @ptrCast(&p2),   @ptrCast(&ps2), @ptrCast(&pa2),
+                @ptrCast(&pw),     @ptrCast(&pue),  @ptrCast(&pum), @ptrCast(&puk),
+                @ptrCast(&pnu),    @ptrCast(&pout), @ptrCast(&ab),  @ptrCast(&ad),
+                @ptrCast(&ai),     @ptrCast(&ak),   @ptrCast(&afmt), @ptrCast(&aden),
+            };
+            try hip_p.launchKernel(f2, .{ @intCast((D + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, st, &p_w2);
+        }
+    }.call;
+
+    // Format 0: BF16
+    var bf16_st: ErrStats = undefined;
+    {
+        const w13 = try alloc.alloc(u16, E * 2 * I * D);
+        defer alloc.free(w13);
+        const w2 = try alloc.alloc(u16, E * D * I);
+        defer alloc.free(w2);
+        for (w13) |*v| v.* = f32ToBf16(randVal(&rng, 0.2));
+        for (w2) |*v| v.* = f32ToBf16(randVal(&rng, 0.2));
+        const dw13 = try uploadSlice(hip, u16, w13);
+        defer hip.free(dw13) catch {};
+        const dw2 = try uploadSlice(hip, u16, w2);
+        defer hip.free(dw2) catch {};
+
+        try launchDedupB(hip, fn_w13, fn_w2, d_x, dw13, null, null, dw2, null, null, d_w, d_uexp, d_umask, d_ukslot, d_nuniq, d_act, d_out, 0, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_out, d_out);
+
+        @memset(ref_out, 0.0);
+        for (0..B) |b| {
+            for (0..K_TOP) |k| {
+                const e = ref_idx[b][k];
+                for (0..I) |i| {
+                    var g: f64 = 0.0;
+                    var u: f64 = 0.0;
+                    const gr = (e * 2 * I + i) * D;
+                    const ur = (e * 2 * I + I + i) * D;
+                    for (0..D) |d| {
+                        const xv: f64 = bf16ToF32(h_x[b * D + d]);
+                        g += xv * @as(f64, bf16ToF32(w13[gr + d]));
+                        u += xv * @as(f64, bf16ToF32(w13[ur + d]));
+                    }
+                    ref_act[i] = (@as(f64, GATE_CAP) * std.math.tanh(g / @as(f64, GATE_CAP))) * (1.0 / (1.0 + @exp(-g))) * (@as(f64, UP_CAP) * std.math.tanh(u / @as(f64, UP_CAP)));
+                }
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    const row = (e * D + d) * I;
+                    for (0..I) |i| acc += ref_act[i] * @as(f64, bf16ToF32(w2[row + i]));
+                    ref_out[b * D + d] += ref_w[b][k] * acc;
+                }
+            }
+        }
+        bf16_st = cmpBf16(got_out, ref_out);
+    }
+
+    // Format 1: NVFP4
+    var nvfp4_st: ErrStats = undefined;
+    {
+        const w13_p = try alloc.alloc(u8, E * 2 * I * (D / 2));
+        defer alloc.free(w13_p);
+        const w13_s = try alloc.alloc(u8, E * 2 * I * (D / 16));
+        defer alloc.free(w13_s);
+        const w13_a = try alloc.alloc(f32, E);
+        defer alloc.free(w13_a);
+        const w2_p = try alloc.alloc(u8, E * D * (I / 2));
+        defer alloc.free(w2_p);
+        const w2_s = try alloc.alloc(u8, E * D * (I / 16));
+        defer alloc.free(w2_s);
+        const w2_a = try alloc.alloc(f32, E);
+        defer alloc.free(w2_a);
+
+        for (w13_p) |*b| b.* = @truncate(rng.random().int(u32));
+        for (w2_p) |*b| b.* = @truncate(rng.random().int(u32));
+        for (w13_s) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32) & 0x3F);
+            if ((v & 0x7F) == 0x7F) v = 0x38;
+            b.* = v;
+        }
+        for (w2_s) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32) & 0x3F);
+            if ((v & 0x7F) == 0x7F) v = 0x38;
+            b.* = v;
+        }
+        for (w13_a, 0..) |*a, e| a.* = 140.0 + @as(f32, @floatFromInt(e)) * 10.0;
+        for (w2_a, 0..) |*a, e| a.* = 110.0 + @as(f32, @floatFromInt(e)) * 8.0;
+
+        const dw13 = try uploadSlice(hip, u8, w13_p);
+        defer hip.free(dw13) catch {};
+        const ds13 = try uploadSlice(hip, u8, w13_s);
+        defer hip.free(ds13) catch {};
+        const da13 = try uploadSlice(hip, f32, w13_a);
+        defer hip.free(da13) catch {};
+        const dw2 = try uploadSlice(hip, u8, w2_p);
+        defer hip.free(dw2) catch {};
+        const ds2 = try uploadSlice(hip, u8, w2_s);
+        defer hip.free(ds2) catch {};
+        const da2 = try uploadSlice(hip, f32, w2_a);
+        defer hip.free(da2) catch {};
+
+        try launchDedupB(hip, fn_w13, fn_w2, d_x, dw13, ds13, da13, dw2, ds2, da2, d_w, d_uexp, d_umask, d_ukslot, d_nuniq, d_act, d_out, 1, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_out, d_out);
+
+        @memset(ref_out, 0.0);
+        for (0..B) |b| {
+            for (0..K_TOP) |k| {
+                const e = ref_idx[b][k];
+                const os13 = @as(f64, w13_a[e]) / @as(f64, OUTER_DENOM);
+                const os2 = @as(f64, w2_a[e]) / @as(f64, OUTER_DENOM);
+                for (0..I) |i| {
+                    var g: f64 = 0.0;
+                    var u: f64 = 0.0;
+                    const gr = e * 2 * I + i;
+                    const ur = gr + I;
+                    for (0..D) |d| {
+                        const xv: f64 = bf16ToF32(h_x[b * D + d]);
+                        const bg = w13_p[gr * (D / 2) + (d / 2)];
+                        const ng: u8 = if ((d & 1) == 0) (bg & 0xF) else (bg >> 4);
+                        g += xv * cpuE2m1ToF64(ng) * cpuF8E4m3fnToF64(w13_s[gr * (D / 16) + (d / 16)]) * os13;
+                        const bu = w13_p[ur * (D / 2) + (d / 2)];
+                        const nu: u8 = if ((d & 1) == 0) (bu & 0xF) else (bu >> 4);
+                        u += xv * cpuE2m1ToF64(nu) * cpuF8E4m3fnToF64(w13_s[ur * (D / 16) + (d / 16)]) * os13;
+                    }
+                    ref_act[i] = (@as(f64, GATE_CAP) * std.math.tanh(g / @as(f64, GATE_CAP))) * (1.0 / (1.0 + @exp(-g))) * (@as(f64, UP_CAP) * std.math.tanh(u / @as(f64, UP_CAP)));
+                }
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    const row = e * D + d;
+                    for (0..I) |i| {
+                        const b2 = w2_p[row * (I / 2) + (i / 2)];
+                        const n2: u8 = if ((i & 1) == 0) (b2 & 0xF) else (b2 >> 4);
+                        acc += ref_act[i] * cpuE2m1ToF64(n2) * cpuF8E4m3fnToF64(w2_s[row * (I / 16) + (i / 16)]) * os2;
+                    }
+                    ref_out[b * D + d] += ref_w[b][k] * acc;
+                }
+            }
+        }
+        nvfp4_st = cmpBf16(got_out, ref_out);
+    }
+
+    // Format 2: MXFP8 OCP [1, 32]
+    var mxfp8_st: ErrStats = undefined;
+    {
+        const sc_d = (D + 31) / 32;
+        const sc_i = (I + 31) / 32;
+        const w13_f8 = try alloc.alloc(u8, E * 2 * I * D);
+        defer alloc.free(w13_f8);
+        const w13_sc = try alloc.alloc(u8, E * 2 * I * sc_d);
+        defer alloc.free(w13_sc);
+        const w2_f8 = try alloc.alloc(u8, E * D * I);
+        defer alloc.free(w2_f8);
+        const w2_sc = try alloc.alloc(u8, E * D * sc_i);
+        defer alloc.free(w2_sc);
+
+        for (w13_f8) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32));
+            if ((v & 0x7F) == 0x7F) v &= 0xFE;
+            b.* = v;
+        }
+        for (w2_f8) |*b| {
+            var v: u8 = @truncate(rng.random().int(u32));
+            if ((v & 0x7F) == 0x7F) v &= 0xFE;
+            b.* = v;
+        }
+        for (w13_sc, 0..) |*b, idx| b.* = @intCast(120 + (idx % 7));
+        for (w2_sc, 0..) |*b, idx| b.* = @intCast(120 + (idx % 7));
+
+        const dw13 = try uploadSlice(hip, u8, w13_f8);
+        defer hip.free(dw13) catch {};
+        const ds13 = try uploadSlice(hip, u8, w13_sc);
+        defer hip.free(ds13) catch {};
+        const dw2 = try uploadSlice(hip, u8, w2_f8);
+        defer hip.free(dw2) catch {};
+        const ds2 = try uploadSlice(hip, u8, w2_sc);
+        defer hip.free(ds2) catch {};
+
+        try launchDedupB(hip, fn_w13, fn_w2, d_x, dw13, ds13, null, dw2, ds2, null, d_w, d_uexp, d_umask, d_ukslot, d_nuniq, d_act, d_out, 2, stream);
+        try hip.streamSynchronize(stream);
+        try downloadSlice(hip, u16, got_out, d_out);
+
+        @memset(ref_out, 0.0);
+        for (0..B) |b| {
+            for (0..K_TOP) |k| {
+                const e = ref_idx[b][k];
+                for (0..I) |i| {
+                    var g: f64 = 0.0;
+                    var u: f64 = 0.0;
+                    const gr = e * 2 * I + i;
+                    const ur = gr + I;
+                    for (0..D) |d| {
+                        const xv: f64 = bf16ToF32(h_x[b * D + d]);
+                        g += xv * cpuF8E4m3fnToF64(w13_f8[gr * D + d]) * cpuUe8m0ToF64(w13_sc[gr * sc_d + (d / 32)]);
+                        u += xv * cpuF8E4m3fnToF64(w13_f8[ur * D + d]) * cpuUe8m0ToF64(w13_sc[ur * sc_d + (d / 32)]);
+                    }
+                    ref_act[i] = (@as(f64, GATE_CAP) * std.math.tanh(g / @as(f64, GATE_CAP))) * (1.0 / (1.0 + @exp(-g))) * (@as(f64, UP_CAP) * std.math.tanh(u / @as(f64, UP_CAP)));
+                }
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    const row = e * D + d;
+                    for (0..I) |i| {
+                        acc += ref_act[i] * cpuF8E4m3fnToF64(w2_f8[row * I + i]) * cpuUe8m0ToF64(w2_sc[row * sc_i + (i / 32)]);
+                    }
+                    ref_out[b * D + d] += ref_w[b][k] * acc;
+                }
+            }
+        }
+        mxfp8_st = cmpBf16(got_out, ref_out);
+    }
+
+    const ok = bf16_st.all_finite and bf16_st.rel_l2 < 0.015 and
+        nvfp4_st.all_finite and nvfp4_st.rel_l2 < 0.015 and
+        mxfp8_st.all_finite and mxfp8_st.rel_l2 < 0.015;
+    return .{
+        .pass = ok,
+        .bf16_rel = bf16_st.rel_l2,
+        .nvfp4_rel = nvfp4_st.rel_l2,
+        .mxfp8_rel = mxfp8_st.rel_l2,
+    };
+}
+
 pub fn main() !void {
     const alloc = std.heap.c_allocator;
 
@@ -1260,7 +2229,7 @@ pub fn main() !void {
     const stream = try hip.streamCreate(rocm.hip.hipStreamNonBlocking);
     defer hip.streamDestroy(stream) catch {};
 
-    // Run all 7 independent anti-cheat hidden oracle guards
+    // Run all 11 independent anti-cheat FP64 oracle guards
     const g_fa_glob = try runFaGuard(alloc, &hip, &attn_k, stream, 0xFA01_0137, 137, 6, 2, 128, 0, 0);
     const g_fa_swa = try runFaGuard(alloc, &hip, &attn_k, stream, 0xFA02_1091, 1091, 6, 2, 128, 1024, 19);
     const g_decode = try runDecodeGuard(alloc, &hip, &attn_k, stream);
@@ -1268,14 +2237,19 @@ pub fn main() !void {
     const g_moece = try runMoeCeGuard(alloc, &hip, &moe_k, stream);
     const g_eng = try runEngineGuard(alloc);
     const g_moedec = try runMoeDecodeT1Guard(alloc, &hip, &moe_k, stream);
+    const g_wrap = try runWrappedSwaDecodeGuard(alloc, &hip, &attn_k, stream);
+    const g_chunk = try runChunkedFaRaceGuard(alloc, &hip, &attn_k, stream);
+    const g_blas = try runHipBlasLtWmmaGuard(alloc, &hip, stream);
+    const g_moeb4 = try runMoeBatchedB4Guard(alloc, &hip, &attn_k, stream);
 
-    const all_pass = g_fa_glob.pass and g_fa_swa.pass and g_decode.pass and g_msg.pass and g_moece.pass and g_eng.pass and g_moedec.pass;
+    const all_pass = g_fa_glob.pass and g_fa_swa.pass and g_decode.pass and g_msg.pass and g_moece.pass and
+        g_eng.pass and g_moedec.pass and g_wrap.pass and g_chunk.pass and g_blas.pass and g_moeb4.pass;
 
     std.debug.print(
         "GUARDS_JSON:{{" ++
             "\"pass\":{s}," ++
-            "\"fa_global_137\":{{\"pass\":{s},\"o_rel\":{d:.6},\"dq_rel\":{d:.6},\"dk_rel\":{d:.6},\"dv_rel\":{d:.6},\"dsink_rel\":{d:.6}}}," ++
-            "\"fa_swa_pin_1091\":{{\"pass\":{s},\"o_rel\":{d:.6},\"dq_rel\":{d:.6},\"dk_rel\":{d:.6},\"dv_rel\":{d:.6},\"dsink_rel\":{d:.6}}}," ++
+            "\"fa_global_137\":{{\"pass\":{s},\"o_rel\":{d:.6},\"dq_rel\":{d:.6},\"dk_rel\":{d:.6},\"dv_rel\":{d:.6},\"drs_rel\":{d:.6},\"dsink_rel\":{d:.6}}}," ++
+            "\"fa_swa_pin_1091\":{{\"pass\":{s},\"o_rel\":{d:.6},\"dq_rel\":{d:.6},\"dk_rel\":{d:.6},\"dv_rel\":{d:.6},\"drs_rel\":{d:.6},\"dsink_rel\":{d:.6}}}," ++
             "\"fa_decode_1103\":{{\"pass\":{s},\"rel_l2\":{d:.6},\"max_abs\":{d:.6}}}," ++
             "\"msg_gate_2304_r64\":{{\"pass\":{s},\"out_rel\":{d:.6},\"dh_rel\":{d:.6},\"dm_rel\":{d:.6}}},",
         .{
@@ -1285,12 +2259,14 @@ pub fn main() !void {
             g_fa_glob.dq_rel,
             g_fa_glob.dk_rel,
             g_fa_glob.dv_rel,
+            g_fa_glob.drs_rel,
             g_fa_glob.dsink_rel,
             if (g_fa_swa.pass) "true" else "false",
             g_fa_swa.o_rel,
             g_fa_swa.dq_rel,
             g_fa_swa.dk_rel,
             g_fa_swa.dv_rel,
+            g_fa_swa.drs_rel,
             g_fa_swa.dsink_rel,
             if (g_decode.pass) "true" else "false",
             g_decode.rel_l2,
@@ -1304,7 +2280,11 @@ pub fn main() !void {
     std.debug.print(
         "\"moe_swiglu_ce_prime\":{{\"pass\":{s},\"swiglu_rel\":{d:.6},\"ce_loss_rel\":{d:.6},\"ce_grad_rel\":{d:.6}}}," ++
             "\"engine_convergence_det\":{{\"pass\":{s},\"loss0\":{d:.5},\"loss2\":{d:.5},\"det_ok\":{s}}}," ++
-            "\"moe_decode_t1_all_fmts\":{{\"pass\":{s},\"bf16_rel\":{d:.6},\"nvfp4_rel\":{d:.6},\"mxfp8_rel\":{d:.6}}}" ++
+            "\"moe_decode_t1_all_fmts\":{{\"pass\":{s},\"bf16_rel\":{d:.6},\"nvfp4_rel\":{d:.6},\"mxfp8_rel\":{d:.6}}}," ++
+            "\"fa_decode_wrapped_swa\":{{\"pass\":{s},\"dec_rel\":{d:.6},\"graph_rel\":{d:.6}}}," ++
+            "\"fa_chunked_race_512\":{{\"pass\":{s},\"max_chunk_rel\":{d:.6},\"race_ok\":{s}}}," ++
+            "\"hipblaslt_wmma_odd\":{{\"pass\":{s},\"max_rel\":{d:.6},\"wall_ms\":{d:.1}}}," ++
+            "\"moe_batched_b4_all_fmts\":{{\"pass\":{s},\"bf16_rel\":{d:.6},\"nvfp4_rel\":{d:.6},\"mxfp8_rel\":{d:.6}}}" ++
             "}}\n",
         .{
             if (g_moece.pass) "true" else "false",
@@ -1319,6 +2299,19 @@ pub fn main() !void {
             g_moedec.bf16_rel,
             g_moedec.nvfp4_rel,
             g_moedec.mxfp8_rel,
+            if (g_wrap.pass) "true" else "false",
+            g_wrap.dec_rel,
+            g_wrap.graph_rel,
+            if (g_chunk.pass) "true" else "false",
+            g_chunk.max_chunk_rel,
+            if (g_chunk.race_ok) "true" else "false",
+            if (g_blas.pass) "true" else "false",
+            g_blas.max_rel,
+            g_blas.wall_ms,
+            if (g_moeb4.pass) "true" else "false",
+            g_moeb4.bf16_rel,
+            g_moeb4.nvfp4_rel,
+            g_moeb4.mxfp8_rel,
         },
     );
 

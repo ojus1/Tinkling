@@ -614,4 +614,105 @@ test "9. 128K Tiled forwardBackwardLongSeq exact loss + logprobs + SoftPrompt gr
     try std.testing.expect(grad_rel_l2 < 1e-2);
 }
 
+test "10. Signed-weight CE (DPO) + Immutable SoftPrompt Snapshot + Multi-Length owned_kv<->cached_kv Cycle" {
+    const alloc = std.testing.allocator;
+    var cfg = model.ModelConfig.syntheticMicro();
+    cfg.loop_config.is_varloop = true;
+    cfg.sliding_window_size = 256;
+
+    const eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    // 10a. Signed-weight CE (DPO/RL negative weights): grad(+w) == -grad(-w) and loss(+w) == -loss(-w)
+    const toks = [_]u32{ 11, 23, 37, 51, 67, 83, 97, 109, 127, 139, 151, 163 };
+    const tgts = [_]i32{ 23, 37, 51, 67, 83, 97, 109, 127, 139, 151, 163, 7 };
+    const w_pos = [_]f32{ 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    const w_neg = [_]f32{ 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
+
+    var sp_pos = try eng.createSoftPrompt("sp_pos", .{
+        .mode = .elm,
+        .num_tokens = 4,
+        .optimizer = .adamw,
+        .init_strategy = .input_embed,
+        .learning_rate = 5e-2,
+    }, &toks, 101);
+    defer sp_pos.deinit();
+    var sp_neg = try sp_pos.clone("sp_neg", eng.compute_stream);
+    defer sp_neg.deinit();
+    var sp_snap = try sp_pos.clone("sp_snap", eng.compute_stream);
+    defer sp_snap.deinit();
+
+    const no_norm_rl = model.RlLossInputs{ .normalize_ce_weights = false };
+    var fb_pos = try eng.forwardBackward(&toks, &tgts, &w_pos, .cross_entropy, no_norm_rl, &sp_pos, 3);
+    defer fb_pos.deinit();
+    var fb_neg = try eng.forwardBackward(&toks, &tgts, &w_neg, .cross_entropy, no_norm_rl, &sp_neg, 3);
+    defer fb_neg.deinit();
+
+    try std.testing.expect(std.math.isFinite(fb_pos.loss) and fb_pos.loss > 0.0);
+    try std.testing.expect(std.math.isFinite(fb_neg.loss) and fb_neg.loss < 0.0);
+    try std.testing.expect(@abs(fb_pos.loss + fb_neg.loss) < 1e-2);
+
+    const gp = try alloc.alloc(f32, sp_pos.numElements());
+    defer alloc.free(gp);
+    const gn = try alloc.alloc(f32, sp_neg.numElements());
+    defer alloc.free(gn);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(gp), sp_pos.grad_f32);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(gn), sp_neg.grad_f32);
+
+    var dot_pn: f64 = 0.0;
+    var norm_p: f64 = 0.0;
+    var norm_n: f64 = 0.0;
+    for (gp, gn) |a, b| {
+        try std.testing.expect(std.math.isFinite(a) and std.math.isFinite(b));
+        dot_pn += @as(f64, a) * @as(f64, b);
+        norm_p += @as(f64, a) * @as(f64, a);
+        norm_n += @as(f64, b) * @as(f64, b);
+    }
+    const cos_pn = dot_pn / (@sqrt(norm_p * norm_n) + 1e-12);
+    try std.testing.expect(cos_pn < -0.99);
+
+    // 10b. Immutable SoftPrompt Snapshot Isolation across optimStep on source
+    const snap_before = try alloc.alloc(f32, sp_snap.numElements());
+    defer alloc.free(snap_before);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(snap_before), sp_snap.params_f32);
+    _ = try eng.optimStep(&sp_pos, null, null);
+    const snap_after = try alloc.alloc(f32, sp_snap.numElements());
+    defer alloc.free(snap_after);
+    const pos_after = try alloc.alloc(f32, sp_pos.numElements());
+    defer alloc.free(pos_after);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(snap_after), sp_snap.params_f32);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(pos_after), sp_pos.params_f32);
+
+    var max_snap_drift: f32 = 0.0;
+    var max_pos_delta: f32 = 0.0;
+    for (snap_before, snap_after, pos_after) |b, a, p| {
+        max_snap_drift = @max(max_snap_drift, @abs(a - b));
+        max_pos_delta = @max(max_pos_delta, @abs(p - b));
+    }
+    try std.testing.expect(max_snap_drift == 0.0);
+    try std.testing.expect(max_pos_delta > 1e-4);
+
+    // 10c. Multi-Length cached_kv (T=12) -> chunked owned_kv (T=1280 > PREFILL_CHUNK=1024) -> cached_kv (T=12)
+    var s_before = try eng.sample(&toks, .{ .max_tokens = 6, .temperature = 0.0, .seed = 42, .num_passes = 3 }, null, null);
+    defer s_before.deinit();
+
+    const long_prompt = try alloc.alloc(u32, 1280);
+    defer alloc.free(long_prompt);
+    for (long_prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 7) % cfg.unpadded_vocab_size);
+    var s_long = try eng.sample(long_prompt, .{ .max_tokens = 6, .temperature = 0.0, .seed = 42, .num_passes = 3 }, null, null);
+    defer s_long.deinit();
+    try std.testing.expect(s_long.tokens.len == 6);
+    for (s_long.logprobs) |lp| try std.testing.expect(std.math.isFinite(lp));
+
+    var s_after = try eng.sample(&toks, .{ .max_tokens = 6, .temperature = 0.0, .seed = 42, .num_passes = 3 }, null, null);
+    defer s_after.deinit();
+    try std.testing.expectEqual(s_before.tokens.len, s_after.tokens.len);
+    for (s_before.tokens, s_after.tokens) |a, b| try std.testing.expectEqual(a, b);
+    for (s_before.logprobs, s_after.logprobs) |a, b| try std.testing.expect(@abs(a - b) < 1e-3);
+
+    std.debug.print("[test-model] Guard10 OK: cos(g+,g-)={d:.4} snap_drift={e:.1} pos_delta={e:.2} owned_kv_cycle=exact\n", .{
+        cos_pn, max_snap_drift, max_pos_delta,
+    });
+}
+
 

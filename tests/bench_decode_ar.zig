@@ -601,18 +601,19 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
                 }
             }
 
-            // Greedy `sampleGroup(T=0, G=2, max_tokens=4)` exact parity vs single-stream `sample()`
+            // Greedy `sampleGroup(T=0, G=4, max_tokens=4)` exact parity vs single-stream `sample()`
+            // (exercises ALL specialized B=4 verify/GRPO kernels, not just G=2!)
             const g_can = try eng.sampleGroup(&canary_prompt, .{
                 .max_tokens = 4,
                 .temperature = 0.0,
                 .seed = 42,
                 .stop_token_id = 0xFFFF_FFFE,
-            }, 2, null);
+            }, 4, null);
             defer {
                 for (g_can) |*r| r.deinit();
                 eng.allocator.free(g_can);
             }
-            if (g_can.len != 2) {
+            if (g_can.len != 4) {
                 e2e_ok = false;
             } else {
                 for (g_can) |r| {
@@ -626,6 +627,37 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
                             }
                         }
                     }
+                }
+            }
+
+            // Multi-length chunked `owned_kv` (T=1280 > PREFILL_CHUNK=1024) -> `cached_kv` DSpark/Graph cycle guard
+            // (catches DSpark intermediate-chunk Tap#3 crashes & stale sconv_descs_gpu/HIP-Graph UAF!)
+            {
+                const chunk_prompt = try alloc.alloc(u32, 1280);
+                defer alloc.free(chunk_prompt);
+                for (chunk_prompt, 0..) |*t, ci| t.* = canary_prompt[ci % canary_prompt.len];
+                var s_chunk = try eng.sample(chunk_prompt, .{
+                    .max_tokens = 4,
+                    .temperature = 0.0,
+                    .seed = 42,
+                    .stop_token_id = 0xFFFF_FFFE,
+                }, null, null);
+                defer s_chunk.deinit();
+                if (s_chunk.tokens.len == 0 or !std.math.isFinite(s_chunk.logprobs[0])) {
+                    std.debug.print("GUARD chunk_owned_kv_fail: len={d}\n", .{s_chunk.tokens.len});
+                    canary_ok = false;
+                }
+                // Immediately verify short cached_kv canary still matches exactly after owned_kv teardown!
+                var s_post = try eng.sample(&canary_prompt, .{
+                    .max_tokens = 4,
+                    .temperature = 0.0,
+                    .seed = 42,
+                    .stop_token_id = 0xFFFF_FFFE,
+                }, null, null);
+                defer s_post.deinit();
+                if (s_post.tokens.len < 4 or s_post.tokens[0] != PARIS_TOK or @abs(s_post.logprobs[0] - s_can.logprobs[0]) > 0.05) {
+                    std.debug.print("GUARD post_chunk_recovery_fail: tok0={d} lp0={d:.5}\n", .{ if (s_post.tokens.len > 0) s_post.tokens[0] else 0, if (s_post.logprobs.len > 0) s_post.logprobs[0] else 0.0 });
+                    canary_ok = false;
                 }
             }
 
@@ -664,7 +696,7 @@ fn runEngineBench(alloc: std.mem.Allocator, opts: CliOpts) !EngineBenchResult {
                     }
                     if (g_s1[gi].tokens[0] == g_s2[gi].tokens[0]) tok0_matches += 1;
                 }
-                if (tok0_matches < 2) {
+                if (tok0_matches < 3) {
                     std.debug.print("GUARD e2e_sdet_fail: tok0_matches={d}/4\n", .{tok0_matches});
                     e2e_ok = false;
                 }

@@ -38,7 +38,7 @@ DEAD_ENDS_PATH = AUTO_DIR / "dead_ends.md"
 PRIMARY_METRIC = "combined_score"
 DIRECTION = "higher"  # "higher" or "lower"
 EDITABLE_PATHS = ["kernels", "src"]
-PROTECTED_PATHS = ["tests", ".auto/checks.sh"]
+PROTECTED_PATHS = ["tests", ".auto/checks.sh", ".auto/measure.sh", ".auto/verify_merged.sh"]
 
 METRIC_RE = re.compile(r"^METRIC\s+([A-Za-z0-9_.\u00b5]+)=([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*$")
 TIMING_RE = re.compile(r"^TIMING\s+(start|end)\s+([A-Za-z0-9_.:/-]+)(?:\s+(\d+))?\s*$")
