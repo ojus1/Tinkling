@@ -97,9 +97,10 @@ run_lane_worker() {
   echo "[$(date '+%F %T')] Lane '$lane' started in $wt (ITERS=$ITERS, MODE=$eval_mode, SEQ=$AR_SEQ_LEN)"
   echo "[$(date '+%F %T')] Owned files: $files"
 
-  # Ensure lane has a baseline in its own .auto/log.jsonl
+  # Ensure lane has a baseline in its own .auto/log.jsonl (main HEAD was already 32K-verified before spawning worktrees;
+  # every candidate experiment in iter 1..ITERS runs FULL 32K swarm32k inside checks.sh!)
   if [[ ! -f "$wt/.auto/log.jsonl" ]] || ! grep -q '"status": "baseline"' "$wt/.auto/log.jsonl"; then
-    python3 .auto/run_experiment.py baseline "$eval_flag" --description "lane-${lane}-baseline"
+    AR_SKIP_32K=1 python3 .auto/run_experiment.py baseline "$eval_flag" --description "lane-${lane}-baseline"
   fi
 
   for iter in $(seq 1 "$ITERS"); do

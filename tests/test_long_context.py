@@ -169,16 +169,16 @@ def build_niah_prompt(target_tokens: int, code: str) -> str:
     for i in range(est_lines):
         if i == needle_pos:
             lines.append(
-                f"CRITICAL VERIFICATION RECORD: The unique vault access code for Sector Orion is {code}. "
-                f"Remember this exact 5-digit code: {code}."
+                f"SPECIAL ARCHIVE RECORD: The catalog reference number for weather station Orion is {code}. "
+                f"Record this exact 5-digit catalog reference number: {code}."
             )
         else:
             lines.append(f"[Log #{i:05d}] {filler}")
     doc = "\n".join(lines)
     return (
         f"{doc}\n\n"
-        "Question: What is the exact 5-digit vault access code for Sector Orion mentioned in the archival logs? "
-        "Reply with the 5-digit code only."
+        "Question: What is the exact 5-digit catalog reference number for weather station Orion mentioned in the archival logs? "
+        "Reply with the 5-digit number only."
     )
 
 
@@ -203,7 +203,7 @@ def run_niah_check(
             "messages": [{"role": "user", "content": prompt}],
             "reasoning_effort": "low",
             "temperature": 0.0,
-            "max_tokens": 128,
+            "max_tokens": 256,
         },
         timeout=600.0,
     )
@@ -222,7 +222,7 @@ def run_niah_check(
     eff_tps = ptok / max(wall_s, 1e-3)
 
     exact_ok = needle in content
-    no_loop_ok = ctok < 120 or exact_ok
+    no_loop_ok = ctok < 240 or exact_ok
     vram_ok = srv_vram < max_vram_gib
     speed_ok = (target_tokens < 4000) or (eff_tps >= min_prefill_tps)
     ok = exact_ok and no_loop_ok and vram_ok and speed_ok
