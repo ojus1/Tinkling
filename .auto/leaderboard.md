@@ -27,3 +27,4 @@
 | 23 | 8 | **keep** | `13a4484` | 177.51 | +0.78% | 779 | 443 | 81.14 | 3.15 | 6.56s / 1874 | 20.38 | round15-final-steady-state: warm hipRTC steady-state verification |
 | 24 | 8 | **keep** | `8ac496b` | 180.49 | +1.68% | 772 | 436 | 81.19 | 3.15 | 6.61s / 1860 | 20.38 | round16-consolidated-merge: assistant header prefill + async SDMA ShortConv + 4-WG/CU B<=4 verify/GRPO + fused online LM-head |
 | 25 | 8 | **keep** | `fd18d03` | 183.88 | +1.88% | 753 | 426 | 81.27 | 3.13 | 6.53s / 1883 | 20.39 | round17-consolidated-merge: custom RDNA3 WMMA BF16/FP32 GEMM v2 + zero-bubble B=4 LM-head/W2/MsgGate + packed-LUT MoE bwd |
+| 26 | 8 | **keep** | `no code diff to commit` | 189.07 | +2.82% | 721 | 394 | 81.22 | 3.17 | 6.62s / 1855 | 20.39 | 128k-milestone-anchor: exact 128K inference + 128K P=3 training + 3-range SWA writeKvRange |
