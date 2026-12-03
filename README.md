@@ -1,149 +1,167 @@
-# Tinkling (`inkling-tinker-zig`)
+# Tinkling
 
-**A zero-dependency Zig + hand-tuned RDNA3 HIP (`gfx1100`) inference, RL, and post-training server for Thinking Machines Lab's 26.4B `Inkling-2 / VarLoop` (`TML-d24-varloop-research`) on a single 24 GiB consumer AMD RX 7900 XTX.**
-
-Drop-in compatible with the **official Tinker API v1 Python SDK & `tinker-cookbook`**, **OpenAI (`/v1/chat/completions`)**, and **Anthropic (`/v1/messages`)** — delivering **113–145 tok/s** lossless speculative decoding, **71 ms** cached multi-turn TTFT, **722 ms** end-to-end GRPO+SFT RL steps, and **exact 128K inference + 128K `P=3` training** all under `22.5 GiB` VRAM.
+Native **Zig + hand-tuned RDNA3 HIP (`gfx1100`)** inference, RL, and post-training server for Thinking Machines Lab's **26.4B `TML-d24-varloop-research`** (Inkling-2 / VarLoop `P=3`, 128-expert NVFP4/MXFP8 MoE, bundled DSpark speculator) on a **single 24 GiB AMD RX 7900 XTX**.
 
 ---
 
-## Core Highlights & USPs
+## 1. What It Is
 
-- **Drop-In End-to-End Tinker API v1 & `tinker-cookbook` Compatibility**
-  - Runs the **unmodified official `tinker` SDK and `tinker-cookbook`** out of the box: full async `TryAgainResponse` futures, `forward`, `forward_backward` (signed-weight CE/DPO, `importance_sampling`, `ppo`, `cispo`, `dr_grpo`), `optim_step` (`AdamW` + 5-step Newton-Schulz `Muon`), `asample`, immutable `save_weights_for_sampler` snapshots, and ELM / CSPD soft-prompt adapters.
-  - Verified on **5/5 full end-to-end `tinker-cookbook` recipes** (Chat SFT, Prompt Distillation `0/16 → 16/16` unseen compliance, DPO `75% → 100%`, Online Math GRPO `87.5% → 100%`, and Multi-Turn `guess_number` RL).
-- **Dual OpenAI + Anthropic Serving with Structured Outputs, Tool Calling & Grammar**
-  - Native `/v1/models`, `/v1/chat/completions`, and `/v1/messages` with live SSE streaming, thinking/reasoning blocks, native function/tool calling, and constrained decoding (`json_schema`, Anthropic `output_config`, `guided_regex`).
-  - **12/12 passing** on [test_agentic_evals.py](tests/test_agentic_evals.py) (BFCL v4 simple/multiple/multi-turn/abstention + **3/3 authentic AIME 2025** competition math problems at `108–118 tok/s`).
-- **Exact 128K Context Inference AND 128K `P=3` Training on a Single 24 GiB GPU**
-  - **128K Exact NIAH (`T = 130,552`):** Exact needle retrieval buried >120K tokens deep in **`20.5–21.7 GiB` server VRAM** via exact 8-slot non-shared Pinned-DDR4 Global KV offload with double-buffered async GPU staging overlapped behind SWA+MoE layers.
-  - **128K `P=3` Real-Weight Training (`T = 131,072`, 48 layer visits):** Full tiled forward+backward + `optim_step` verified decreasing loss in **`20.44 GiB` VRAM** with a built-in `/proc/meminfo` OOM guard and automatic chunked NVMe `h_slots` spill reserving `>= 18 GiB` host RAM headroom.
-- **Lossless Bundled DSpark Speculative Decoding (`mtp.safetensors`)**
-  - Runs the checkpoint's bundled 3-layer DSpark speculator (`W8A16` INT8 draft + exact BF16 Markov RNN with Cauchy-Schwarz pruning + HIP-Graphed `B=4` parallel verification) at **`112.8–113.2 tok/s` raw** and **`109–145 tok/s` live HTTP SSE** (`49×` faster than initial `2.28 tok/s` bring-up) with strict lossless token & logprob parity.
-- **3-Tier Multi-Turn Prefix KV Cache (`VRAM ↔ Pinned DDR4 ↔ NVMe SSD`)**
-  - Longest-common-prefix KV + async SDMA ShortConv reuse across OpenAI, Anthropic, and Tinker turns cuts multi-turn TTFT from `389 ms → 71 ms` (`63–67 ms` per agentic tool turn).
-- **Zero-Dependency Native Zig + Hand-Tuned RDNA3 (`gfx1100`) Kernels**
-  - No PyTorch, no Python runtime in the server, no vLLM: single compiled Zig binary with custom RDNA3 Wave32 WMMA GEMM v3 (`192`-WG Stream-K), WMMA FlashAttention-2 + chunked 128K backward, Split-K FlashDecoding (`3.14 ms` @ 64K = `88%` of 960 GB/s), HIP-Graphed `T=1` & `B=4` decode/GRPO, and direct NVFP4/MXFP8 MoE kernels.
-- **Ironclad Numerical & Anti-Hack Verification**
-  - Gated by **11 independent FP64 GPU oracle guards** ([guards_oracle.zig](tests/guards_oracle.zig)), 6 NumPy FP64 math reference suites, 5 Zig GPU/server suites, real-weight `32K` swarm gate, and full-length `128K` verification.
+- **Single binary, zero Python/PyTorch in the server:** Pure Zig `0.17` runtime + custom RDNA3 HIP kernels compiled via `hipRTC`.
+- **Runs a 26.4B MoE VarLoop (`48` layer visits) model on one 24 GiB GPU:** Resident weights take `~16.2 GiB`; all inference, RL, and training stays under **`22.5 GiB` VRAM**.
+- **Drop-in backend for 3 ecosystems:** Official **Tinker API v1 + `tinker-cookbook`**, **OpenAI** (`/v1/chat/completions`), and **Anthropic** (`/v1/messages`).
+- **End-to-end up to 128K context:** Exact 128K inference (NIAH verified) **and** 128K `P=3` training on a single 24 GiB card.
 
 ---
 
-## Verified Headline Benchmarks (`TML-d24-varloop-research`, RX 7900 XTX 24 GiB)
+## 2. Performance (AMD RX 7900 XTX 24 GiB, Real `TML-d24-varloop-research` Weights)
 
-| Metric | Initial Baseline | Current (`main`) | Speedup | Peak Server VRAM |
-|---|---:|---:|---:|---:|
-| **`T=1` Non-Speculative Decode** | `2.28 tok/s` | **`81.51 tok/s`** (`12.27 ms/tok`) | **`35.7×`** | `20.67 GiB` |
-| **Lossless DSpark Decode (raw)** | `44.76 tok/s` (R9) | **`112.8–113.2 tok/s`** (`2.58 tok/step`) | **`2.52×`** (`49.5×` vs T=1) | `20.67 GiB` |
-| **Live OpenAI / Anthropic SSE Stream** | — | **`142.1–145.6 tok/s`** (`56–60 ms` TTFT) | — | `20.67 GiB` |
-| **Live AIME 2025 Reasoning Stream** | `51.00 tok/s` (R9) | **`108.6–117.5 tok/s`** (`75–84 ms` TTFT) | **`2.1×–2.3×`** | `20.67 GiB` |
-| **Multi-Turn Cold / Cached TTFT** | `389 / 283 ms` | **`113.8 / 71.0 ms`** (`709` cache hits) | **`3.4× / 4.0×`** | `20.67 GiB` |
-| **E2E RL Step (`GRPO G=4 + FwdOnly + ELM`)** | `4,463 ms` | **`722.3 ms`** (`GRPO G=4 = 395.4 ms`) | **`6.18×`** | `20.67 GiB` |
-| **64K Decode Attention (`48` visits)** | `122.94 ms` | **`3.14 ms`** (`88%` of 960 GB/s) | **`39.2×`** | `19.83 GiB` |
-| **12K `P=3` Training (`48` visits)** | `20.20 s` (`608 tok/s`) | **`6.48–6.54 s`** (`1,879–1,896 tok/s`) | **`3.09×`** | `20.67 GiB` |
-| **128K Exact NIAH (`T = 130,552`)** | OOM / unsupported | **Exact (`73942`), `1,010–1,326 tok/s` prefill** | Unlocked | **`20.50 GiB`** |
-| **128K `P=3` Training (`T = 131,072`)** | OOM / unsupported | **`237.3 tok/s` FwdBwd, `1,521 tok/s` Fwd** | Unlocked | **`20.44 GiB`** |
+### Inference, RL & Training Headline Numbers
 
-See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full 18-round optimization progression, 1.5K–128K NIAH & training tables, and 12/12 agentic & AIME 2025 results.
+| Workload | Metric | Baseline | Current (`main`) | Gain | Server VRAM |
+|---|---|---:|---:|---:|---:|
+| **Decode (`T=1`, non-spec)** | Throughput | `2.28 tok/s` | **`81.51 tok/s`** (`12.27 ms/tok`) | **`35.7×`** | `20.67 GiB` |
+| **Decode (DSpark lossless)** | Raw throughput | `44.76 tok/s` | **`112.8–113.2 tok/s`** (`2.58 tok/step`) | **`2.52×`** | `20.67 GiB` |
+| **Live HTTP SSE (short)** | OpenAI / Anthropic | — | **`142.1 / 145.6 tok/s`** (`60 / 56 ms` TTFT) | — | `20.67 GiB` |
+| **Live AIME 2025 Stream** | Reasoning TPS / TTFT | `51.0 tok/s` | **`108.6–117.5 tok/s`** (`75–84 ms` TTFT) | **`2.2×`** | `20.67 GiB` |
+| **Agentic Multi-Turn TTFT** | Cold / 3-Tier Cached | `389 / 283 ms` | **`113.8 / 71.0 ms`** (`63–67 ms/turn`) | **`3.4× / 4.0×`** | `20.67 GiB` |
+| **E2E RL Step** | GRPO `G=4` + Fwd + ELM | `4,463 ms` | **`722.3 ms`** (`GRPO G=4 = 395.4 ms`) | **`6.18×`** | `20.67 GiB` |
+| **Forward-Only (`T=128`)** | `/api/v1/forward` | — | **`93.5 ms`** (`1,369 tok/s`) | — | `20.67 GiB` |
+| **Forward+Backward (`T=128`)** | ELM `P=3` step | — | **`233.2 ms`** (`549 tok/s`) | — | `20.67 GiB` |
+| **12K `P=3` Training** | `48` visits Fwd+Bwd | `20.20 s` (`608 tok/s`) | **`6.48–6.54 s`** (`1,879–1,896 tok/s`) | **`3.09×`** | `20.67 GiB` |
+| **64K Decode Attention** | `48` visits projected | `122.94 ms` | **`3.14 ms`** | **`39.2×`** | `19.83 GiB` |
+
+### Hardware & Roofline Utilization (RX 7900 XTX: `960 GB/s`, `122 TFLOP/s` BF16)
+
+| Kernel / Subsystem | Achieved | Hardware Roofline % | Technique |
+|---|---:|---:|---|
+| **64K Split-K FlashDecoding** | `~845 GB/s` | **`~88%`** of `960 GB/s` | GQA 3:1 Split-K + vectorized BF16x8 loads |
+| **End-to-End `T=1` Decode** | `438.5 GB/s` | **`45.7%`** of `960 GB/s` | 2-slot HIP Graph + selective 8-expert GEMV + online LM head |
+| **128-Expert NVFP4/MXFP8 MoE** | `62.0 TFLOP/s` | **`50.9%`** of `122 TFLOP/s` | Custom RDNA3 WMMA GEMM v3 (`192`-WG Stream-K) + LUT dequant |
+| **Global FlashAttention-2** | `52.1 TFLOP/s` | **`42.7%`** of `122 TFLOP/s` | Wave32 WMMA + Toeplitz `rel_bias` + phase-split Bwd |
+
+### Context Length Scaling (Exact Inference & `P=3` Training)
+
+| Context | Inference (Exact NIAH) | Prefill Speed | Inf. VRAM | `P=3` Training (`FwdBwd` / `Fwd`) | Train VRAM | KV / Activation Strategy |
+|---|---|---:|---:|---|---:|---|
+| **1.5K** | PASS (`31415`) | `601 tok/s` | `20.56 GiB` | — | — | On-GPU VRAM + DSpark |
+| **12K** | PASS | `1,630 tok/s` | `20.67 GiB` | **`1,879 tok/s`** (`6.54 s`) | `20.67 GiB` | In-arena activation cache |
+| **16K** | PASS | `1,385 tok/s` | `20.85 GiB` | `237.8 / 1,312 tok/s` (`loss ↓`) | `20.36 GiB` | Tiled `long_seq_train` |
+| **32K** | PASS (`91537`) | `1,395 tok/s` | `21.75 GiB` | `281.0 / 1,835 tok/s` (`loss ↓`) | `20.73 GiB` | On-GPU VRAM / Tiled RAM |
+| **64K** | PASS (`58319`) | `1,055 tok/s` | `19.84 GiB` | Supported | `< 21 GiB` | 8-slot Pinned-DDR4 + 2× Async Staging |
+| **128K** | **PASS (`73942`)** | **`1,010–1,326 tok/s`** | **`20.50 GiB`** | **`237.3 / 1,521 tok/s`** (`loss ↓`) | **`20.44 GiB`** | 8-slot Pinned-DDR4 + OOM-safe NVMe spill |
+
+### 18-Round Autoresearch Optimization Climb
+
+```mermaid
+xychart-beta
+    title "Autoresearch Composite Score (Rounds 9 to 18, Baseline = 100)"
+    x-axis ["R9", "R10", "R11", "R12", "R13", "R14", "R15", "R16", "R17", "128K", "R18"]
+    y-axis "Score" 95 --> 200
+    line [101.6, 130.7, 151.5, 156.3, 168.8, 171.7, 177.5, 180.5, 183.9, 189.1, 189.5]
+```
+
+```mermaid
+xychart-beta
+    title "End-to-End RL Step Latency Drop (ms, Lower is Better)"
+    x-axis ["R8 Base", "R9", "R11", "R13", "R14", "R15", "R17", "R18"]
+    y-axis "Latency (ms)" 0 --> 4600
+    bar [4463, 1945, 1157, 933, 865, 779, 753, 722]
+```
 
 ---
 
-## End-to-End `tinker-cookbook` Reproductions (5/5 Full Runs)
+## 3. API Completeness
 
-| Recipe | Official `tinker-cookbook` Module | Scale | Wall Time | Verified Learning Result |
-|---|---|---|---:|---|
-| **1. Chat SFT** | `tinker_cookbook.supervised.train` | `128` convs, `84` steps (`3` epochs) | `196.0 s` | Held-out `test/nll`: **`0.3654 → 0.2703`** (`-26.0%`, monotonic!) |
-| **2. Prompt Distillation** | `recipes/prompt_distillation` | `32` train / `16` unseen eval, `64` steps | `148.7 s` | Unseen compliance (NO sys prompt): **`0/16 → 16/16` (`100%`)** |
-| **3. Preference DPO** | `tinker_cookbook.preference.train_dpo` | `32` steps (`8` epochs, `beta = 0.1`) | `238.6 s` | Loss **`0.6653 → 0.0099`**, margin **`+0.06 → +4.97`**, acc **`75% → 100%`** |
-| **4. Online Math GRPO** | `recipes/math_rl/arithmetic_env.py` | `30` steps (`480` on-policy rollouts) | `305.3 s` | Reward **`0.868 → 1.000`**, accuracy **`87.5% → 100.0%`** (`26` straight 100%) |
-| **5. Multi-Turn Agentic RL** | `recipes/multiplayer_rl/guess_number` | `20` steps (`320` multi-turn episodes) | `802.3 s` | Reward **`+0.812 → +0.875`** (end `+0.938`), turns **`9.02 → 8.59`** |
+### Tinker API v1 (Drop-In with Official `tinker` SDK & `tinker-cookbook`)
 
-See **[docs/COOKBOOK_RESULTS.md](docs/COOKBOOK_RESULTS.md)** for full step-by-step trajectories and sample generations.
+| Surface | Status | Details |
+|---|---|---|
+| **Session & Lifecycle** | Complete | `/healthz`, `/get_server_capabilities`, `/client/config`, `/create_session`, `/session_heartbeat`, `/create_model`, `/get_info` |
+| **Async Futures** | Complete | Non-blocking job queue + `/retrieve_future` (`TryAgainResponse` cursor polling) |
+| **Training & Losses** | Complete | `/forward`, `/forward_backward` — signed-weight `cross_entropy` (DPO), `importance_sampling`, `ppo`, `cispo`, `dr_grpo` |
+| **Optimizers** | Complete | `/optim_step` — `AdamW` (ELM) and 5-step Newton-Schulz `Muon` (CSPD) |
+| **Sampling & Snapshots** | Complete | `/asample` (batched `G=4` HIP Graph, DSpark, LoopCD), `/save_weights`, `/load_weights`, immutable `/save_weights_for_sampler` |
+| **Memory Composition** | Complete | `/memories/retrieve`, `/memories/compose` (Intel UHD 630 Vulkan iGPU / AVX2 cosine retrieval) |
+
+### OpenAI & Anthropic Inference APIs
+
+| Feature | OpenAI (`/v1/models`, `/v1/chat/completions`) | Anthropic (`/v1/messages`) | Verified |
+|---|---|---|---|
+| **Live SSE Streaming** | `stream: true` (`142.1 tok/s`, `60 ms` TTFT) | `stream: true` (`145.6 tok/s`, `56 ms` TTFT) | PASS |
+| **Thinking / Reasoning** | `reasoning_effort` (`none`/`low`/`medium`/`high`) | `thinking: {type: "enabled", budget_tokens}` | PASS |
+| **Tool / Function Calling** | `tools`, `tool_choice`, `tool_calls` (multi-turn) | `tools`, `tool_use`, `tool_result` (multi-turn) | PASS (4/4 BFCL v4) |
+| **Structured Outputs** | `response_format: {type: "json_schema"}` | `output_config: {format: {type: "json_schema"}}` | PASS |
+| **Grammar Constraints** | `guided_regex` FSM token masking | Supported via shared grammar engine | PASS |
+| **3-Tier Prefix KV Cache** | `prompt_tokens_details.cached_tokens` | `cache_read_input_tokens` (`VRAM → DDR4 → SSD`) | PASS (`709` hits, `63 ms`) |
+| **Competition Math** | AIME 2025 I #1 (`70`), II #1 JSON (`468`) | AIME 2025 II #2 (`49`) | **3/3 AIME 2025 PASS** |
+
+---
+
+## 4. `tinker-cookbook` Full Reproductions (5/5 Verified Learning)
+
+All 5 recipes ran **unmodified official `tinker-cookbook` code** directly against `inkling-tinker-server` on real `TML-d24-varloop-research` weights (`< 21 GiB` VRAM, `< 10 GiB` RAM):
+
+| # | Recipe (`tinker-cookbook`) | Scale | Wall Time | Start → End Metric | Learned |
+|---:|---|---|---:|---|---|
+| **1** | **Chat SFT** (`supervised.train`) | `128` convs, `84` steps (`3` ep) | `196 s` | Held-out `test/nll`: **`0.3654 → 0.2703`** (`-26.0%`, monotonic) | **YES** |
+| **2** | **Prompt Distillation** (`recipes/prompt_distillation`) | `32` train / `16` unseen, `64` steps | `149 s` | Unseen compliance (NO sys prompt): **`0/16 → 16/16` (`100%`)** | **YES** |
+| **3** | **Preference DPO** (`preference.train_dpo`) | `32` steps (`8` ep, `beta=0.1`) | `239 s` | Loss **`0.665 → 0.010`**, margin **`+0.06 → +4.97`**, acc **`75% → 100%`** | **YES** |
+| **4** | **Online Math GRPO** (`recipes/math_rl`) | `30` steps (`480` rollouts, `G=4`) | `305 s` | Reward **`0.868 → 1.000`**, accuracy **`87.5% → 100%`** (`26` straight 100%) | **YES** |
+| **5** | **Multi-Turn Agentic RL** (`guess_number`) | `20` steps (`320` episodes, `G=4`) | `802 s` | Reward **`+0.812 → +0.875`** (end `+0.938`), turns **`9.02 → 8.59`** | **YES** |
+
+```mermaid
+xychart-beta
+    title "Recipe 1: Chat SFT Held-Out test/nll (Monotonic Drop Across 84 Steps)"
+    x-axis ["Step 1", "Step 15", "Step 29", "Step 43", "Step 57", "Step 71"]
+    y-axis "Held-Out NLL" 0.25 --> 0.38
+    line [0.3654, 0.3245, 0.2980, 0.2839, 0.2766, 0.2703]
+```
+
+```mermaid
+xychart-beta
+    title "Recipe 3: DPO Preference Margin (Chosen vs Rejected Log-Odds)"
+    x-axis ["Step 1", "Step 5", "Step 9", "Step 17", "Step 25", "Step 32"]
+    y-axis "DPO Margin" 0 --> 5.2
+    bar [0.06, 0.59, 0.68, 1.62, 3.19, 4.97]
+```
+
+Full curves and sample outputs in [docs/COOKBOOK_RESULTS.md](docs/COOKBOOK_RESULTS.md).
+
+---
+
+## 5. Why Not LoRA?
+
+Tinkling maps Tinker's `create_lora_training_client(rank=K)` to **ELM (Episodic Learning Memory, AdamW)** and **CSPD (Context-Specific Prompt Distillation, Muon + optional pinned SWA prefix)** soft prompts instead of LoRA. On a **26.4B quantized MoE-128 VarLoop** model on a **single 24 GiB GPU**, soft prompts beat LoRA on every system axis:
+
+| Dimension | LoRA on 26.4B NVFP4/MXFP8 MoE-128 | Tinkling ELM / CSPD Soft Prompts |
+|---|---|---|
+| **VRAM Overhead** | High: adapters + FP32 Adam states across `24 × (attn + 128 experts)` blow past `22.5 GiB` | **Negligible:** `180 KiB` (`K=20`) to `2.3 MiB` (`K=256`) — fits easily in `< 20.7 GiB` |
+| **Inference Speed Penalty** | Adds `A·B` GEMM overhead per layer/visit (`48` visits) or forces weight dequant + merge | **Zero decode overhead:** soft prompt prefills once into KV (pinned in SWA); `T=1`/`B=4` runs at full speed |
+| **DSpark Speculator Stability** | LoRA mutates every layer's weights → frozen drafter acceptance decays during RL | **Frozen base weights:** hidden-state manifold stays aligned, keeping bundled DSpark fast & lossless during RL |
+| **RL Sampler Snapshots** | Copying/merging multi-hundred-MB LoRA weights stalls async RL rollouts | **`~6 ms` immutable snapshots:** instant `save_weights_for_sampler` every RL step |
+| **Multi-Task Composition** | Merging multiple LoRAs causes weight interference and requires recomputation | **Zero-conflict composition:** concatenate/retrieve modular memories via `/memories/compose` |
+| **Expressiveness in VarLoop** | — | Verified sufficient for SFT (`-26%` NLL), Distillation (`100%` unseen), DPO (`100%`), GRPO (`100%`), & Multi-Turn RL |
 
 ---
 
 ## Quick Start
 
-### Prerequisites
-- **Hardware:** AMD RDNA3 GPU with 24 GiB VRAM (tested on RX 7900 XTX `gfx1100`), 32–64 GiB host RAM.
-- **Software:** Linux with ROCm (`libamdhip64`, `libhiprtc`, `libhipblaslt`), Zig `0.17.1+`.
-- **Weights:** Download `thinkingmachines/TML-d24-varloop-research` via Hugging Face (`hf download thinkingmachines/TML-d24-varloop-research`).
-
-### 1. Build
 ```bash
+# 1. Build (Zig 0.17.1 + ROCm)
 zig build -Doptimize=ReleaseFast
 zig build ar-bins -Doptimize=ReleaseFast
-```
 
-### 2. Start the Server
-```bash
-./zig-out/bin/inkling-tinker-server \
-  --host 127.0.0.1 \
-  --port 8080 \
+# 2. Launch server (Tinker v1 + OpenAI + Anthropic on one port)
+./zig-out/bin/inkling-tinker-server --host 127.0.0.1 --port 8080 \
   --model-dir ~/.cache/huggingface/hub/models--thinkingmachines--TML-d24-varloop-research/snapshots/<rev>
+
+# 3. Verify everything
+./.auto/checks.sh                                       # 11 FP64 guards + 5 Zig suites + 32K NIAH & 32K P=3 train
+python3 tests/test_agentic_evals.py --url http://127.0.0.1:8080   # 12/12 OpenAI/Anthropic + BFCL v4 + 3/3 AIME 2025
+python3 tests/reproduce_cookbook_recipes.py --full      # 5/5 full tinker-cookbook runs (using cookbook venv)
 ```
 
-### 3. Use with Official Tinker SDK / `tinker-cookbook`
-```python
-import os, tinker
-from tinker import types
-
-os.environ["TINKER_API_KEY"] = "tml-local-dev-key"
-svc = tinker.ServiceClient(base_url="http://127.0.0.1:8080")
-tc = svc.create_lora_training_client(
-    base_model="thinkingmachines/TML-d24-varloop-research", rank=20
-)
-# Works seamlessly with tinker_cookbook.supervised.train, preference.train_dpo, and rl.train!
-```
-
-### 4. Use with OpenAI or Anthropic Clients
-```bash
-# OpenAI Chat Completions (streaming + thinking + tools + json_schema / guided_regex)
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "thinkingmachines/TML-d24-varloop-research",
-    "messages": [{"role": "user", "content": "Solve: sum of bases b > 9 where 17_b divides 97_b."}],
-    "reasoning_effort": "medium",
-    "temperature": 0.0,
-    "stream": true
-  }'
-
-# Anthropic Messages API (streaming + thinking + tool_use + output_config json_schema)
-curl -N http://127.0.0.1:8080/v1/messages \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "thinkingmachines/TML-d24-varloop-research",
-    "max_tokens": 256,
-    "messages": [{"role": "user", "content": "Compute 17 * 23 as JSON."}],
-    "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"product": {"type": "integer"}}, "required": ["product"], "additionalProperties": false}}}
-  }'
-```
-
----
-
-## Running Tests & Reproductions
-
-```bash
-# 1. Core numerical oracle + unit suites (11 FP64 guards + 6 Python math oracles + 5 Zig suites + 32K gate)
-./.auto/checks.sh
-
-# 2. Live OpenAI/Anthropic + Grammar + BFCL v4 + 3/3 AIME 2025 eval suite (12/12)
-python3 tests/test_agentic_evals.py --model-dir <checkpoint-dir>
-
-# 3. Real-weight benchmark (DSpark, HTTP TTFT/TPS, E2E RL, 12K P=3 training, 64K DecAttn)
-AR_SYNTHETIC=0 ./.auto/measure.sh
-
-# 4. Long-context 32K or full 128K NIAH + P=3 training verification
-python3 tests/test_long_context.py --mode swarm32k   # up to 32K
-python3 tests/test_long_context.py --mode full128k   # 64K + 128K
-
-# 5. Full 5-recipe tinker-cookbook reproduction
-/path/to/tinker-cookbook/.venv/bin/python tests/reproduce_cookbook_recipes.py --full
-```
-
----
-
-## Documentation
-- **[Architecture & Kernel Guide](docs/ARCHITECTURE.md)** — VarLoop `P=3` execution, 128K double-buffered KV staging, OOM-safe tiled training, RDNA3 WMMA kernels, DSpark, and Tinker API v1 internals.
-- **[Benchmarks & Verification](docs/BENCHMARKS.md)** — Full 18-round autoresearch leaderboard, roofline diagnostics, 1.5K–128K scaling, 12/12 agentic & AIME 2025 results, and 11 FP64 oracle guards.
-- **[`tinker-cookbook` Results](docs/COOKBOOK_RESULTS.md)** — Detailed training curves and held-out evaluations across all 5 full cookbook recipes.
+### Docs
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System diagram, VarLoop `P=3`, 128K KV staging & OOM-safe training, RDNA3 kernels
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full 18-round leaderboard, 1.5K–128K scaling, 12/12 evals, 11 FP64 oracle guards
+- [docs/COOKBOOK_RESULTS.md](docs/COOKBOOK_RESULTS.md) — Complete step-by-step trajectories for all 5 `tinker-cookbook` recipes
