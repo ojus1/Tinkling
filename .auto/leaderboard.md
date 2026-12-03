@@ -25,3 +25,4 @@
 | 21 | 8 | **keep** | `89d7b17` | 171.70 | +1.71% | 865 | 441 | 80.92 | 3.16 | 6.53s / 1883 | 20.36 | round14-consolidated-merge: exact-FP32 BlockAttnRes + Split-D MessageGate + high-occ small-T FA2 |
 | 22 | 8 | **keep** | `13a4484` | 176.14 | +2.58% | 779 | 444 | 81.09 | 3.15 | 6.54s / 1880 | 20.38 | round15-final-consolidated: in-arena act cache + T>=16 WMMA + bank-conflict-free W8A16 DSpark + Toeplitz FA2 + MALL CE |
 | 23 | 8 | **keep** | `13a4484` | 177.51 | +0.78% | 779 | 443 | 81.14 | 3.15 | 6.56s / 1874 | 20.38 | round15-final-steady-state: warm hipRTC steady-state verification |
+| 24 | 8 | **keep** | `8ac496b` | 180.49 | +1.68% | 772 | 436 | 81.19 | 3.15 | 6.61s / 1860 | 20.38 | round16-consolidated-merge: assistant header prefill + async SDMA ShortConv + 4-WG/CU B<=4 verify/GRPO + fused online LM-head |
