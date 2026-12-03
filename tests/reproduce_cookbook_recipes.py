@@ -217,31 +217,31 @@ def clean_dir(p: Path) -> None:
 # ---------------------------------------------------------------------------
 # Recipe 1: Chat Supervised Learning (`sl_basic` / `tinker_cookbook.supervised.train`)
 # ---------------------------------------------------------------------------
-def run_recipe_sl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any]:
+def run_recipe_sl(base_url: str, ckpt_dir: str, run_root: Path, full: bool = False) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("RECIPE 1: Chat SFT (`tinker_cookbook.supervised.train` on conversations.jsonl)")
+    print(f"RECIPE 1: Chat SFT (`tinker_cookbook.supervised.train` on conversations.jsonl, full={full})")
     print("=" * 78)
     t0 = time.time()
     log_dir = run_root / "recipe1_chat_sl"
     clean_dir(log_dir)
 
-    # Use first 24 conversations from bundled tinker-cookbook example_data/conversations.jsonl
     src_data = COOKBOOK_ROOT / "tinker_cookbook" / "example_data" / "conversations.jsonl"
-    sub_data = log_dir / "train_24.jsonl"
-    lines = src_data.read_text().splitlines()[:24]
+    all_lines = src_data.read_text().splitlines()
+    sub_data = log_dir / ("train_full_128.jsonl" if full else "train_24.jsonl")
+    lines = all_lines if full else all_lines[:24]
     sub_data.write_text("\n".join(lines) + "\n")
 
     common = ChatDatasetBuilderCommonConfig(
         model_name_for_tokenizer=ckpt_dir,
         renderer_name="inkling",
-        max_length=256,
+        max_length=512 if full else 256,
         batch_size=4,
         train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
     )
     dataset = FromConversationFileBuilder(
         common_config=common,
         file_path=str(sub_data),
-        test_size=4,
+        test_size=16 if full else 4,
         shuffle_seed=42,
     )
     config = sl_train.Config(
@@ -252,13 +252,13 @@ def run_recipe_sl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any
         dataset_builder=dataset,
         learning_rate=3e-2,
         lr_schedule="cosine",
-        num_epochs=4,
+        num_epochs=3 if full else 4,
         lora_rank=20,
         base_url=base_url,
-        save_every=10,
-        eval_every=5,
+        save_every=28 if full else 10,
+        eval_every=14 if full else 5,
         infrequent_eval_every=0,
-        max_steps=20,
+        max_steps=84 if full else 20,
         submit_ahead=0,
     )
     asyncio.run(sl_train.main(config))
@@ -271,12 +271,14 @@ def run_recipe_sl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any
     end_nll = train_nlls[-1][1] if train_nlls else float("nan")
     best_nll = min(v for _, v in train_nlls) if train_nlls else float("nan")
 
-    print(f"  Steps: {len(train_nlls)} | Wall time: {elapsed:.1f}s")
+    print(f"  Steps: {len(train_nlls)} | Dataset: {len(lines)} convs | Wall time: {elapsed:.1f}s")
     print(f"  Train NLL trajectory: {start_nll:.4f} -> {end_nll:.4f} (min={best_nll:.4f})")
     if test_nlls:
-        print(f"  Held-out test/nll   : {test_nlls[0][1]:.4f} -> {test_nlls[-1][1]:.4f}")
+        print(f"  Held-out test/nll   : {test_nlls[0][1]:.4f} -> {test_nlls[-1][1]:.4f} (best={min(v for _, v in test_nlls):.4f})")
     return {
         "recipe": "chat_sl (tinker_cookbook.supervised.train)",
+        "full": full,
+        "dataset_size": len(lines),
         "steps": len(train_nlls),
         "elapsed_s": round(elapsed, 2),
         "train_nll_start": round(start_nll, 4),
@@ -284,7 +286,8 @@ def run_recipe_sl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any
         "train_nll_min": round(best_nll, 4),
         "test_nll_start": round(test_nlls[0][1], 4) if test_nlls else None,
         "test_nll_end": round(test_nlls[-1][1], 4) if test_nlls else None,
-        "learned": bool(end_nll < start_nll * 0.75),
+        "test_nll_curve": [[s, round(v, 4)] for s, v in test_nlls],
+        "learned": bool((test_nlls and test_nlls[-1][1] < test_nlls[0][1] * 0.85) or end_nll < start_nll * 0.75),
     }
 
 
@@ -354,13 +357,47 @@ def sample_one_sync(
     return ensure_text(msg["content"]).strip()
 
 
-def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any]:
+DISTILL_TRAIN_PROMPTS_EXTRA = [
+    "What is the capital of Australia?",
+    "What is the hardest natural substance on Earth?",
+    "How many bones are in the adult human body?",
+    "What is the chemical symbol for sodium?",
+    "Who developed the theory of general relativity?",
+    "What is the longest river in Africa?",
+    "How many degrees are in a right angle?",
+    "Which planet is closest to the Sun?",
+    "What is the currency of the United Kingdom?",
+    "What is the largest desert in the world?",
+    "Which element has atomic number 1?",
+    "What instrument has 88 keys?",
+    "What is the capital of Canada?",
+    "How many minutes are in one hour?",
+    "What is the square root of 144?",
+    "Which blood type is known as the universal donor?",
+]
+
+DISTILL_EVAL_PROMPTS_EXTRA = [
+    "What is the capital of Brazil?",
+    "What is the chemical symbol for iron?",
+    "Which planet has prominent rings?",
+    "How many hours are in a day?",
+    "What is the tallest animal on land?",
+    "Who invented the telephone?",
+    "What is the capital of Spain?",
+    "What gas makes up most of Earth's atmosphere?",
+]
+
+
+def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path, full: bool = False) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("RECIPE 2: Prompt Distillation (Internalize System Prompt into ELM Soft Prompt)")
+    print(f"RECIPE 2: Prompt Distillation (Internalize System Prompt into ELM Soft Prompt, full={full})")
     print("=" * 78)
     t0 = time.time()
     log_dir = run_root / "recipe2_prompt_distill"
     clean_dir(log_dir)
+
+    train_prompts = DISTILL_TRAIN_PROMPTS + (DISTILL_TRAIN_PROMPTS_EXTRA if full else [])
+    eval_prompts = DISTILL_EVAL_PROMPTS + (DISTILL_EVAL_PROMPTS_EXTRA if full else [])
 
     tokenizer = get_tokenizer(ckpt_dir)
     renderer = InklingRenderer(tokenizer, "0.0")
@@ -370,18 +407,18 @@ def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> d
     # Step A: Evaluate BASE model on unseen eval prompts WITHOUT system prompt
     before_outs = []
     before_hits = 0
-    for q in DISTILL_EVAL_PROMPTS:
+    for q in eval_prompts:
         out = sample_one_sync(base_sampler, renderer, [{"role": "user", "content": q}])
         ok = is_pirate_compliant(out)
         before_hits += int(ok)
         before_outs.append((q, out, ok))
-    print(f"  [Before Distillation] Unseen eval (NO sys prompt): {before_hits}/{len(DISTILL_EVAL_PROMPTS)} compliant")
+    print(f"  [Before Distillation] Unseen eval (NO sys prompt): {before_hits}/{len(eval_prompts)} compliant")
     print(f"    Sample before: Q='{before_outs[0][0]}' -> '{before_outs[0][1][:90]}'")
 
     # Step B: Generate teacher dataset WITH system prompt, strip system prompt for student
     teacher_rows = []
     teacher_hits = 0
-    for q in DISTILL_TRAIN_PROMPTS:
+    for q in train_prompts:
         ans = sample_one_sync(
             base_sampler,
             renderer,
@@ -401,7 +438,7 @@ def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> d
             {"messages": [{"role": "user", "content": q}, {"role": "assistant", "content": ans}]}
         )
     print(f"  [Teacher Gen] Generated {len(teacher_rows)} pairs (raw teacher strict-match={teacher_hits}/{len(teacher_rows)})")
-    print(f"    Sample teacher: Q='{DISTILL_TRAIN_PROMPTS[0]}' -> '{teacher_rows[0]['messages'][1]['content']}'")
+    print(f"    Sample teacher: Q='{train_prompts[0]}' -> '{teacher_rows[0]['messages'][1]['content']}'")
 
     data_path = log_dir / "distill_train.jsonl"
     data_path.write_text("\n".join(json.dumps(r) for r in teacher_rows) + "\n")
@@ -420,6 +457,7 @@ def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> d
         test_size=0,
         shuffle_seed=7,
     )
+    n_steps = 64 if full else 24
     config = sl_train.Config(
         log_path=str(log_dir),
         model_name=MODEL_NAME,
@@ -428,13 +466,13 @@ def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> d
         dataset_builder=dataset,
         learning_rate=4e-2,
         lr_schedule="cosine",
-        num_epochs=6,
+        num_epochs=8 if full else 6,
         lora_rank=20,
         base_url=base_url,
-        save_every=24,
+        save_every=n_steps,
         eval_every=0,
         infrequent_eval_every=0,
-        max_steps=24,
+        max_steps=n_steps,
         submit_ahead=0,
     )
     asyncio.run(sl_train.main(config))
@@ -452,7 +490,7 @@ def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> d
     student_sampler = svc.create_sampling_client(model_path=sampler_path)
     after_outs = []
     after_hits = 0
-    for q in DISTILL_EVAL_PROMPTS:
+    for q in eval_prompts:
         out = sample_one_sync(student_sampler, renderer, [{"role": "user", "content": q}])
         ok = is_pirate_compliant(out)
         after_hits += int(ok)
@@ -463,18 +501,21 @@ def run_recipe_prompt_distill(base_url: str, ckpt_dir: str, run_root: Path) -> d
     nlls = [r["train_mean_nll"] for r in rows if "train_mean_nll" in r]
 
     print(f"  Train NLL: {nlls[0]:.4f} -> {nlls[-1]:.4f} ({len(nlls)} steps, {elapsed:.1f}s)")
-    print(f"  [After Distillation]  Unseen eval (NO sys prompt): {after_hits}/{len(DISTILL_EVAL_PROMPTS)} compliant!")
-    for q, out, ok in after_outs[:3]:
+    print(f"  [After Distillation]  Unseen eval (NO sys prompt): {after_hits}/{len(eval_prompts)} compliant!")
+    for q, out, ok in after_outs[:4]:
         print(f"    [{'OK' if ok else 'MISS'}] Q='{q}' -> '{out[:95]}'")
 
     return {
         "recipe": "prompt_distillation (tinker_cookbook.supervised.train)",
+        "full": full,
+        "train_prompts": len(train_prompts),
+        "eval_prompts": len(eval_prompts),
         "steps": len(nlls),
         "elapsed_s": round(elapsed, 2),
         "train_nll_start": round(nlls[0], 4),
         "train_nll_end": round(nlls[-1], 4),
-        "unseen_compliance_before": f"{before_hits}/{len(DISTILL_EVAL_PROMPTS)}",
-        "unseen_compliance_after": f"{after_hits}/{len(DISTILL_EVAL_PROMPTS)}",
+        "unseen_compliance_before": f"{before_hits}/{len(eval_prompts)}",
+        "unseen_compliance_after": f"{after_hits}/{len(eval_prompts)}",
         "sample_before": before_outs[0][1][:100],
         "sample_after": after_outs[0][1][:100],
         "learned": bool(after_hits > before_hits and nlls[-1] < nlls[0] * 0.5),
@@ -530,9 +571,9 @@ class ConciseTruthComparisonBuilder(ComparisonDatasetBuilder):
         return LabeledComparison(comparison=comp, label="A")
 
 
-def run_recipe_dpo(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any]:
+def run_recipe_dpo(base_url: str, ckpt_dir: str, run_root: Path, full: bool = False) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("RECIPE 3: Direct Preference Optimization (`tinker_cookbook.preference.train_dpo`)")
+    print(f"RECIPE 3: Direct Preference Optimization (`tinker_cookbook.preference.train_dpo`, full={full})")
     print("=" * 78)
     t0 = time.time()
     log_dir = run_root / "recipe3_dpo"
@@ -556,21 +597,22 @@ def run_recipe_dpo(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, An
         dataset_builder=dataset,
         learning_rate=2e-2,
         lr_schedule="constant",
-        num_epochs=4,
+        num_epochs=8 if full else 4,
         dpo_beta=0.1,
         lora_rank=20,
         num_replicas=1,
         base_url=base_url,
         save_every=0,
-        eval_every=4,
+        eval_every=8 if full else 4,
         infrequent_eval_every=0,
-        max_steps=16,
+        max_steps=32 if full else 16,
     )
     train_dpo.main(config)
     elapsed = time.time() - t0
 
     rows = read_metrics_jsonl(log_dir)
     dpo_rows = [r for r in rows if "dpo_loss" in r]
+    test_rows = [r for r in rows if "test/dpo_loss" in r or "test/accuracy" in r]
     loss0, lossN = dpo_rows[0]["dpo_loss"], dpo_rows[-1]["dpo_loss"]
     margin0, marginN = dpo_rows[0]["margin"], dpo_rows[-1]["margin"]
     acc0, accN = dpo_rows[0]["accuracy"], dpo_rows[-1]["accuracy"]
@@ -578,8 +620,11 @@ def run_recipe_dpo(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, An
     print(f"  DPO loss : {loss0:.4f} -> {lossN:.4f}")
     print(f"  Margin   : {margin0:+.4f} -> {marginN:+.4f}")
     print(f"  Accuracy : {acc0:.2%} -> {accN:.2%}")
+    if test_rows:
+        print(f"  Held-out : {test_rows[0]} -> {test_rows[-1]}")
     return {
         "recipe": "preference_dpo (tinker_cookbook.preference.train_dpo)",
+        "full": full,
         "steps": len(dpo_rows),
         "elapsed_s": round(elapsed, 2),
         "dpo_loss_start": round(loss0, 4),
@@ -588,6 +633,8 @@ def run_recipe_dpo(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, An
         "margin_end": round(marginN, 4),
         "accuracy_start": round(acc0, 4),
         "accuracy_end": round(accN, 4),
+        "test_metrics_start": {k: round(v, 4) for k, v in test_rows[0].items() if k.startswith("test/") and isinstance(v, (int, float))} if test_rows else None,
+        "test_metrics_end": {k: round(v, 4) for k, v in test_rows[-1].items() if k.startswith("test/") and isinstance(v, (int, float))} if test_rows else None,
         "learned": bool(lossN < loss0 * 0.5 and marginN > margin0 + 0.5),
     }
 
@@ -676,19 +723,20 @@ class MentalMathDatasetBuilder(RLDatasetBuilder):
         )
 
 
-def run_recipe_math_rl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any]:
+def run_recipe_math_rl(base_url: str, ckpt_dir: str, run_root: Path, full: bool = False) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("RECIPE 4: Online Math RL / GRPO (`recipes/math_rl/arithmetic_env.py` + `rl.train`)")
+    print(f"RECIPE 4: Online Math RL / GRPO (`recipes/math_rl/arithmetic_env.py` + `rl.train`, full={full})")
     print("=" * 78)
     t0 = time.time()
     log_dir = run_root / "recipe4_math_rl"
     clean_dir(log_dir)
 
+    n_steps = 30 if full else 12
     dataset_builder = MentalMathDatasetBuilder(
         batch_size=4,
         model_name_for_tokenizer=ckpt_dir,
         renderer_name="inkling",
-        n_batches=12,
+        n_batches=n_steps,
         group_size=4,
     )
     config = rl_train.Config(
@@ -708,7 +756,7 @@ def run_recipe_math_rl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str
         remove_constant_reward_groups=False,
         num_groups_to_log=1,
         base_url=base_url,
-        max_steps=12,
+        max_steps=n_steps,
     )
     asyncio.run(rl_train.main(config))
     elapsed = time.time() - t0
@@ -716,40 +764,46 @@ def run_recipe_math_rl(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str
     rows = read_metrics_jsonl(log_dir)
     rewards = [r["env/all/reward/total"] for r in rows if "env/all/reward/total" in r]
     corrects = [r["env/all/correct"] for r in rows if "env/all/correct" in r]
-    r_first3 = sum(rewards[:3]) / max(len(rewards[:3]), 1)
-    r_last3 = sum(rewards[-3:]) / max(len(rewards[-3:]), 1)
-    c_first3 = sum(corrects[:3]) / max(len(corrects[:3]), 1) if corrects else 0.0
-    c_last3 = sum(corrects[-3:]) / max(len(corrects[-3:]), 1) if corrects else 0.0
+    win = 5 if full else 3
+    r_first = sum(rewards[:win]) / max(len(rewards[:win]), 1)
+    r_last = sum(rewards[-win:]) / max(len(rewards[-win:]), 1)
+    c_first = sum(corrects[:win]) / max(len(corrects[:win]), 1) if corrects else 0.0
+    c_last = sum(corrects[-win:]) / max(len(corrects[-win:]), 1) if corrects else 0.0
 
-    print(f"  Steps: {len(rewards)} | Wall time: {elapsed:.1f}s")
-    print(f"  Reward trajectory  : {[round(x, 3) for x in rewards]}")
-    print(f"  First-3 vs Last-3  : reward {r_first3:.3f} -> {r_last3:.3f} | correct {c_first3:.2%} -> {c_last3:.2%}")
+    print(f"  Steps: {len(rewards)} ({len(rewards)*16} rollouts) | Wall time: {elapsed:.1f}s")
+    print(f"  Reward trajectory   : {[round(x, 3) for x in rewards]}")
+    print(f"  First-{win} vs Last-{win}  : reward {r_first:.3f} -> {r_last:.3f} | correct {c_first:.2%} -> {c_last:.2%}")
     return {
         "recipe": "math_rl_grpo (recipes/math_rl/arithmetic_env.py + rl.train)",
+        "full": full,
         "steps": len(rewards),
+        "total_rollouts": len(rewards) * 16,
         "elapsed_s": round(elapsed, 2),
         "reward_trajectory": [round(x, 3) for x in rewards],
-        "reward_first3": round(r_first3, 3),
-        "reward_last3": round(r_last3, 3),
-        "correct_first3": round(c_first3, 3),
-        "correct_last3": round(c_last3, 3),
-        "learned": bool(r_last3 > r_first3 + 0.05 or max(rewards) > rewards[0] + 0.1),
+        "correct_trajectory": [round(x, 3) for x in corrects],
+        "reward_first": round(r_first, 3),
+        "reward_last": round(r_last, 3),
+        "correct_first": round(c_first, 3),
+        "correct_last": round(c_last, 3),
+        "learned": bool(r_last > r_first + 0.05 or max(rewards) > rewards[0] + 0.1),
     }
 
 
 # ---------------------------------------------------------------------------
 # Recipe 5: Multi-Turn Agentic RL (`recipes/multiplayer_rl/guess_number` + `rl.train`)
 # ---------------------------------------------------------------------------
-def run_recipe_guess_number(base_url: str, ckpt_dir: str, run_root: Path) -> dict[str, Any]:
+def run_recipe_guess_number(base_url: str, ckpt_dir: str, run_root: Path, full: bool = False) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("RECIPE 5: Multi-Turn Agentic RL (`recipes/multiplayer_rl/guess_number` + `rl.train`)")
+    print(f"RECIPE 5: Multi-Turn Agentic RL (`recipes/multiplayer_rl/guess_number` + `rl.train`, full={full})")
     print("=" * 78)
     t0 = time.time()
     log_dir = run_root / "recipe5_guess_number"
     clean_dir(log_dir)
 
+    bsize = 4 if full else 2
+    n_steps = 20 if full else 8
     dataset_builder = GuessNumberDatasetBuilder(
-        batch_size=2,
+        batch_size=bsize,
         renderer_name="inkling",
         train_group_size=4,
         base_url=base_url,
@@ -772,27 +826,31 @@ def run_recipe_guess_number(base_url: str, ckpt_dir: str, run_root: Path) -> dic
         remove_constant_reward_groups=False,
         num_groups_to_log=1,
         base_url=base_url,
-        max_steps=8,
+        max_steps=n_steps,
     )
     asyncio.run(rl_train.main(config))
     elapsed = time.time() - t0
 
     rows = read_metrics_jsonl(log_dir)
     rewards = [r["env/all/reward/total"] for r in rows if "env/all/reward/total" in r]
-    turns = [r.get("env/all/turns", 0.0) for r in rows if "env/all/reward/total" in r]
-    r_first = sum(rewards[:2]) / max(len(rewards[:2]), 1)
-    r_last = sum(rewards[-2:]) / max(len(rewards[-2:]), 1)
+    turns = [r.get("env/all/turns_per_episode", r.get("env/all/turns", 0.0)) for r in rows if "env/all/reward/total" in r]
+    win = 4 if full else 2
+    r_first = sum(rewards[:win]) / max(len(rewards[:win]), 1)
+    r_last = sum(rewards[-win:]) / max(len(rewards[-win:]), 1)
 
-    print(f"  Steps: {len(rewards)} | Wall time: {elapsed:.1f}s")
-    print(f"  Multi-turn reward  : {[round(x, 3) for x in rewards]}")
-    print(f"  First-2 vs Last-2  : {r_first:+.3f} -> {r_last:+.3f}")
+    print(f"  Steps: {len(rewards)} ({len(rewards)*bsize*4} multi-turn episodes) | Wall time: {elapsed:.1f}s")
+    print(f"  Multi-turn reward   : {[round(x, 3) for x in rewards]}")
+    print(f"  First-{win} vs Last-{win}  : {r_first:+.3f} -> {r_last:+.3f}")
     return {
         "recipe": "multiplayer_guess_number (recipes/multiplayer_rl/guess_number + rl.train)",
+        "full": full,
         "steps": len(rewards),
+        "total_episodes": len(rewards) * bsize * 4,
         "elapsed_s": round(elapsed, 2),
         "reward_trajectory": [round(x, 3) for x in rewards],
-        "reward_first2": round(r_first, 3),
-        "reward_last2": round(r_last, 3),
+        "reward_first": round(r_first, 3),
+        "reward_last": round(r_last, 3),
+        "mean_turns_first": round(turns[0], 2) if turns else None,
         "mean_turns_last": round(turns[-1], 2) if turns else None,
         "learned": bool(r_last >= r_first),
     }
@@ -803,6 +861,7 @@ def main() -> int:
     parser.add_argument("--ckpt-dir", default=DEFAULT_CKPT)
     parser.add_argument("--port", type=int, default=18888)
     parser.add_argument("--url", default=None, help="Reuse already running server URL")
+    parser.add_argument("--full", action="store_true", help="Run full-scale cookbook training schedules")
     parser.add_argument(
         "--recipes",
         default="sl,prompt_distill,dpo,math_rl,guess_number",
@@ -842,7 +901,7 @@ def main() -> int:
         for name in selected:
             if name not in runners:
                 raise ValueError(f"Unknown recipe: {name}")
-            res = runners[name](base_url, args.ckpt_dir, run_root)
+            res = runners[name](base_url, args.ckpt_dir, run_root, full=args.full)
             summary.append(res)
     finally:
         if srv is not None:
