@@ -1581,7 +1581,10 @@ fn runChunkedFaRaceGuard(
     var race_ok = true;
     var ok = true;
 
-    for ([_]u32{ 0, 256 }) |sw| {
+    const Mode = struct { sw: u32, pin: u32 };
+    for ([_]Mode{ .{ .sw = 0, .pin = 0 }, .{ .sw = 256, .pin = 0 }, .{ .sw = 256, .pin = 37 } }) |m| {
+        const sw = m.sw;
+        const pin = m.pin;
         const cfg = kernels_attn.FlashAttnConfig{
             .T = T,
             .H_q = H_Q,
@@ -1590,7 +1593,7 @@ fn runChunkedFaRaceGuard(
             .rel_extent = REL_EXTENT,
             .d_rel = D_REL,
             .sliding_window = sw,
-            .pinned_prefix_len = 0,
+            .pinned_prefix_len = pin,
         };
         try attn_k.flashAttnFwd(.{
             .q = d_q, .k = d_k, .v = d_v, .rel_states = d_rs, .rel_proj = d_rp, .sink = d_sink, .o = d_o_full, .lse = d_lse_full,
@@ -1650,13 +1653,13 @@ fn runChunkedFaRaceGuard(
             const t_kv: u32 = q_off + CHUNK;
 
             if (sw > 0) {
-                try attn_k.flashAttnFwdSwaKvChunk(q_ptr, d_k, d_v, rs_ptr, d_rp, d_sink_chk, o_ptr, d_lse_chk, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, sw, scale, false, stream);
+                try attn_k.flashAttnFwdSwaKvChunk(q_ptr, d_k, d_v, rs_ptr, d_rp, d_sink_chk, o_ptr, d_lse_chk, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, sw, pin, scale, false, stream);
             } else {
                 try attn_k.flashAttnFwdGlobalKvChunk(q_ptr, d_k, d_v, rs_ptr, d_rp, d_sink_chk, o_ptr, d_lse_chk, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, scale, false, stream);
             }
             try attn_k.flashAttnBwdPreprocess(o_ptr, do_ptr, d_lse_chk, d_sink_chk, d_dbuf_chk, null, CHUNK, H_Q, D, stream);
-            try attn_k.flashAttnBwdDqKvChunk(q_ptr, d_k, d_v, do_ptr, d_lse_chk, d_dbuf_chk, rs_ptr, d_rp, dq_ptr, drs_ptr, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, sw, scale, stream);
-            try attn_k.flashAttnBwdDkvChunkF32(q_ptr, d_k, d_v, do_ptr, d_lse_chk, d_dbuf_chk, rs_ptr, d_rp, d_dk_chk, d_dv_chk, CHUNK, q_off, t_kv, 0, H_Q, H_KV, REL_EXTENT, sw, scale, ci > 0, stream);
+            try attn_k.flashAttnBwdDqKvChunk(q_ptr, d_k, d_v, do_ptr, d_lse_chk, d_dbuf_chk, rs_ptr, d_rp, dq_ptr, drs_ptr, CHUNK, t_kv, q_off, H_Q, H_KV, REL_EXTENT, sw, pin, scale, stream);
+            try attn_k.flashAttnBwdDkvChunkF32(q_ptr, d_k, d_v, do_ptr, d_lse_chk, d_dbuf_chk, rs_ptr, d_rp, d_dk_chk, d_dv_chk, CHUNK, q_off, t_kv, 0, H_Q, H_KV, REL_EXTENT, sw, pin, scale, ci > 0, stream);
         }
         try hip.streamSynchronize(stream);
         try downloadSlice(hip, u16, got_o_c, d_o_chk);

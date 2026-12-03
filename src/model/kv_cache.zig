@@ -93,10 +93,23 @@ pub const HybridKvCache = struct {
         active_passes: ?u32,
         share_override: ?bool,
     ) !HybridKvCache {
+        return initWithPinned(allocator, hip_ctx, cfg, max_seq_len, active_passes, share_override, 0);
+    }
+
+    pub fn initWithPinned(
+        allocator: std.mem.Allocator,
+        hip_ctx: *const rocm.Hip,
+        cfg: config.ModelConfig,
+        max_seq_len: u32,
+        active_passes: ?u32,
+        share_override: ?bool,
+        pinned_prefix_len: u32,
+    ) !HybridKvCache {
         const passes = cfg.loop_config.clampPasses(active_passes);
         const share = share_override orelse cfg.loop_config.loop_share_cache;
         const n_visits = cfg.numLayerVisits(passes);
         const n_kv_slots = cfg.kvCacheLayerCount(passes, share);
+        const swa_cap_target: u32 = cfg.sliding_window_size +| pinned_prefix_len;
 
         const kv_slots = try allocator.alloc(KvSlot, n_kv_slots);
         @memset(kv_slots, .{
@@ -120,6 +133,7 @@ pub const HybridKvCache = struct {
             .max_seq_len = max_seq_len,
             .active_passes = passes,
             .loop_share_cache = share,
+            .pinned_prefix_len = pinned_prefix_len,
             .kv_slots = kv_slots,
             .conv_slots = conv_slots,
         };
@@ -135,7 +149,7 @@ pub const HybridKvCache = struct {
         while (si0 < n_kv_slots) : (si0 += 1) {
             const phys_layer = physicalLayerForVisit(cfg, si0);
             const is_loc = cfg.isLocalLayer(phys_layer);
-            const cap0 = if (is_loc) @min(max_seq_len, cfg.sliding_window_size) else max_seq_len;
+            const cap0 = if (is_loc) @min(max_seq_len, swa_cap_target) else max_seq_len;
             const side = @as(usize, cap0) * @as(usize, cfg.numKvHeads(phys_layer)) * @as(usize, cfg.headDim(phys_layer)) * @sizeOf(u16);
             if (!is_loc) {
                 total_global_kv_bytes += 2 * side;
@@ -196,11 +210,14 @@ pub const HybridKvCache = struct {
         }
 
         // Map each KV slot back to its physical layer so capacity (global vs SWA) is exact.
+        // Local SWA slots allocate `min(max_seq_len, sliding_window_size + pinned_prefix_len)` so
+        // pinned soft-prompt rows `[0..pinned_prefix_len)` preserve the full `sliding_window_size`
+        // ring buffer without shrinking the local attention window.
         var slot_idx: u32 = 0;
         while (slot_idx < n_kv_slots) : (slot_idx += 1) {
             const phys_layer = physicalLayerForVisit(cfg, slot_idx);
             const is_local = cfg.isLocalLayer(phys_layer);
-            const cap = if (is_local) @min(max_seq_len, cfg.sliding_window_size) else max_seq_len;
+            const cap = if (is_local) @min(max_seq_len, swa_cap_target) else max_seq_len;
             const n_kv = cfg.numKvHeads(phys_layer);
             const hd = cfg.headDim(phys_layer);
             const bytes = @as(usize, cap) * @as(usize, n_kv) * @as(usize, hd) * @sizeOf(u16);

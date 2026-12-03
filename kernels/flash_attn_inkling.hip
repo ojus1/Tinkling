@@ -5017,6 +5017,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_kv_chunk_impl(
     u32 H_kv,
     u32 rel_extent,
     u32 sliding_window,
+    u32 pinned_prefix_len,
     float scale,
     u32 sink_is_th
 ) {
@@ -5087,6 +5088,8 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_kv_chunk_impl(
     u32 d0 = col_grp * 8u;
 
     u32 phase2_start = 0u;
+    u32 swa_pin_tile_end = 0u;
+    u32 swa_win_tile_start = 0u;
     if (!IS_SWA) {
         u32 norel_limit = has_rel
             ? ((q_pos_start + 1u > rel_extent) ? (q_pos_start + 1u - rel_extent) : 0u)
@@ -5176,7 +5179,14 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_kv_chunk_impl(
         }
     } else {
         u32 win_min = (q_pos_start >= sliding_window - 1u) ? (q_pos_start - (sliding_window - 1u)) : 0u;
-        phase2_start = (win_min / FA_FWD_BC) * FA_FWD_BC;
+        swa_win_tile_start = (win_min / FA_FWD_BC) * FA_FWD_BC;
+        if (pinned_prefix_len > 0u) {
+            u32 pin_eff = (pinned_prefix_len < q_pos_end) ? pinned_prefix_len : q_pos_end;
+            swa_pin_tile_end = ((pin_eff + FA_FWD_BC - 1u) / FA_FWD_BC) * FA_FWD_BC;
+            phase2_start = 0u;
+        } else {
+            phase2_start = swa_win_tile_start;
+        }
     }
 
     // Keep thread's raw BF16 rel_states[i_local, 0..15] in 8 VGPRs
@@ -5188,8 +5198,8 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_kv_chunk_impl(
         rs1 = *reinterpret_cast<const u32x4*>(rsp + 8u);
     }
 
-    // Phase 2: Rel-active + causal/SWA boundary tiles [phase2_start, q_pos_end)
-    for (u32 k_start = phase2_start; k_start < q_pos_end; k_start += FA_FWD_BC) {
+    // Phase 2: Rel-active + causal/SWA (with optional pinned prefix) boundary tiles
+    for (u32 k_start = phase2_start; k_start < q_pos_end; ) {
         u32 k_end = (k_start + FA_FWD_BC < T_kv) ? (k_start + FA_FWD_BC) : T_kv;
         u32 tile_k_len = k_end - k_start;
         bool tile_has_rel = has_rel && (q_pos_start < k_end + rel_extent - 1u);
@@ -5261,7 +5271,7 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_kv_chunk_impl(
                     u32 j = k_start + kj;
                     bool att = q_valid && (kj < tile_k_len) && (j <= i_pos);
                     if (IS_SWA && att) {
-                        att = ((i_pos - j) < sliding_window);
+                        att = (j < pinned_prefix_len) || ((i_pos - j) < sliding_window);
                     }
                     if (att) {
                         float v = s_sub[ks][r] * scale_log2;
@@ -5323,6 +5333,10 @@ __device__ __forceinline__ void flash_attn_inkling_fwd_kv_chunk_impl(
             }
         }
         __syncthreads();
+        k_start += FA_FWD_BC;
+        if (IS_SWA && pinned_prefix_len > 0u && k_start >= swa_pin_tile_end && k_start < swa_win_tile_start) {
+            k_start = swa_win_tile_start;
+        }
     }
 
     {
@@ -5351,7 +5365,7 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_fwd_global_
 ) {
     flash_attn_inkling_fwd_kv_chunk_impl<false>(
         Q, K, V, rel_states, rel_proj, sink, O, LSE,
-        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, 0u, scale, sink_is_th
+        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, 0u, 0u, scale, sink_is_th
     );
 }
 
@@ -5364,11 +5378,11 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_fwd_swa_kv_
     const float* __restrict__ sink,
     u16* __restrict__ O,
     float* __restrict__ LSE,
-    u32 T_q, u32 T_kv, u32 q_offset, u32 H_q, u32 H_kv, u32 rel_extent, u32 sliding_window, float scale, u32 sink_is_th
+    u32 T_q, u32 T_kv, u32 q_offset, u32 H_q, u32 H_kv, u32 rel_extent, u32 sliding_window, u32 pinned_prefix_len, float scale, u32 sink_is_th
 ) {
     flash_attn_inkling_fwd_kv_chunk_impl<true>(
         Q, K, V, rel_states, rel_proj, sink, O, LSE,
-        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, sliding_window, scale, sink_is_th
+        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, sliding_window, pinned_prefix_len, scale, sink_is_th
     );
 }
 
@@ -5418,6 +5432,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_kv_chunk_impl(
     u32 H_kv,
     u32 rel_extent,
     u32 sliding_window,
+    u32 pinned_prefix_len,
     float scale
 ) {
     u32 h_q = blockIdx.x;
@@ -5489,6 +5504,8 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_kv_chunk_impl(
     u32 d0 = col_grp * 8u;
 
     u32 phase2_start = 0u;
+    u32 swa_pin_tile_end = 0u;
+    u32 swa_win_tile_start = 0u;
     if (!IS_SWA) {
         u32 norel_limit = has_rel
             ? ((q_pos_start + 1u > rel_extent) ? (q_pos_start + 1u - rel_extent) : 0u)
@@ -5566,7 +5583,14 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_kv_chunk_impl(
         }
     } else {
         u32 win_min = (q_pos_start >= sliding_window - 1u) ? (q_pos_start - (sliding_window - 1u)) : 0u;
-        phase2_start = (win_min / FA_BWD_TILE_K) * FA_BWD_TILE_K;
+        swa_win_tile_start = (win_min / FA_BWD_TILE_K) * FA_BWD_TILE_K;
+        if (pinned_prefix_len > 0u) {
+            u32 pin_eff = (pinned_prefix_len < q_pos_end) ? pinned_prefix_len : q_pos_end;
+            swa_pin_tile_end = ((pin_eff + FA_BWD_TILE_K - 1u) / FA_BWD_TILE_K) * FA_BWD_TILE_K;
+            phase2_start = 0u;
+        } else {
+            phase2_start = swa_win_tile_start;
+        }
     }
 
     u32x4 rs0 = {0u, 0u, 0u, 0u};
@@ -5580,7 +5604,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_kv_chunk_impl(
     f32x8 drs_frag = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const bool accum_drs = (d_rel_states != nullptr && has_rel);
 
-    for (u32 k_start = phase2_start; k_start < q_pos_end; k_start += FA_BWD_TILE_K) {
+    for (u32 k_start = phase2_start; k_start < q_pos_end; ) {
         u32 k_end = (k_start + FA_BWD_TILE_K < T_kv) ? (k_start + FA_BWD_TILE_K) : T_kv;
         u32 tile_k_len = k_end - k_start;
         bool tile_has_rel = has_rel && (q_pos_start < k_end + rel_extent - 1u);
@@ -5642,7 +5666,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_kv_chunk_impl(
             for (u32 r = 0u; r < 8u; ++r) {
                 u32 kj = k_sub_off + half + 2u * r;
                 u32 j = k_start + kj;
-                bool att = q_valid && (kj < tile_k_len) && (j <= i_pos) && (!IS_SWA || (i_pos - j) < sliding_window);
+                bool att = q_valid && (kj < tile_k_len) && (j <= i_pos) && (!IS_SWA || (j < pinned_prefix_len) || ((i_pos - j) < sliding_window));
                 float ds_ij = 0.0f;
                 u32 dd_self = 0xFFFFFFFFu;
                 u32x4 rp0 = {0u, 0u, 0u, 0u};
@@ -5705,6 +5729,10 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dq_kv_chunk_impl(
             dq_frag[dt] = wmma_bf16(load_bf16x16_lds(&sK_T[d_row][16]), ds1_bf16, dq_frag[dt]);
         }
         __syncthreads();
+        k_start += FA_BWD_TILE_K;
+        if (IS_SWA && pinned_prefix_len > 0u && k_start >= swa_pin_tile_end && k_start < swa_win_tile_start) {
+            k_start = swa_win_tile_start;
+        }
     }
 
     u16* dq_row = dQ + ((u64)i_local * H_q + h_q) * 128u;
@@ -5727,7 +5755,7 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_bwd_dq_glob
 ) {
     flash_attn_inkling_bwd_dq_kv_chunk_impl<false>(
         Q, K, V, dO, LSE, D_buf, rel_states, rel_proj, dQ, d_rel_states,
-        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, 0u, scale
+        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, 0u, 0u, scale
     );
 }
 
@@ -5736,11 +5764,11 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_bwd_dq_swa_
     const u16* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ D_buf,
     const u16* __restrict__ rel_states, const u16* __restrict__ rel_proj,
     u16* __restrict__ dQ, u16* __restrict__ d_rel_states,
-    u32 T_q, u32 T_kv, u32 q_offset, u32 H_q, u32 H_kv, u32 rel_extent, u32 sliding_window, float scale
+    u32 T_q, u32 T_kv, u32 q_offset, u32 H_q, u32 H_kv, u32 rel_extent, u32 sliding_window, u32 pinned_prefix_len, float scale
 ) {
     flash_attn_inkling_bwd_dq_kv_chunk_impl<true>(
         Q, K, V, dO, LSE, D_buf, rel_states, rel_proj, dQ, d_rel_states,
-        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, sliding_window, scale
+        T_q, T_kv, q_offset, H_q, H_kv, rel_extent, sliding_window, pinned_prefix_len, scale
     );
 }
 
@@ -5764,6 +5792,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_chunk_f32_impl(
     u32 H_kv,
     u32 rel_extent,
     u32 sliding_window,
+    u32 pinned_prefix_len,
     float scale,
     u32 accumulate
 ) {
@@ -5778,10 +5807,12 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_chunk_f32_impl(
     u32 k_pos_start = k_offset + k_local_start;
     u32 k_pos_end = k_offset + k_local_end;
 
-    // Intersect query chunk [q_offset, q_offset + T_q) with legal query range for this key block
+    // Intersect query chunk [q_offset, q_offset + T_q) with legal query range for this key block.
+    // Any key block containing pinned prefix keys (`k_pos_start < pinned_prefix_len`) is attended
+    // by all queries `i_pos >= j_pos` up to `q_chunk_end_pos`.
     u32 q_chunk_end_pos = q_offset + T_q;
     u32 legal_q_lo = k_pos_start;
-    u32 legal_q_hi = IS_SWA ? (k_pos_end + sliding_window - 1u) : q_chunk_end_pos;
+    u32 legal_q_hi = (IS_SWA && k_pos_start >= pinned_prefix_len) ? (k_pos_end + sliding_window - 1u) : q_chunk_end_pos;
     if (legal_q_hi > q_chunk_end_pos) legal_q_hi = q_chunk_end_pos;
 
     u32 tid = threadIdx.x;
@@ -5957,7 +5988,7 @@ __device__ __forceinline__ void flash_attn_inkling_bwd_dkv_chunk_f32_impl(
                     for (u32 r = 0u; r < 8u; ++r) {
                         u32 qi = q_sub_off + half + 2u * r;
                         u32 i_pos = q_pos_start + qi;
-                        bool att = k_valid && (qi < tile_q_len) && (i_pos >= j_pos) && (!IS_SWA || (i_pos - j_pos) < sliding_window);
+                        bool att = k_valid && (qi < tile_q_len) && (i_pos >= j_pos) && (!IS_SWA || (j_pos < pinned_prefix_len) || ((i_pos - j_pos) < sliding_window));
                         if (att) {
                             f32x2 md = *reinterpret_cast<const f32x2*>(&sQ_T[qi][32]);
                             float sc = fmaf(s_sub[qs][r], scale_log2, md[0]);
@@ -6030,7 +6061,7 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_bwd_dkv_glo
 ) {
     flash_attn_inkling_bwd_dkv_chunk_f32_impl<false>(
         Q, K, V, dO, LSE, D_buf, rel_states, rel_proj, dK_f32, dV_f32,
-        T_q, q_offset, T_k, k_offset, H_q, H_kv, rel_extent, 0u, scale, accumulate
+        T_q, q_offset, T_k, k_offset, H_q, H_kv, rel_extent, 0u, 0u, scale, accumulate
     );
 }
 
@@ -6039,10 +6070,10 @@ extern "C" __global__ __launch_bounds__(256) void flash_attn_inkling_bwd_dkv_swa
     const u16* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ D_buf,
     const u16* __restrict__ rel_states, const u16* __restrict__ rel_proj,
     float* __restrict__ dK_f32, float* __restrict__ dV_f32,
-    u32 T_q, u32 q_offset, u32 T_k, u32 k_offset, u32 H_q, u32 H_kv, u32 rel_extent, u32 sliding_window, float scale, u32 accumulate
+    u32 T_q, u32 q_offset, u32 T_k, u32 k_offset, u32 H_q, u32 H_kv, u32 rel_extent, u32 sliding_window, u32 pinned_prefix_len, float scale, u32 accumulate
 ) {
     flash_attn_inkling_bwd_dkv_chunk_f32_impl<true>(
         Q, K, V, dO, LSE, D_buf, rel_states, rel_proj, dK_f32, dV_f32,
-        T_q, q_offset, T_k, k_offset, H_q, H_kv, rel_extent, sliding_window, scale, accumulate
+        T_q, q_offset, T_k, k_offset, H_q, H_kv, rel_extent, sliding_window, pinned_prefix_len, scale, accumulate
     );
 }

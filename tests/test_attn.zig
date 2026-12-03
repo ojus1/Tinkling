@@ -1597,8 +1597,16 @@ test "128K Chunked FlashAttention-2 Fwd+Bwd exact parity vs full-sequence (Globa
     const h_dv_chk = try alloc.alloc(f32, T * H_kv * D);
     defer alloc.free(h_dv_chk);
 
-    const modes = [_]u32{ 0, 384 }; // Global & SWA-384
-    for (modes) |sw| {
+    const Mode = struct { sw: u32, pin: u32 };
+    const modes = [_]Mode{
+        .{ .sw = 0, .pin = 0 },
+        .{ .sw = 384, .pin = 0 },
+        .{ .sw = 384, .pin = 37 },
+        .{ .sw = 384, .pin = 96 },
+    };
+    for (modes) |m| {
+        const sw = m.sw;
+        const pin = m.pin;
         const cfg = attn.FlashAttnConfig{
             .T = T,
             .H_q = H_q,
@@ -1607,6 +1615,7 @@ test "128K Chunked FlashAttention-2 Fwd+Bwd exact parity vs full-sequence (Globa
             .rel_extent = rel_extent,
             .d_rel = d_rel,
             .sliding_window = sw,
+            .pinned_prefix_len = pin,
             .scale = scale,
         };
         try gpu.kernels.flashAttnFwd(.{
@@ -1639,14 +1648,14 @@ test "128K Chunked FlashAttention-2 Fwd+Bwd exact parity vs full-sequence (Globa
             const drs_p = rocm.hip.ptrAdd(d_drs_chk, @as(usize, q_off) * H_q * d_rel * @sizeOf(u16)).?;
 
             if (sw > 0) {
-                try gpu.kernels.flashAttnFwdSwaKvChunk(q_p, d_k, d_v, rs_p, d_rp, d_sink_tile, o_p, d_lse_tile, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, sw, scale, false, null);
+                try gpu.kernels.flashAttnFwdSwaKvChunk(q_p, d_k, d_v, rs_p, d_rp, d_sink_tile, o_p, d_lse_tile, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, sw, pin, scale, false, null);
             } else {
                 try gpu.kernels.flashAttnFwdGlobalKvChunk(q_p, d_k, d_v, rs_p, d_rp, d_sink_tile, o_p, d_lse_tile, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, scale, false, null);
             }
             try gpu.kernels.flashAttnBwdPreprocess(o_p, do_p, d_lse_tile, d_sink_tile, d_D_tile, d_dsink_tile, CHUNK, H_q, D, null);
-            try gpu.kernels.flashAttnBwdDqKvChunk(q_p, d_k, d_v, do_p, d_lse_tile, d_D_tile, rs_p, d_rp, dq_p, drs_p, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, sw, scale, null);
+            try gpu.kernels.flashAttnBwdDqKvChunk(q_p, d_k, d_v, do_p, d_lse_tile, d_D_tile, rs_p, d_rp, dq_p, drs_p, CHUNK, q_off + CHUNK, q_off, H_q, H_kv, rel_extent, sw, pin, scale, null);
             // Accumulate dK/dV across all K chunks [0..T) from this Q chunk
-            try gpu.kernels.flashAttnBwdDkvChunkF32(q_p, d_k, d_v, do_p, d_lse_tile, d_D_tile, rs_p, d_rp, d_dk_f32, d_dv_f32, CHUNK, q_off, T, 0, H_q, H_kv, rel_extent, sw, scale, q_idx > 0, null);
+            try gpu.kernels.flashAttnBwdDkvChunkF32(q_p, d_k, d_v, do_p, d_lse_tile, d_D_tile, rs_p, d_rp, d_dk_f32, d_dv_f32, CHUNK, q_off, T, 0, H_q, H_kv, rel_extent, sw, pin, scale, q_idx > 0, null);
         }
         try gpu.hip.deviceSynchronize();
 

@@ -14,7 +14,7 @@ on a single AMD RX 7900 XTX, up to 128K context, without giving up inference spe
 ![Zig 0.17](https://img.shields.io/badge/Zig-0.17-f7a41d)
 ![ROCm](https://img.shields.io/badge/ROCm-gfx1100-ed1c24)
 ![VRAM](https://img.shields.io/badge/VRAM-under%2022%20GiB-2ea44f)
-<!-- TODO: add a license badge once LICENSE exists -->
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
 
 <!-- TODO: 20–30 s demo GIF here (assets/demo.gif): streaming chat, a training curve going down, nvtop showing VRAM. -->
 
@@ -174,8 +174,6 @@ This is a small single-seed eval across 16 tasks (`dev_8` + `test_8`), and part 
 
 </details>
 
-Scripts, data preparation, and eval harness: [experiments/roft/](experiments/roft/).
-
 ---
 
 ## What works
@@ -196,7 +194,6 @@ Scripts, data preparation, and eval harness: [experiments/roft/](experiments/rof
 - **Tested only on the RX 7900 XTX (`gfx1100`, 24 GB).** The kernels are written specifically for RDNA3 and this model's shapes.
 - **Text only.** The model also accepts images, but Tinkling skips the vision tower.
 - **Long contexts lean on the host.** Above 48K tokens the KV cache is staged in pinned system RAM. 128K training spills activations to NVMe and keeps 18 GiB of RAM free for the OS.
-- **Long-sequence training (`T > 1536`) requires `pinned_prefix_swa=false`.** The 8 global-attention visits still attend directly to the full soft prompt across all 128K tokens.
 
 ---
 
@@ -222,4 +219,8 @@ python3 tests/reproduce_cookbook_recipes.py --full               # all 5 cookboo
 
 Thanks to [Thinking Machines Lab](https://thinkingmachines.ai) for Inkling 2 Mini, the Tinker API, and `tinker-cookbook`, and to the [ROFT authors](https://arxiv.org/abs/2609.35741).
 
-<!-- TODO: ## License — add a LICENSE file. Without one, people legally can't use or fork the code. -->
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

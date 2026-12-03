@@ -1309,9 +1309,9 @@ fn runLongLayerForward(
         // 5. Causal Attention against resident `k_all[0..c0+c_len]`, `v_all[0..c0+c_len]`
         const attn_out = try engine.arena.alloc(@as(usize, c_len) * H_q * D_h * @sizeOf(u16));
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D_h)));
-        if (D_h == 128 and d_rel <= 16 and pin_len == 0) {
+        if (D_h == 128 and d_rel <= 16) {
             if (lw.is_local) {
-                try engine.attn.flashAttnFwdSwaKvChunk(q_clipped, k_all, v_all, rel_clipped, lw.rel_proj, sink_ht, attn_out, null, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, swa_win, scale, false, engine.compute_stream);
+                try engine.attn.flashAttnFwdSwaKvChunk(q_clipped, k_all, v_all, rel_clipped, lw.rel_proj, sink_ht, attn_out, null, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, swa_win, pin_len, scale, false, engine.compute_stream);
             } else {
                 try engine.attn.flashAttnFwdGlobalKvChunk(q_clipped, k_all, v_all, rel_clipped, lw.rel_proj, sink_ht, attn_out, null, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, scale, false, engine.compute_stream);
             }
@@ -1680,9 +1680,9 @@ fn runLongLayerBackward(
             try engine.attn.l2ClipFwd(rel_raw, lw.rel_l2_scale, null, null, rel_clipped, rel_clip_cfg, engine.compute_stream);
 
             // Recompute Attention + LSE using resident K_all, V_all!
-            if (D_h == 128 and d_rel <= 16 and pin_len == 0) {
+            if (D_h == 128 and d_rel <= 16) {
                 if (lw.is_local) {
-                    try engine.attn.flashAttnFwdSwaKvChunk(q_clipped, k_all, v_all, rel_clipped, lw.rel_proj, sink_ht, attn_out, lse_tile, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, swa_win, scale, false, engine.compute_stream);
+                    try engine.attn.flashAttnFwdSwaKvChunk(q_clipped, k_all, v_all, rel_clipped, lw.rel_proj, sink_ht, attn_out, lse_tile, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, swa_win, pin_len, scale, false, engine.compute_stream);
                 } else {
                     try engine.attn.flashAttnFwdGlobalKvChunk(q_clipped, k_all, v_all, rel_clipped, lw.rel_proj, sink_ht, attn_out, lse_tile, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, scale, false, engine.compute_stream);
                 }
@@ -1809,7 +1809,7 @@ fn runLongLayerBackward(
             const d_rel_clipped = try engine.arena.alloc(@as(usize, c_len) * H_q * d_rel * @sizeOf(u16));
 
             try engine.attn.flashAttnBwdPreprocess(attn_out, d_attn_out_bf16, lse_tile, sink_ht, d_buf_tile, d_sink_ht, c_len, H_q, D_h, engine.compute_stream);
-            try engine.attn.flashAttnBwdDqKvChunk(q_clipped, k_all, v_all, d_attn_out_bf16, lse_tile, d_buf_tile, rel_clipped, lw.rel_proj, dq_clipped, d_rel_clipped, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, swa_win, scale, engine.compute_stream);
+            try engine.attn.flashAttnBwdDqKvChunk(q_clipped, k_all, v_all, d_attn_out_bf16, lse_tile, d_buf_tile, rel_clipped, lw.rel_proj, dq_clipped, d_rel_clipped, c_len, c0 + c_len, c0, H_q, H_kv, rel_ext, swa_win, pin_len, scale, engine.compute_stream);
 
             // Save (Q, dO, Rel, LSE, D) into reusable `slab` for Phase 3 dK/dV
             try engine.hip_ctx.memcpyAsync(slab.ptrAt(slab.q_off, @as(usize, c0) * H_q * D_h, @sizeOf(u16)), q_clipped, @as(usize, c_len) * H_q * D_h * @sizeOf(u16), .DeviceToHost, engine.compute_stream);
@@ -1910,8 +1910,9 @@ fn runLongLayerBackward(
                 const q_len = @min(T_chunk, T_total - q_c0);
                 const q_c1 = q_c0 + q_len;
                 // Skip strictly non-overlapping query tiles!
+                // Key chunks containing pinned prefix keys (`k_c0 < pin_len`) are attended by all later queries.
                 if (q_c1 <= k_c0) continue;
-                if (swa_win > 0 and q_c0 >= k_c1 + swa_win - 1) break;
+                if (swa_win > 0 and k_c0 >= pin_len and q_c0 >= k_c1 + swa_win - 1) break;
 
                 try engine.hip_ctx.memcpyAsync(q_tile_gpu, slab.ptrAt(slab.q_off, @as(usize, q_c0) * H_q * D_h, @sizeOf(u16)), @as(usize, q_len) * H_q * D_h * @sizeOf(u16), .HostToDevice, engine.compute_stream);
                 try engine.hip_ctx.memcpyAsync(do_tile_gpu, slab.ptrAt(slab.do_off, @as(usize, q_c0) * H_q * D_h, @sizeOf(u16)), @as(usize, q_len) * H_q * D_h * @sizeOf(u16), .HostToDevice, engine.compute_stream);
@@ -1938,6 +1939,7 @@ fn runLongLayerBackward(
                     H_kv,
                     rel_ext,
                     swa_win,
+                    pin_len,
                     scale,
                     q_iter > 0,
                     engine.compute_stream,

@@ -1461,7 +1461,7 @@ pub const AttnKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_fa_fwd_global_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    /// 128K Chunked SWA FlashAttention-2 Forward (RDNA3 WMMA, arbitrary `T_q`, `T_kv`, `q_offset`, `sliding_window`).
+    /// 128K Chunked SWA FlashAttention-2 Forward (RDNA3 WMMA, arbitrary `T_q`, `T_kv`, `q_offset`, `sliding_window`, `pinned_prefix_len`).
     pub fn flashAttnFwdSwaKvChunk(
         self: *const AttnKernels,
         q: *const anyopaque,
@@ -1479,6 +1479,7 @@ pub const AttnKernels = struct {
         H_kv: u32,
         rel_extent: u32,
         sliding_window: u32,
+        pinned_prefix_len: u32,
         scale: f32,
         sink_is_th: bool,
         stream: hipStream_t,
@@ -1499,6 +1500,7 @@ pub const AttnKernels = struct {
         var a_hkv = H_kv;
         var a_re = rel_extent;
         var a_sw = sliding_window;
+        var a_pp = pinned_prefix_len;
         var a_sc = scale;
         var a_sth: u32 = if (sink_is_th) 1 else 0;
         var params = [_]?*anyopaque{
@@ -1507,7 +1509,7 @@ pub const AttnKernels = struct {
             @ptrCast(&a_o),    @ptrCast(&a_lse), @ptrCast(&a_tq),
             @ptrCast(&a_tkv),  @ptrCast(&a_qoff), @ptrCast(&a_hq),
             @ptrCast(&a_hkv),  @ptrCast(&a_re),  @ptrCast(&a_sw),
-            @ptrCast(&a_sc),   @ptrCast(&a_sth),
+            @ptrCast(&a_pp),   @ptrCast(&a_sc),  @ptrCast(&a_sth),
         };
         const gy = ceilDiv(T_q, 128);
         try self.hip_ctx.launchKernel(self.fn_fa_fwd_swa_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
@@ -1546,7 +1548,7 @@ pub const AttnKernels = struct {
         try self.hip_ctx.launchKernel(self.fn_fa_bwd_preprocess, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
-    /// 128K Tiled FlashAttention-2 Backward dQ + d_rel_states (RDNA3 WMMA, Global or SWA).
+    /// 128K Tiled FlashAttention-2 Backward dQ + d_rel_states (RDNA3 WMMA, Global or SWA with optional pinned prefix).
     pub fn flashAttnBwdDqKvChunk(
         self: *const AttnKernels,
         q: *const anyopaque,
@@ -1566,6 +1568,7 @@ pub const AttnKernels = struct {
         H_kv: u32,
         rel_extent: u32,
         sliding_window: u32,
+        pinned_prefix_len: u32,
         scale: f32,
         stream: hipStream_t,
     ) Error!void {
@@ -1587,6 +1590,7 @@ pub const AttnKernels = struct {
         var a_hkv = H_kv;
         var a_re = rel_extent;
         var a_sw = sliding_window;
+        var a_pp = pinned_prefix_len;
         var a_sc = scale;
         const gy = ceilDiv(T_q, 128);
         if (sliding_window > 0) {
@@ -1596,7 +1600,8 @@ pub const AttnKernels = struct {
                 @ptrCast(&a_rs),  @ptrCast(&a_rp),   @ptrCast(&a_dq),
                 @ptrCast(&a_drs), @ptrCast(&a_tq),   @ptrCast(&a_tkv),
                 @ptrCast(&a_qoff), @ptrCast(&a_hq),  @ptrCast(&a_hkv),
-                @ptrCast(&a_re),  @ptrCast(&a_sw),   @ptrCast(&a_sc),
+                @ptrCast(&a_re),  @ptrCast(&a_sw),   @ptrCast(&a_pp),
+                @ptrCast(&a_sc),
             };
             try self.hip_ctx.launchKernel(self.fn_fa_bwd_dq_swa_kv_chunk_d128_r16, .{ H_q, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         } else {
@@ -1612,7 +1617,7 @@ pub const AttnKernels = struct {
         }
     }
 
-    /// 128K Tiled FlashAttention-2 Backward dK/dV FP32 accumulation (RDNA3 WMMA, Global or SWA, zero atomics).
+    /// 128K Tiled FlashAttention-2 Backward dK/dV FP32 accumulation (RDNA3 WMMA, Global or SWA with optional pinned prefix, zero atomics).
     pub fn flashAttnBwdDkvChunkF32(
         self: *const AttnKernels,
         q: *const anyopaque,
@@ -1633,6 +1638,7 @@ pub const AttnKernels = struct {
         H_kv: u32,
         rel_extent: u32,
         sliding_window: u32,
+        pinned_prefix_len: u32,
         scale: f32,
         accumulate: bool,
         stream: hipStream_t,
@@ -1656,6 +1662,7 @@ pub const AttnKernels = struct {
         var a_hkv = H_kv;
         var a_re = rel_extent;
         var a_sw = sliding_window;
+        var a_pp = pinned_prefix_len;
         var a_sc = scale;
         var a_acc: u32 = if (accumulate) 1 else 0;
         const gy = ceilDiv(T_k, 128);
@@ -1667,7 +1674,7 @@ pub const AttnKernels = struct {
                 @ptrCast(&a_dv),  @ptrCast(&a_tq),   @ptrCast(&a_qoff),
                 @ptrCast(&a_tk),  @ptrCast(&a_koff), @ptrCast(&a_hq),
                 @ptrCast(&a_hkv), @ptrCast(&a_re),   @ptrCast(&a_sw),
-                @ptrCast(&a_sc),  @ptrCast(&a_acc),
+                @ptrCast(&a_pp),  @ptrCast(&a_sc),   @ptrCast(&a_acc),
             };
             try self.hip_ctx.launchKernel(self.fn_fa_bwd_dkv_swa_chunk_f32_d128_r16, .{ H_kv, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
         } else {

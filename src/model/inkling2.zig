@@ -4531,6 +4531,7 @@ pub const Inkling2Engine = struct {
                                 H_kv,
                                 rel_ext,
                                 swa_win,
+                                0,
                                 1.0 / @sqrt(@as(f32, @floatFromInt(D_h))),
                                 sink_is_th,
                                 self.compute_stream,
@@ -6890,7 +6891,7 @@ pub const Inkling2Engine = struct {
 
         const kv_cache: *HybridKvCache = if (external_kv) |ext| ext else if (max_seq <= 4096) blk: {
             const need_alloc = if (self.cached_kv) |*kvc|
-                !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq)
+                !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq and kvc.pinned_prefix_len == pin_len)
             else
                 true;
             if (need_alloc) {
@@ -6903,7 +6904,7 @@ pub const Inkling2Engine = struct {
                     self.cached_kv = null;
                 }
                 const alloc_max_seq: u32 = @max(max_seq, 512);
-                self.cached_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, alloc_max_seq, passes, share_kv);
+                self.cached_kv = try HybridKvCache.initWithPinned(self.allocator, &self.hip_ctx, self.cfg, alloc_max_seq, passes, share_kv, pin_len);
             }
             break :blk &self.cached_kv.?;
         } else blk: {
@@ -6923,7 +6924,7 @@ pub const Inkling2Engine = struct {
             } else {
                 self.prefix_cache.invalidateTier0();
             }
-            owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
+            owned_kv = try HybridKvCache.initWithPinned(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv, pin_len);
             break :blk &owned_kv.?;
         };
         kv_cache.pinned_prefix_len = pin_len;
@@ -7495,7 +7496,7 @@ pub const Inkling2Engine = struct {
 
         const kv_cache: *HybridKvCache = if (max_seq <= 1024) blk: {
             const need_alloc = if (self.cached_kv) |*kvc|
-                !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq)
+                !(kvc.active_passes == passes and kvc.loop_share_cache == share_kv and kvc.max_seq_len >= max_seq and kvc.pinned_prefix_len == pin_len)
             else
                 true;
             if (need_alloc) {
@@ -7506,7 +7507,7 @@ pub const Inkling2Engine = struct {
                     self.cached_kv = null;
                 }
                 const alloc_max_seq: u32 = @max(max_seq, 512);
-                self.cached_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, alloc_max_seq, passes, share_kv);
+                self.cached_kv = try HybridKvCache.initWithPinned(self.allocator, &self.hip_ctx, self.cfg, alloc_max_seq, passes, share_kv, pin_len);
             }
             break :blk &self.cached_kv.?;
         } else blk: {
@@ -7526,7 +7527,7 @@ pub const Inkling2Engine = struct {
             } else {
                 self.prefix_cache.invalidateTier0();
             }
-            owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
+            owned_kv = try HybridKvCache.initWithPinned(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv, pin_len);
             break :blk &owned_kv.?;
         };
         kv_cache.pinned_prefix_len = pin_len;

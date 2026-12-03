@@ -870,5 +870,149 @@ test "12. Soft-Prompt 3-Tier Prefix KV Cache Parity, Isolation & Step Invalidati
     });
 }
 
+test "13. Pinned-Prefix SWA Long-Seq Training Parity & Expanded SWA KV Capacity" {
+    const alloc = std.testing.allocator;
+    var cfg = model.ModelConfig.syntheticMicro();
+    cfg.loop_config.is_varloop = true;
+    cfg.head_dim = 128;
+    cfg.swa_head_dim = 128;
+    cfg.num_attention_heads = 6;
+    cfg.num_key_value_heads = 2;
+    cfg.swa_num_attention_heads = 6;
+    cfg.swa_num_key_value_heads = 2;
+    cfg.d_rel = 16;
+    cfg.rel_extent = 128;
+    cfg.sliding_window_size = 256;
+
+    const eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    // 13a. Expanded SWA KV capacity: `slot.capacity = min(max_seq_len, sliding_window + pin)`
+    //      preserves the full 256-token local ring alongside K=37 pinned soft-prompt rows!
+    {
+        var kvc_pin = try model.HybridKvCache.initWithPinned(alloc, &eng.hip_ctx, cfg, 512, 3, false, 37);
+        defer kvc_pin.deinit();
+        try std.testing.expectEqual(@as(u32, 37), kvc_pin.pinned_prefix_len);
+        var saw_local = false;
+        var saw_global = false;
+        for (kvc_pin.kv_slots) |slot| {
+            if (slot.is_local) {
+                saw_local = true;
+                try std.testing.expectEqual(@as(u32, 256 + 37), slot.capacity);
+            } else {
+                saw_global = true;
+                try std.testing.expectEqual(@as(u32, 512), slot.capacity);
+            }
+        }
+        try std.testing.expect(saw_local and saw_global);
+    }
+
+    // 13b. Long-sequence training with `pinned_prefix_swa=true` and non-tile-aligned K=37 (`T_total = 417 > 256 + 37`)
+    const K_sp: u32 = 37;
+    const T_tok: usize = 380;
+    const tokens = try alloc.alloc(u32, T_tok);
+    defer alloc.free(tokens);
+    const targets = try alloc.alloc(i32, T_tok);
+    defer alloc.free(targets);
+    for (0..T_tok) |i| {
+        tokens[i] = @intCast((i * 29 + 11) % cfg.unpadded_vocab_size);
+        targets[i] = @intCast((i * 43 + 5) % cfg.unpadded_vocab_size);
+    }
+
+    var sp_ref = try model.SoftPromptState.init(alloc, &eng.hip_ctx, "sp_pin_ref", .{
+        .num_tokens = K_sp,
+        .pinned_prefix_swa = true,
+    }, cfg.hidden_size);
+    defer sp_ref.deinit();
+    var sp_long = try sp_ref.clone("sp_pin_long", eng.compute_stream);
+    defer sp_long.deinit();
+
+    var ref = try eng.forwardBackwardEx(tokens, targets, null, .cross_entropy, null, &sp_ref, 3, false);
+    defer ref.deinit();
+    var long = try eng.forwardBackwardLongSeq(tokens, targets, null, .cross_entropy, null, &sp_long, 3, false, 256);
+    defer long.deinit();
+
+    const loss_diff = @abs(ref.loss - long.loss);
+    var max_lp_diff: f32 = 0.0;
+    for (ref.logprobs, long.logprobs) |a, b| {
+        const d = @abs(a - b);
+        if (d > max_lp_diff) max_lp_diff = d;
+    }
+
+    const g_ref = try alloc.alloc(f32, sp_ref.numElements());
+    defer alloc.free(g_ref);
+    const g_long = try alloc.alloc(f32, sp_long.numElements());
+    defer alloc.free(g_long);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(g_ref), sp_ref.grad_f32);
+    try eng.hip_ctx.memcpyDtoH(std.mem.sliceAsBytes(g_long), sp_long.grad_f32);
+
+    var dot: f64 = 0.0;
+    var n_ref: f64 = 0.0;
+    var n_long: f64 = 0.0;
+    var err_sq: f64 = 0.0;
+    for (g_ref, g_long) |a, b| {
+        const da: f64 = a;
+        const db: f64 = b;
+        dot += da * db;
+        n_ref += da * da;
+        n_long += db * db;
+        err_sq += (da - db) * (da - db);
+    }
+    const cos_sim = dot / (@sqrt(n_ref) * @sqrt(n_long) + 1e-12);
+    const rel_l2 = @sqrt(err_sq) / (@sqrt(n_ref) + 1e-12);
+    std.debug.print("[test-model] Guard13a LongSeq pinned_prefix_swa=true (K=37, T=417, swa=256): loss_diff={e:.3} max_lp={e:.3} cos={d:.6} rel_l2={e:.3}\n", .{
+        loss_diff, max_lp_diff, cos_sim, rel_l2,
+    });
+    try std.testing.expect(n_ref > 1e-6);
+    try std.testing.expect(loss_diff < 5e-3);
+    try std.testing.expect(max_lp_diff < 5e-2);
+    try std.testing.expect(cos_sim > 0.999);
+    try std.testing.expect(rel_l2 < 5e-2);
+
+    // 13c. Inference past SWA wrap (`pos > swa + pin = 293`) with expanded SWA KV capacity + prefix cache
+    const p_turn1 = tokens[0..300];
+    var s_t1 = try eng.sample(p_turn1, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 42,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, &sp_ref, null);
+    defer s_t1.deinit();
+
+    var p_turn2 = try alloc.alloc(u32, 320);
+    defer alloc.free(p_turn2);
+    @memcpy(p_turn2[0..300], p_turn1);
+    const fed = if (s_t1.tokens.len > 0) s_t1.tokens.len - 1 else 0;
+    for (0..fed) |gi| p_turn2[300 + gi] = s_t1.tokens[gi];
+    for (p_turn2[300 + fed ..], 0..) |*t, i| t.* = @intCast((i * 17 + 3) % cfg.unpadded_vocab_size);
+
+    var s_cached = try eng.sample(p_turn2, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 42,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, &sp_ref, null);
+    defer s_cached.deinit();
+    var s_cold = try eng.sample(p_turn2, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 42,
+        .num_passes = 3,
+        .enable_prefix_cache = false,
+    }, &sp_ref, null);
+    defer s_cold.deinit();
+
+    try std.testing.expectEqual(@as(u32, @intCast(300 + fed)), s_cached.prompt_cache_hit_tokens);
+    try std.testing.expectEqualSlices(u32, s_cold.tokens, s_cached.tokens);
+    for (s_cold.logprobs, s_cached.logprobs) |a, b| {
+        try std.testing.expect(@abs(a - b) < 5e-2);
+    }
+    std.debug.print("[test-model] Guard13b OK: Expanded SWA KV wrap inference (K=37, pos=361 > 293) hit={d} exact parity\n", .{
+        s_cached.prompt_cache_hit_tokens,
+    });
+}
+
 
 
