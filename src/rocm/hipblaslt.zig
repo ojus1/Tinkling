@@ -180,8 +180,13 @@ const CustomWmmaKind = enum(u8) {
     t192x96_w6 = 4,
     t128x128_w4 = 5,
     t128x96_w4 = 6,
-    t64x96_w2 = 7,
-    t48x96_w2 = 8,
+    t96x128_w4 = 7,
+    t128x192_w8 = 8,
+    t64x96_w2 = 9,
+    t48x96_w2 = 10,
+    sk_128x128_w4 = 11,
+    sk_96x128_w4 = 12,
+    sk_128x96_w4 = 13,
 };
 
 const CustomWmmaSpec = struct {
@@ -189,6 +194,7 @@ const CustomWmmaSpec = struct {
     bm: u64,
     bn: u64,
     threads: u32,
+    is_stream_k: bool = false,
 };
 
 const CUSTOM_WMMA_SPECS = [_]CustomWmmaSpec{
@@ -198,8 +204,13 @@ const CUSTOM_WMMA_SPECS = [_]CustomWmmaSpec{
     .{ .kind = .t192x96_w6, .bm = 192, .bn = 96, .threads = 192 },
     .{ .kind = .t128x128_w4, .bm = 128, .bn = 128, .threads = 128 },
     .{ .kind = .t128x96_w4, .bm = 128, .bn = 96, .threads = 128 },
+    .{ .kind = .t96x128_w4, .bm = 96, .bn = 128, .threads = 128 },
+    .{ .kind = .t128x192_w8, .bm = 128, .bn = 192, .threads = 256 },
     .{ .kind = .t64x96_w2, .bm = 64, .bn = 96, .threads = 64 },
     .{ .kind = .t48x96_w2, .bm = 48, .bn = 96, .threads = 64 },
+    .{ .kind = .sk_128x128_w4, .bm = 128, .bn = 128, .threads = 128, .is_stream_k = true },
+    .{ .kind = .sk_96x128_w4, .bm = 96, .bn = 128, .threads = 128, .is_stream_k = true },
+    .{ .kind = .sk_128x96_w4, .bm = 128, .bn = 96, .threads = 128, .is_stream_k = true },
 };
 
 const CustomWmmaState = struct {
@@ -221,24 +232,46 @@ const CustomWmmaState = struct {
     fn_128x96_w4_tn: hip.hipFunction_t = null,
     fn_128x96_w4_nn: hip.hipFunction_t = null,
     fn_128x96_w4_tn_f32: hip.hipFunction_t = null,
+    fn_96x128_w4_tn: hip.hipFunction_t = null,
+    fn_96x128_w4_nn: hip.hipFunction_t = null,
+    fn_96x128_w4_tn_f32: hip.hipFunction_t = null,
+    fn_128x192_w8_tn: hip.hipFunction_t = null,
+    fn_128x192_w8_nn: hip.hipFunction_t = null,
+    fn_128x192_w8_tn_f32: hip.hipFunction_t = null,
     fn_64x96_w2_tn: hip.hipFunction_t = null,
     fn_64x96_w2_nn: hip.hipFunction_t = null,
     fn_48x96_w2_tn: hip.hipFunction_t = null,
     fn_48x96_w2_nn: hip.hipFunction_t = null,
+    fn_sk_128x128_w4_tn: hip.hipFunction_t = null,
+    fn_sk_128x128_w4_nn: hip.hipFunction_t = null,
+    fn_sk_128x128_w4_tn_f32: hip.hipFunction_t = null,
+    fn_sk_96x128_w4_tn: hip.hipFunction_t = null,
+    fn_sk_96x128_w4_nn: hip.hipFunction_t = null,
+    fn_sk_96x128_w4_tn_f32: hip.hipFunction_t = null,
+    fn_sk_128x96_w4_tn: hip.hipFunction_t = null,
+    fn_sk_128x96_w4_nn: hip.hipFunction_t = null,
+    fn_sk_128x96_w4_tn_f32: hip.hipFunction_t = null,
+    fn_sk_fixup_128x128_bf16: hip.hipFunction_t = null,
+    fn_sk_fixup_128x128_f32: hip.hipFunction_t = null,
+    fn_sk_fixup_96x128_bf16: hip.hipFunction_t = null,
+    fn_sk_fixup_96x128_f32: hip.hipFunction_t = null,
+    fn_sk_fixup_128x96_bf16: hip.hipFunction_t = null,
+    fn_sk_fixup_128x96_f32: hip.hipFunction_t = null,
 };
 
 const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
-    \\// 96-CU RDNA3 (gfx1100) Wave32 BF16 WMMA GEMM v2
+    \\// 96-CU RDNA3 (gfx1100) Wave32 BF16 WMMA GEMM v3 (with Deterministic Stream-K)
     \\// - 2x-unrolled compile-time stage-0/stage-1 double-buffered XOR-swizzled LDS
-    \\// - Uniform SGPR base + single 32-bit VGPR saddr offsets (frees ~20 VGPRs/wave)
-    \\// - High register-tile arithmetic intensity (3x3, 3x4, 4x3, 4x4 WMMAs/k16)
-    \\// - Cross-k_half fragment prefetching (overlaps kh=1 ds_read_b128 with kh=0 WMMAs)
-    \\// - v_perm_b32 4x4 / 2x4 vectorized B_NN transpose with zero idle threads
-    \\// - BF16 and FP32 output epilogues (MoE-128, Attn Linear, Chunked CE-30 LM-head)
+    \\// - Overlapped LDS store between kh=0 and kh=1 WMMAs (hides ds_store latency + frees VGPRs)
+    \\// - Uniform SGPR base + single 32-bit VGPR saddr offsets
+    \\// - 128-bit u32x4 4x8 vectorized B_NN transpose with v_perm_b32 (halves global load ops on NN)
+    \\// - Deterministic zero-lock 192-WG Stream-K + vectorized f32x4 fixup (zero wave quantization on MoE & CE bwd!)
+    \\// - 128x192_w8 (CE-30 LM-head & AttnLin) + 96x128_w4 + 128x128_w4 high-AI tiles
     \\typedef unsigned short u16;
     \\typedef unsigned int u32;
     \\typedef unsigned long long u64;
     \\typedef short bf16x16 __attribute__((ext_vector_type(16)));
+    \\typedef float f32x4   __attribute__((ext_vector_type(4)));
     \\typedef float f32x8   __attribute__((ext_vector_type(8)));
     \\typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
     \\typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
@@ -247,12 +280,10 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\    return __uint_as_float(((u32)x) << 16);
     \\}
     \\
-    \\__device__ __forceinline__ u16 f32_to_bf16(float f) {
+    \\__device__ __forceinline__ u16 f32_to_bf16_fast(float f) {
     \\    u32 u = __float_as_uint(f);
-    \\    u32 lsb = (u >> 16) & 1u;
-    \\    u32 rounded = (u + (0x7fffu + lsb)) >> 16;
-    \\    u32 nan_res = (u >> 16) | 0x0040u;
-    \\    return (u16)(((u & 0x7fffffffu) > 0x7f800000u) ? nan_res : rounded);
+    \\    u += 0x7fffu + ((u >> 16) & 1u);
+    \\    return (u16)(u >> 16);
     \\}
     \\
     \\// Period-16 XOR swizzle: zero bank conflicts for ds_read_b128 & ds_write_b128,
@@ -316,7 +347,7 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\    }
     \\}
     \\
-    \\template<u32 MT, u32 NT, u32 ROW_STEP, u32 A_LOADS, u32 B_LOADS, u32 NN_BLKS, bool TRANS_B, bool NN_USE_4X4>
+    \\template<u32 MT, u32 NT, u32 ROW_STEP, u32 A_LOADS, u32 B_LOADS, u32 NN_BLKS, bool TRANS_B, bool NN_USE_4X8, bool NN_USE_4X4>
     \\__device__ __forceinline__ void wmma_stage_step(
     \\    const u16* __restrict__ sA_cur,
     \\    const u16* __restrict__ sB_cur,
@@ -333,6 +364,8 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\    const u32 (&b_nn_voff)[NN_BLKS],
     \\    const u32 (&b_nn_lds0)[NN_BLKS],
     \\    const u32 (&b_nn_lds2)[NN_BLKS],
+    \\    const u32 (&b_nn_lds4)[NN_BLKS],
+    \\    const u32 (&b_nn_lds6)[NN_BLKS],
     \\    u32 a_rd0, u32 a_rd1, u32 a_rd2, u32 a_rd3,
     \\    u32 b_rd0, u32 b_rd1, u32 b_rd2, u32 b_rd3,
     \\    f32x8 (&acc)[MT][NT]
@@ -352,6 +385,7 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\    a_base += 32u;
     \\
     \\    u32x4 b_tn_reg[B_LOADS];
+    \\    u32x4 b_nn8_r0[NN_BLKS], b_nn8_r1[NN_BLKS], b_nn8_r2[NN_BLKS], b_nn8_r3[NN_BLKS];
     \\    u32x2 b_nn_r0[NN_BLKS], b_nn_r1[NN_BLKS], b_nn_r2[NN_BLKS], b_nn_r3[NN_BLKS];
     \\    if (TRANS_B) {
     \\        #pragma unroll
@@ -367,17 +401,24 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\        #pragma unroll
     \\        for (u32 b = 0u; b < NN_BLKS; ++b) {
     \\            u32 voff = b_nn_voff[b];
-    \\            b_nn_r0[b] = *reinterpret_cast<const u32x2*>(bn0 + voff);
-    \\            b_nn_r1[b] = *reinterpret_cast<const u32x2*>(bn1 + voff);
-    \\            if (NN_USE_4X4) {
-    \\                b_nn_r2[b] = *reinterpret_cast<const u32x2*>(bn2 + voff);
-    \\                b_nn_r3[b] = *reinterpret_cast<const u32x2*>(bn3 + voff);
+    \\            if (NN_USE_4X8) {
+    \\                b_nn8_r0[b] = *reinterpret_cast<const u32x4*>(bn0 + voff);
+    \\                b_nn8_r1[b] = *reinterpret_cast<const u32x4*>(bn1 + voff);
+    \\                b_nn8_r2[b] = *reinterpret_cast<const u32x4*>(bn2 + voff);
+    \\                b_nn8_r3[b] = *reinterpret_cast<const u32x4*>(bn3 + voff);
+    \\            } else {
+    \\                b_nn_r0[b] = *reinterpret_cast<const u32x2*>(bn0 + voff);
+    \\                b_nn_r1[b] = *reinterpret_cast<const u32x2*>(bn1 + voff);
+    \\                if (NN_USE_4X4) {
+    \\                    b_nn_r2[b] = *reinterpret_cast<const u32x2*>(bn2 + voff);
+    \\                    b_nn_r3[b] = *reinterpret_cast<const u32x2*>(bn3 + voff);
+    \\                }
     \\            }
     \\        }
     \\        b_nn_base += b_nn_k_step;
     \\    }
     \\
-    \\    // kh = 0 WMMAs with cross-kh prefetch of kh = 1 fragments
+    \\    // kh = 0 WMMAs with cross-kh prefetch of kh = 1 fragments (hides global load latency)
     \\    #pragma unroll
     \\    for (u32 mt = 0u; mt < MT; ++mt) {
     \\        bf16x16 a_next = (mt + 1u < MT)
@@ -392,7 +433,57 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\        }
     \\        a_cur = a_next;
     \\    }
-    \\    // kh = 1 WMMAs (b_f[] and a_cur already prefetched!)
+    \\
+    \\    // Overlapped store of prefetched global tile into NXT LDS buffer before kh=1 WMMAs
+    \\    // (sA_nxt/sB_nxt are completely disjoint from sA_cur/sB_cur -> zero hazard, hides ds_store behind kh=1 WMMAs!)
+    \\    #pragma unroll
+    \\    for (u32 i = 0u; i < A_LOADS; ++i) {
+    \\        *reinterpret_cast<u32x4*>(sA_nxt + ab_lds_off0 + i * (ROW_STEP * 32u)) = a_reg[i];
+    \\    }
+    \\    if (TRANS_B) {
+    \\        #pragma unroll
+    \\        for (u32 i = 0u; i < B_LOADS; ++i) {
+    \\            *reinterpret_cast<u32x4*>(sB_nxt + ab_lds_off0 + i * (ROW_STEP * 32u)) = b_tn_reg[i];
+    \\        }
+    \\    } else {
+    \\        #pragma unroll
+    \\        for (u32 b = 0u; b < NN_BLKS; ++b) {
+    \\            if (NN_USE_4X8) {
+    \\                u32x4 r0 = b_nn8_r0[b], r1 = b_nn8_r1[b], r2 = b_nn8_r2[b], r3 = b_nn8_r3[b];
+    \\                const u32 lds_arr[4] = { b_nn_lds0[b], b_nn_lds2[b], b_nn_lds4[b], b_nn_lds6[b] };
+    \\                #pragma unroll
+    \\                for (u32 c = 0u; c < 4u; ++c) {
+    \\                    u32x2 t_ev = { __builtin_amdgcn_perm(r1[c], r0[c], 0x05040100u), __builtin_amdgcn_perm(r3[c], r2[c], 0x05040100u) };
+    \\                    u32x2 t_od = { __builtin_amdgcn_perm(r1[c], r0[c], 0x07060302u), __builtin_amdgcn_perm(r3[c], r2[c], 0x07060302u) };
+    \\                    u32 lc = lds_arr[c];
+    \\                    *reinterpret_cast<u32x2*>(sB_nxt + lc)       = t_ev;
+    \\                    *reinterpret_cast<u32x2*>(sB_nxt + lc + 32u) = t_od;
+    \\                }
+    \\            } else if (NN_USE_4X4) {
+    \\                u32 l0 = b_nn_lds0[b];
+    \\                u32 l2 = b_nn_lds2[b];
+    \\                u32x2 r0 = b_nn_r0[b], r1 = b_nn_r1[b], r2 = b_nn_r2[b], r3 = b_nn_r3[b];
+    \\                u32x2 t0 = { __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u), __builtin_amdgcn_perm(r3[0], r2[0], 0x05040100u) };
+    \\                u32x2 t1 = { __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u), __builtin_amdgcn_perm(r3[0], r2[0], 0x07060302u) };
+    \\                u32x2 t2 = { __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u), __builtin_amdgcn_perm(r3[1], r2[1], 0x05040100u) };
+    \\                u32x2 t3 = { __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u), __builtin_amdgcn_perm(r3[1], r2[1], 0x07060302u) };
+    \\                *reinterpret_cast<u32x2*>(sB_nxt + l0)        = t0;
+    \\                *reinterpret_cast<u32x2*>(sB_nxt + l0 + 32u)  = t1;
+    \\                *reinterpret_cast<u32x2*>(sB_nxt + l2)        = t2;
+    \\                *reinterpret_cast<u32x2*>(sB_nxt + l2 + 32u)  = t3;
+    \\            } else {
+    \\                u32 l0 = b_nn_lds0[b];
+    \\                u32 l2 = b_nn_lds2[b];
+    \\                u32x2 r0 = b_nn_r0[b], r1 = b_nn_r1[b];
+    \\                *reinterpret_cast<u32*>(sB_nxt + l0)        = __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u);
+    \\                *reinterpret_cast<u32*>(sB_nxt + l0 + 32u)  = __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u);
+    \\                *reinterpret_cast<u32*>(sB_nxt + l2)        = __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u);
+    \\                *reinterpret_cast<u32*>(sB_nxt + l2 + 32u)  = __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u);
+    \\            }
+    \\        }
+    \\    }
+    \\
+    \\    // kh = 1 WMMAs (b_f[] and a_cur already prefetched; hides sA_nxt/sB_nxt ds_store latency!)
     \\    #pragma unroll
     \\    for (u32 mt = 0u; mt < MT; ++mt) {
     \\        bf16x16 a_next;
@@ -407,230 +498,104 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\            a_cur = a_next;
     \\        }
     \\    }
+    \\    __syncthreads();
+    \\}
     \\
-    \\    // Store prefetched global tile into NXT LDS buffer
+    \\template<u32 ROW_STEP, u32 A_LOADS, u32 B_LOADS, u32 NN_BLKS, bool TRANS_B, bool NN_USE_4X8, bool NN_USE_4X4>
+    \\__device__ __forceinline__ void wmma_prologue_load(
+    \\    u16* __restrict__ sA0,
+    \\    u16* __restrict__ sB0,
+    \\    const u16*& a_base,
+    \\    const u16*& b_tn_base,
+    \\    const u16*& b_nn_base,
+    \\    u32 a_voff,
+    \\    u32 ab_lds_off0,
+    \\    u64 k_row_step,
+    \\    u32 N,
+    \\    u64 b_nn_k_step,
+    \\    const u32 (&b_nn_voff)[NN_BLKS],
+    \\    const u32 (&b_nn_lds0)[NN_BLKS],
+    \\    const u32 (&b_nn_lds2)[NN_BLKS],
+    \\    const u32 (&b_nn_lds4)[NN_BLKS],
+    \\    const u32 (&b_nn_lds6)[NN_BLKS]
+    \\) {
     \\    #pragma unroll
     \\    for (u32 i = 0u; i < A_LOADS; ++i) {
-    \\        *reinterpret_cast<u32x4*>(sA_nxt + ab_lds_off0 + i * (ROW_STEP * 32u)) = a_reg[i];
+    \\        *reinterpret_cast<u32x4*>(sA0 + ab_lds_off0 + i * (ROW_STEP * 32u)) =
+    \\            *reinterpret_cast<const u32x4*>((a_base + i * k_row_step) + a_voff);
     \\    }
+    \\    a_base += 32u;
     \\    if (TRANS_B) {
     \\        #pragma unroll
     \\        for (u32 i = 0u; i < B_LOADS; ++i) {
-    \\            *reinterpret_cast<u32x4*>(sB_nxt + ab_lds_off0 + i * (ROW_STEP * 32u)) = b_tn_reg[i];
+    \\            *reinterpret_cast<u32x4*>(sB0 + ab_lds_off0 + i * (ROW_STEP * 32u)) =
+    \\                *reinterpret_cast<const u32x4*>((b_tn_base + i * k_row_step) + a_voff);
     \\        }
+    \\        b_tn_base += 32u;
     \\    } else {
+    \\        const u16* bn0 = b_nn_base;
+    \\        const u16* bn1 = b_nn_base + N;
+    \\        const u16* bn2 = b_nn_base + (u64)2u * N;
+    \\        const u16* bn3 = b_nn_base + (u64)3u * N;
     \\        #pragma unroll
     \\        for (u32 b = 0u; b < NN_BLKS; ++b) {
-    \\            u32 l0 = b_nn_lds0[b];
-    \\            u32 l2 = b_nn_lds2[b];
-    \\            if (NN_USE_4X4) {
-    \\                u32x2 r0 = b_nn_r0[b], r1 = b_nn_r1[b], r2 = b_nn_r2[b], r3 = b_nn_r3[b];
+    \\            u32 voff = b_nn_voff[b];
+    \\            if (NN_USE_4X8) {
+    \\                u32x4 r0 = *reinterpret_cast<const u32x4*>(bn0 + voff);
+    \\                u32x4 r1 = *reinterpret_cast<const u32x4*>(bn1 + voff);
+    \\                u32x4 r2 = *reinterpret_cast<const u32x4*>(bn2 + voff);
+    \\                u32x4 r3 = *reinterpret_cast<const u32x4*>(bn3 + voff);
+    \\                const u32 lds_arr[4] = { b_nn_lds0[b], b_nn_lds2[b], b_nn_lds4[b], b_nn_lds6[b] };
+    \\                #pragma unroll
+    \\                for (u32 c = 0u; c < 4u; ++c) {
+    \\                    u32x2 t_ev = { __builtin_amdgcn_perm(r1[c], r0[c], 0x05040100u), __builtin_amdgcn_perm(r3[c], r2[c], 0x05040100u) };
+    \\                    u32x2 t_od = { __builtin_amdgcn_perm(r1[c], r0[c], 0x07060302u), __builtin_amdgcn_perm(r3[c], r2[c], 0x07060302u) };
+    \\                    u32 lc = lds_arr[c];
+    \\                    *reinterpret_cast<u32x2*>(sB0 + lc)       = t_ev;
+    \\                    *reinterpret_cast<u32x2*>(sB0 + lc + 32u) = t_od;
+    \\                }
+    \\            } else if (NN_USE_4X4) {
+    \\                u32 l0 = b_nn_lds0[b];
+    \\                u32 l2 = b_nn_lds2[b];
+    \\                u32x2 r0 = *reinterpret_cast<const u32x2*>(bn0 + voff);
+    \\                u32x2 r1 = *reinterpret_cast<const u32x2*>(bn1 + voff);
+    \\                u32x2 r2 = *reinterpret_cast<const u32x2*>(bn2 + voff);
+    \\                u32x2 r3 = *reinterpret_cast<const u32x2*>(bn3 + voff);
     \\                u32x2 t0 = { __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u), __builtin_amdgcn_perm(r3[0], r2[0], 0x05040100u) };
     \\                u32x2 t1 = { __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u), __builtin_amdgcn_perm(r3[0], r2[0], 0x07060302u) };
     \\                u32x2 t2 = { __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u), __builtin_amdgcn_perm(r3[1], r2[1], 0x05040100u) };
     \\                u32x2 t3 = { __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u), __builtin_amdgcn_perm(r3[1], r2[1], 0x07060302u) };
-    \\                *reinterpret_cast<u32x2*>(sB_nxt + l0)        = t0;
-    \\                *reinterpret_cast<u32x2*>(sB_nxt + l0 + 32u)  = t1;
-    \\                *reinterpret_cast<u32x2*>(sB_nxt + l2)        = t2;
-    \\                *reinterpret_cast<u32x2*>(sB_nxt + l2 + 32u)  = t3;
+    \\                *reinterpret_cast<u32x2*>(sB0 + l0)        = t0;
+    \\                *reinterpret_cast<u32x2*>(sB0 + l0 + 32u)  = t1;
+    \\                *reinterpret_cast<u32x2*>(sB0 + l2)        = t2;
+    \\                *reinterpret_cast<u32x2*>(sB0 + l2 + 32u)  = t3;
     \\            } else {
-    \\                u32x2 r0 = b_nn_r0[b], r1 = b_nn_r1[b];
-    \\                *reinterpret_cast<u32*>(sB_nxt + l0)        = __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u);
-    \\                *reinterpret_cast<u32*>(sB_nxt + l0 + 32u)  = __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u);
-    \\                *reinterpret_cast<u32*>(sB_nxt + l2)        = __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u);
-    \\                *reinterpret_cast<u32*>(sB_nxt + l2 + 32u)  = __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u);
-    \\            }
-    \\        }
-    \\    }
-    \\    __syncthreads();
-    \\}
-    \\
-    \\template<u32 BM, u32 BN, u32 WM, u32 WN, bool TRANS_B, bool OUT_F32>
-    \\__device__ __forceinline__ void wmma_bf16_gemm_impl(
-    \\    const u16* __restrict__ A,
-    \\    const u16* __restrict__ B,
-    \\    void* __restrict__ D_raw,
-    \\    u32 M,
-    \\    u32 N,
-    \\    u32 K,
-    \\    float alpha,
-    \\    float beta
-    \\) {
-    \\    constexpr u32 THREADS = WM * WN * 32u;
-    \\    constexpr u32 MT = BM / (WM * 16u);
-    \\    constexpr u32 NT = BN / (WN * 16u);
-    \\    constexpr u32 ROW_STEP = THREADS >> 2; // 16, 32, or 48 (always a multiple of 16)
-    \\    constexpr u32 A_LOADS = BM / ROW_STEP;
-    \\    constexpr u32 B_LOADS = BN / ROW_STEP;
-    \\    constexpr u32 B_N4 = BN >> 2;
-    \\    constexpr bool NN_USE_4X4 = (((8u * B_N4) % THREADS) == 0u);
-    \\    constexpr u32 NN_BLKS_RAW = NN_USE_4X4 ? ((8u * B_N4) / THREADS) : ((16u * B_N4) / THREADS);
-    \\    constexpr u32 NN_BLKS = (NN_BLKS_RAW > 0u) ? NN_BLKS_RAW : 1u;
-    \\
-    \\    const u32 grid_m = M / BM;
-    \\    const u32 grid_n = N / BN;
-    \\    const u32 bid = blockIdx.x;
-    \\    if (bid >= grid_m * grid_n) return;
-    \\
-    \\    // L2-friendly swizzled super-tile ordering (GROUP_M = 8)
-    \\    const u32 group_size = 8u;
-    \\    const u32 num_pid_in_group = group_size * grid_n;
-    \\    const u32 group_id = bid / num_pid_in_group;
-    \\    const u32 first_m = group_id * group_size;
-    \\    const u32 gm = (grid_m - first_m < group_size) ? (grid_m - first_m) : group_size;
-    \\    const u32 in_group = bid - group_id * num_pid_in_group;
-    \\    const u32 bm = first_m + (in_group % gm);
-    \\    const u32 bn = in_group / gm;
-    \\
-    \\    const u32 tid = threadIdx.x;
-    \\    const u32 warp_id = tid >> 5;
-    \\    const u32 lane = tid & 31u;
-    \\    const u32 idx16 = lane & 15u;
-    \\    const u32 half = lane >> 4;
-    \\    const u32 warp_m = warp_id / WN;
-    \\    const u32 warp_n = warp_id - warp_m * WN;
-    \\    const u32 warp_m_base = warp_m * (MT * 16u);
-    \\    const u32 warp_n_base = warp_n * (NT * 16u);
-    \\
-    \\    __shared__ __attribute__((aligned(16))) u16 sA[2][BM * 32u];
-    \\    __shared__ __attribute__((aligned(16))) u16 sB[2][BN * 32u];
-    \\
-    \\    // Uniform SGPR base pointers + single 32-bit VGPR offset for A and B_TN
-    \\    const u32 ld_r = tid >> 2;
-    \\    const u32 ld_c = tid & 3u;
-    \\    const u32 a_voff = ld_r * K + (ld_c << 3);
-    \\    const u32 ab_lds_off0 = (ld_r << 5) | (swizzle_c4(ld_r, ld_c) << 3);
-    \\    const u64 k_row_step = (u64)ROW_STEP * K;
-    \\
-    \\    const u16* a_base = A + (u64)(bm * BM) * K;
-    \\    const u16* b_tn_base = B + (u64)(bn * BN) * K;
-    \\
-    \\    // B_NN precomputed 32-bit element offsets + swizzled LDS write offsets (zero idle threads)
-    \\    const u16* b_nn_base = B + (u64)(bn * BN);
-    \\    const u64 b_nn_k_step = (u64)32u * N;
-    \\    u32 b_nn_voff[NN_BLKS];
-    \\    u32 b_nn_lds0[NN_BLKS];
-    \\    u32 b_nn_lds2[NN_BLKS];
-    \\    if (!TRANS_B) {
-    \\        #pragma unroll
-    \\        for (u32 b = 0u; b < NN_BLKS; ++b) {
-    \\            u32 p = tid + b * THREADS;
-    \\            u32 kp = p / B_N4;
-    \\            u32 nc = p - kp * B_N4;
-    \\            u32 k0 = NN_USE_4X4 ? (kp << 2) : (kp << 1);
-    \\            u32 n0 = nc << 2;
-    \\            u32 k_chunk = k0 >> 3;
-    \\            u32 k_sub = k0 & 7u;
-    \\            b_nn_voff[b] = k0 * N + n0;
-    \\            b_nn_lds0[b] = (n0 << 5) | (swizzle_c4(n0, k_chunk) << 3) | k_sub;
-    \\            b_nn_lds2[b] = ((n0 + 2u) << 5) | (swizzle_c4(n0 + 2u, k_chunk) << 3) | k_sub;
-    \\        }
-    \\    }
-    \\
-    \\    // Precompute swizzled LDS read offsets for k_chunk = 0,1,2,3 (constant +mt*512 / +nt*512 per tile)
-    \\    const u32 a_r0 = warp_m_base + idx16;
-    \\    const u32 b_r0 = warp_n_base + idx16;
-    \\    const u32 a_rd0 = (a_r0 << 5) | (swizzle_c4(a_r0, 0u) << 3);
-    \\    const u32 a_rd1 = (a_r0 << 5) | (swizzle_c4(a_r0, 1u) << 3);
-    \\    const u32 a_rd2 = (a_r0 << 5) | (swizzle_c4(a_r0, 2u) << 3);
-    \\    const u32 a_rd3 = (a_r0 << 5) | (swizzle_c4(a_r0, 3u) << 3);
-    \\    const u32 b_rd0 = (b_r0 << 5) | (swizzle_c4(b_r0, 0u) << 3);
-    \\    const u32 b_rd1 = (b_r0 << 5) | (swizzle_c4(b_r0, 1u) << 3);
-    \\    const u32 b_rd2 = (b_r0 << 5) | (swizzle_c4(b_r0, 2u) << 3);
-    \\    const u32 b_rd3 = (b_r0 << 5) | (swizzle_c4(b_r0, 3u) << 3);
-    \\
-    \\    f32x8 acc[MT][NT];
-    \\    #pragma unroll
-    \\    for (u32 mt = 0u; mt < MT; ++mt) {
-    \\        #pragma unroll
-    \\        for (u32 nt = 0u; nt < NT; ++nt) {
-    \\            acc[mt][nt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    \\        }
-    \\    }
-    \\
-    \\    // Helper lambdas via macros/blocks: Prologue loads k=0 into stage 0
-    \\    {
-    \\        #pragma unroll
-    \\        for (u32 i = 0u; i < A_LOADS; ++i) {
-    \\            *reinterpret_cast<u32x4*>(sA[0] + ab_lds_off0 + i * (ROW_STEP * 32u)) =
-    \\                *reinterpret_cast<const u32x4*>((a_base + i * k_row_step) + a_voff);
-    \\        }
-    \\        a_base += 32u;
-    \\        if (TRANS_B) {
-    \\            #pragma unroll
-    \\            for (u32 i = 0u; i < B_LOADS; ++i) {
-    \\                *reinterpret_cast<u32x4*>(sB[0] + ab_lds_off0 + i * (ROW_STEP * 32u)) =
-    \\                    *reinterpret_cast<const u32x4*>((b_tn_base + i * k_row_step) + a_voff);
-    \\            }
-    \\            b_tn_base += 32u;
-    \\        } else {
-    \\            const u16* bn0 = b_nn_base;
-    \\            const u16* bn1 = b_nn_base + N;
-    \\            const u16* bn2 = b_nn_base + (u64)2u * N;
-    \\            const u16* bn3 = b_nn_base + (u64)3u * N;
-    \\            #pragma unroll
-    \\            for (u32 b = 0u; b < NN_BLKS; ++b) {
-    \\                u32 voff = b_nn_voff[b];
     \\                u32 l0 = b_nn_lds0[b];
     \\                u32 l2 = b_nn_lds2[b];
-    \\                if (NN_USE_4X4) {
-    \\                    u32x2 r0 = *reinterpret_cast<const u32x2*>(bn0 + voff);
-    \\                    u32x2 r1 = *reinterpret_cast<const u32x2*>(bn1 + voff);
-    \\                    u32x2 r2 = *reinterpret_cast<const u32x2*>(bn2 + voff);
-    \\                    u32x2 r3 = *reinterpret_cast<const u32x2*>(bn3 + voff);
-    \\                    u32x2 t0 = { __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u), __builtin_amdgcn_perm(r3[0], r2[0], 0x05040100u) };
-    \\                    u32x2 t1 = { __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u), __builtin_amdgcn_perm(r3[0], r2[0], 0x07060302u) };
-    \\                    u32x2 t2 = { __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u), __builtin_amdgcn_perm(r3[1], r2[1], 0x05040100u) };
-    \\                    u32x2 t3 = { __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u), __builtin_amdgcn_perm(r3[1], r2[1], 0x07060302u) };
-    \\                    *reinterpret_cast<u32x2*>(sB[0] + l0)        = t0;
-    \\                    *reinterpret_cast<u32x2*>(sB[0] + l0 + 32u)  = t1;
-    \\                    *reinterpret_cast<u32x2*>(sB[0] + l2)        = t2;
-    \\                    *reinterpret_cast<u32x2*>(sB[0] + l2 + 32u)  = t3;
-    \\                } else {
-    \\                    u32x2 r0 = *reinterpret_cast<const u32x2*>(bn0 + voff);
-    \\                    u32x2 r1 = *reinterpret_cast<const u32x2*>(bn1 + voff);
-    \\                    *reinterpret_cast<u32*>(sB[0] + l0)        = __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u);
-    \\                    *reinterpret_cast<u32*>(sB[0] + l0 + 32u)  = __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u);
-    \\                    *reinterpret_cast<u32*>(sB[0] + l2)        = __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u);
-    \\                    *reinterpret_cast<u32*>(sB[0] + l2 + 32u)  = __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u);
-    \\                }
+    \\                u32x2 r0 = *reinterpret_cast<const u32x2*>(bn0 + voff);
+    \\                u32x2 r1 = *reinterpret_cast<const u32x2*>(bn1 + voff);
+    \\                *reinterpret_cast<u32*>(sB0 + l0)        = __builtin_amdgcn_perm(r1[0], r0[0], 0x05040100u);
+    \\                *reinterpret_cast<u32*>(sB0 + l0 + 32u)  = __builtin_amdgcn_perm(r1[0], r0[0], 0x07060302u);
+    \\                *reinterpret_cast<u32*>(sB0 + l2)        = __builtin_amdgcn_perm(r1[1], r0[1], 0x05040100u);
+    \\                *reinterpret_cast<u32*>(sB0 + l2 + 32u)  = __builtin_amdgcn_perm(r1[1], r0[1], 0x07060302u);
     \\            }
-    \\            b_nn_base += b_nn_k_step;
     \\        }
+    \\        b_nn_base += b_nn_k_step;
     \\    }
-    \\    __syncthreads();
+    \\}
     \\
-    \\    // 2x-unrolled double-buffered K-loop (compile-time constant stage 0/1 LDS offsets)
-    \\    u32 k = 32u;
-    \\    for (; k + 32u < K; k += 64u) {
-    \\        wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X4>(
-    \\            sA[0], sB[0], sA[1], sB[1],
-    \\            a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
-    \\            b_nn_voff, b_nn_lds0, b_nn_lds2,
-    \\            a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
-    \\        );
-    \\        wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X4>(
-    \\            sA[1], sB[1], sA[0], sB[0],
-    \\            a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
-    \\            b_nn_voff, b_nn_lds0, b_nn_lds2,
-    \\            a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
-    \\        );
-    \\    }
-    \\    if (k < K) {
-    \\        wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X4>(
-    \\            sA[0], sB[0], sA[1], sB[1],
-    \\            a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
-    \\            b_nn_voff, b_nn_lds0, b_nn_lds2,
-    \\            a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
-    \\        );
-    \\        wmma_compute_tile<MT, NT>(sA[1], sB[1], a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc);
-    \\    } else {
-    \\        wmma_compute_tile<MT, NT>(sA[0], sB[0], a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc);
-    \\    }
-    \\
-    \\    // Coalesced epilogue store (BF16 32B/half-warp or FP32 64B full cache-line/half-warp)
-    \\    const u32 m_tile_base = bm * BM + warp_m_base;
-    \\    const u32 n_tile_base = bn * BN + warp_n_base;
+    \\template<u32 MT, u32 NT, bool OUT_F32>
+    \\__device__ __forceinline__ void wmma_store_epilogue(
+    \\    void* __restrict__ D_raw,
+    \\    u32 m_tile_base,
+    \\    u32 n_tile_base,
+    \\    u32 N,
+    \\    u32 idx16,
+    \\    u32 half,
+    \\    float alpha,
+    \\    float beta,
+    \\    const f32x8 (&acc)[MT][NT]
+    \\) {
     \\    const bool has_beta = (beta != 0.0f);
     \\    const bool scale_alpha = (alpha != 1.0f);
     \\    if (OUT_F32) {
@@ -663,13 +628,469 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\                    float val = acc[mt][nt][r];
     \\                    if (scale_alpha) val *= alpha;
     \\                    if (has_beta) val = fmaf(beta, bf16_to_f32(D[(u64)m_out * N + n_out]), val);
-    \\                    u32 b_self = (u32)f32_to_bf16(val);
+    \\                    u32 b_self = (u32)f32_to_bf16_fast(val);
     \\                    u32 b_other = __shfl_xor(b_self, 1, 32);
     \\                    if ((idx16 & 1u) == 0u) {
     \\                        *reinterpret_cast<u32*>(D + (u64)m_out * N + n_out) = b_self | (b_other << 16);
     \\                    }
     \\                }
     \\            }
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\template<u32 BM, u32 BN, u32 WM, u32 WN, bool TRANS_B, bool OUT_F32>
+    \\__device__ __forceinline__ void wmma_bf16_gemm_impl(
+    \\    const u16* __restrict__ A,
+    \\    const u16* __restrict__ B,
+    \\    void* __restrict__ D_raw,
+    \\    u32 M,
+    \\    u32 N,
+    \\    u32 K,
+    \\    float alpha,
+    \\    float beta
+    \\) {
+    \\    constexpr u32 THREADS = WM * WN * 32u;
+    \\    constexpr u32 MT = BM / (WM * 16u);
+    \\    constexpr u32 NT = BN / (WN * 16u);
+    \\    constexpr u32 ROW_STEP = THREADS >> 2;
+    \\    constexpr u32 A_LOADS = BM / ROW_STEP;
+    \\    constexpr u32 B_LOADS = BN / ROW_STEP;
+    \\    constexpr u32 B_N8 = BN >> 3;
+    \\    constexpr u32 B_N4 = BN >> 2;
+    \\    constexpr bool NN_USE_4X8 = (((8u * B_N8) % THREADS) == 0u) && ((8u * B_N8) >= THREADS);
+    \\    constexpr bool NN_USE_4X4 = !NN_USE_4X8 && (((8u * B_N4) % THREADS) == 0u);
+    \\    constexpr u32 NN_BLKS_RAW = NN_USE_4X8
+    \\        ? ((8u * B_N8) / THREADS)
+    \\        : (NN_USE_4X4 ? ((8u * B_N4) / THREADS) : ((16u * B_N4) / THREADS));
+    \\    constexpr u32 NN_BLKS = (NN_BLKS_RAW > 0u) ? NN_BLKS_RAW : 1u;
+    \\
+    \\    const u32 grid_m = M / BM;
+    \\    const u32 grid_n = N / BN;
+    \\    const u32 bid = blockIdx.x;
+    \\    if (bid >= grid_m * grid_n) return;
+    \\
+    \\    // L2-friendly swizzled super-tile ordering (GROUP_M = 8)
+    \\    const u32 group_size = 8u;
+    \\    const u32 num_pid_in_group = group_size * grid_n;
+    \\    const u32 group_id = bid / num_pid_in_group;
+    \\    const u32 first_m = group_id * group_size;
+    \\    const u32 gm = (grid_m - first_m < group_size) ? (grid_m - first_m) : group_size;
+    \\    const u32 in_group = bid - group_id * num_pid_in_group;
+    \\    const u32 bm = first_m + (in_group % gm);
+    \\    const u32 bn = in_group / gm;
+    \\
+    \\    const u32 tid = threadIdx.x;
+    \\    const u32 warp_id = tid >> 5;
+    \\    const u32 lane = tid & 31u;
+    \\    const u32 idx16 = lane & 15u;
+    \\    const u32 half = lane >> 4;
+    \\    const u32 warp_m = warp_id / WN;
+    \\    const u32 warp_n = warp_id - warp_m * WN;
+    \\    const u32 warp_m_base = warp_m * (MT * 16u);
+    \\    const u32 warp_n_base = warp_n * (NT * 16u);
+    \\
+    \\    __shared__ __attribute__((aligned(16))) u16 sA[2][BM * 32u];
+    \\    __shared__ __attribute__((aligned(16))) u16 sB[2][BN * 32u];
+    \\
+    \\    const u32 ld_r = tid >> 2;
+    \\    const u32 ld_c = tid & 3u;
+    \\    const u32 a_voff = ld_r * K + (ld_c << 3);
+    \\    const u32 ab_lds_off0 = (ld_r << 5) | (swizzle_c4(ld_r, ld_c) << 3);
+    \\    const u64 k_row_step = (u64)ROW_STEP * K;
+    \\
+    \\    const u16* a_base = A + (u64)(bm * BM) * K;
+    \\    const u16* b_tn_base = B + (u64)(bn * BN) * K;
+    \\    const u16* b_nn_base = B + (u64)(bn * BN);
+    \\    const u64 b_nn_k_step = (u64)32u * N;
+    \\    u32 b_nn_voff[NN_BLKS];
+    \\    u32 b_nn_lds0[NN_BLKS];
+    \\    u32 b_nn_lds2[NN_BLKS];
+    \\    u32 b_nn_lds4[NN_BLKS];
+    \\    u32 b_nn_lds6[NN_BLKS];
+    \\    if (!TRANS_B) {
+    \\        #pragma unroll
+    \\        for (u32 b = 0u; b < NN_BLKS; ++b) {
+    \\            u32 p = tid + b * THREADS;
+    \\            if (NN_USE_4X8) {
+    \\                u32 kp = p / B_N8;
+    \\                u32 nc = p - kp * B_N8;
+    \\                u32 k0 = kp << 2;
+    \\                u32 n0 = nc << 3;
+    \\                u32 k_chunk = k0 >> 3;
+    \\                u32 k_sub = k0 & 7u;
+    \\                b_nn_voff[b] = k0 * N + n0;
+    \\                b_nn_lds0[b] = (n0 << 5) | (swizzle_c4(n0, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds2[b] = ((n0 + 2u) << 5) | (swizzle_c4(n0 + 2u, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds4[b] = ((n0 + 4u) << 5) | (swizzle_c4(n0 + 4u, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds6[b] = ((n0 + 6u) << 5) | (swizzle_c4(n0 + 6u, k_chunk) << 3) | k_sub;
+    \\            } else {
+    \\                u32 kp = p / B_N4;
+    \\                u32 nc = p - kp * B_N4;
+    \\                u32 k0 = NN_USE_4X4 ? (kp << 2) : (kp << 1);
+    \\                u32 n0 = nc << 2;
+    \\                u32 k_chunk = k0 >> 3;
+    \\                u32 k_sub = k0 & 7u;
+    \\                b_nn_voff[b] = k0 * N + n0;
+    \\                b_nn_lds0[b] = (n0 << 5) | (swizzle_c4(n0, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds2[b] = ((n0 + 2u) << 5) | (swizzle_c4(n0 + 2u, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds4[b] = 0u;
+    \\                b_nn_lds6[b] = 0u;
+    \\            }
+    \\        }
+    \\    }
+    \\
+    \\    const u32 a_r0 = warp_m_base + idx16;
+    \\    const u32 b_r0 = warp_n_base + idx16;
+    \\    const u32 a_rd0 = (a_r0 << 5) | (swizzle_c4(a_r0, 0u) << 3);
+    \\    const u32 a_rd1 = (a_r0 << 5) | (swizzle_c4(a_r0, 1u) << 3);
+    \\    const u32 a_rd2 = (a_r0 << 5) | (swizzle_c4(a_r0, 2u) << 3);
+    \\    const u32 a_rd3 = (a_r0 << 5) | (swizzle_c4(a_r0, 3u) << 3);
+    \\    const u32 b_rd0 = (b_r0 << 5) | (swizzle_c4(b_r0, 0u) << 3);
+    \\    const u32 b_rd1 = (b_r0 << 5) | (swizzle_c4(b_r0, 1u) << 3);
+    \\    const u32 b_rd2 = (b_r0 << 5) | (swizzle_c4(b_r0, 2u) << 3);
+    \\    const u32 b_rd3 = (b_r0 << 5) | (swizzle_c4(b_r0, 3u) << 3);
+    \\
+    \\    f32x8 acc[MT][NT];
+    \\    #pragma unroll
+    \\    for (u32 mt = 0u; mt < MT; ++mt) {
+    \\        #pragma unroll
+    \\        for (u32 nt = 0u; nt < NT; ++nt) {
+    \\            acc[mt][nt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    \\        }
+    \\    }
+    \\
+    \\    wmma_prologue_load<ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\        sA[0], sB[0], a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\        b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6
+    \\    );
+    \\    __syncthreads();
+    \\
+    \\    u32 k = 32u;
+    \\    for (; k + 32u < K; k += 64u) {
+    \\        wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\            sA[0], sB[0], sA[1], sB[1],
+    \\            a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\            b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6,
+    \\            a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
+    \\        );
+    \\        wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\            sA[1], sB[1], sA[0], sB[0],
+    \\            a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\            b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6,
+    \\            a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
+    \\        );
+    \\    }
+    \\    if (k < K) {
+    \\        wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\            sA[0], sB[0], sA[1], sB[1],
+    \\            a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\            b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6,
+    \\            a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
+    \\        );
+    \\        wmma_compute_tile<MT, NT>(sA[1], sB[1], a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc);
+    \\    } else {
+    \\        wmma_compute_tile<MT, NT>(sA[0], sB[0], a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc);
+    \\    }
+    \\
+    \\    wmma_store_epilogue<MT, NT, OUT_F32>(D_raw, bm * BM + warp_m_base, bn * BN + warp_n_base, N, idx16, half, alpha, beta, acc);
+    \\}
+    \\
+    \\// Deterministic Zero-Lock Stream-K WMMA Kernel (P persistent WGs, zero atomics, zero spin-waits)
+    \\template<u32 BM, u32 BN, u32 WM, u32 WN, bool TRANS_B, bool OUT_F32>
+    \\__device__ __forceinline__ void wmma_bf16_sk_impl(
+    \\    const u16* __restrict__ A,
+    \\    const u16* __restrict__ B,
+    \\    void* __restrict__ D_raw,
+    \\    float* __restrict__ ws_partial,
+    \\    u32 M,
+    \\    u32 N,
+    \\    u32 K,
+    \\    u32 P,
+    \\    u32 single_slot,
+    \\    float alpha,
+    \\    float beta
+    \\) {
+    \\    constexpr u32 THREADS = WM * WN * 32u;
+    \\    constexpr u32 MT = BM / (WM * 16u);
+    \\    constexpr u32 NT = BN / (WN * 16u);
+    \\    constexpr u32 ROW_STEP = THREADS >> 2;
+    \\    constexpr u32 A_LOADS = BM / ROW_STEP;
+    \\    constexpr u32 B_LOADS = BN / ROW_STEP;
+    \\    constexpr u32 B_N8 = BN >> 3;
+    \\    constexpr u32 B_N4 = BN >> 2;
+    \\    constexpr bool NN_USE_4X8 = (((8u * B_N8) % THREADS) == 0u) && ((8u * B_N8) >= THREADS);
+    \\    constexpr bool NN_USE_4X4 = !NN_USE_4X8 && (((8u * B_N4) % THREADS) == 0u);
+    \\    constexpr u32 NN_BLKS_RAW = NN_USE_4X8
+    \\        ? ((8u * B_N8) / THREADS)
+    \\        : (NN_USE_4X4 ? ((8u * B_N4) / THREADS) : ((16u * B_N4) / THREADS));
+    \\    constexpr u32 NN_BLKS = (NN_BLKS_RAW > 0u) ? NN_BLKS_RAW : 1u;
+    \\
+    \\    const u32 p = blockIdx.x;
+    \\    if (p >= P) return;
+    \\
+    \\    const u32 grid_m = M / BM;
+    \\    const u32 grid_n = N / BN;
+    \\    const u32 T_tiles = grid_m * grid_n;
+    \\    const u32 K_iters = K >> 5;
+    \\    const u64 total_iters = (u64)T_tiles * (u64)K_iters;
+    \\    const u64 iter_start = ((u64)p * total_iters) / (u64)P;
+    \\    const u64 iter_end   = ((u64)(p + 1u) * total_iters) / (u64)P;
+    \\    if (iter_start >= iter_end) return;
+    \\    const u32 first_tile_id = (u32)(iter_start / (u64)K_iters);
+    \\
+    \\    const u32 tid = threadIdx.x;
+    \\    const u32 warp_id = tid >> 5;
+    \\    const u32 lane = tid & 31u;
+    \\    const u32 idx16 = lane & 15u;
+    \\    const u32 half = lane >> 4;
+    \\    const u32 warp_m = warp_id / WN;
+    \\    const u32 warp_n = warp_id - warp_m * WN;
+    \\    const u32 warp_m_base = warp_m * (MT * 16u);
+    \\    const u32 warp_n_base = warp_n * (NT * 16u);
+    \\
+    \\    __shared__ __attribute__((aligned(16))) u16 sA[2][BM * 32u];
+    \\    __shared__ __attribute__((aligned(16))) u16 sB[2][BN * 32u];
+    \\
+    \\    const u32 ld_r = tid >> 2;
+    \\    const u32 ld_c = tid & 3u;
+    \\    const u32 a_voff = ld_r * K + (ld_c << 3);
+    \\    const u32 ab_lds_off0 = (ld_r << 5) | (swizzle_c4(ld_r, ld_c) << 3);
+    \\    const u64 k_row_step = (u64)ROW_STEP * K;
+    \\    const u64 b_nn_k_step = (u64)32u * N;
+    \\
+    \\    u32 b_nn_voff[NN_BLKS];
+    \\    u32 b_nn_lds0[NN_BLKS];
+    \\    u32 b_nn_lds2[NN_BLKS];
+    \\    u32 b_nn_lds4[NN_BLKS];
+    \\    u32 b_nn_lds6[NN_BLKS];
+    \\    if (!TRANS_B) {
+    \\        #pragma unroll
+    \\        for (u32 b = 0u; b < NN_BLKS; ++b) {
+    \\            u32 pb = tid + b * THREADS;
+    \\            if (NN_USE_4X8) {
+    \\                u32 kp = pb / B_N8;
+    \\                u32 nc = pb - kp * B_N8;
+    \\                u32 k0 = kp << 2;
+    \\                u32 n0 = nc << 3;
+    \\                u32 k_chunk = k0 >> 3;
+    \\                u32 k_sub = k0 & 7u;
+    \\                b_nn_voff[b] = k0 * N + n0;
+    \\                b_nn_lds0[b] = (n0 << 5) | (swizzle_c4(n0, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds2[b] = ((n0 + 2u) << 5) | (swizzle_c4(n0 + 2u, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds4[b] = ((n0 + 4u) << 5) | (swizzle_c4(n0 + 4u, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds6[b] = ((n0 + 6u) << 5) | (swizzle_c4(n0 + 6u, k_chunk) << 3) | k_sub;
+    \\            } else {
+    \\                u32 kp = pb / B_N4;
+    \\                u32 nc = pb - kp * B_N4;
+    \\                u32 k0 = NN_USE_4X4 ? (kp << 2) : (kp << 1);
+    \\                u32 n0 = nc << 2;
+    \\                u32 k_chunk = k0 >> 3;
+    \\                u32 k_sub = k0 & 7u;
+    \\                b_nn_voff[b] = k0 * N + n0;
+    \\                b_nn_lds0[b] = (n0 << 5) | (swizzle_c4(n0, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds2[b] = ((n0 + 2u) << 5) | (swizzle_c4(n0 + 2u, k_chunk) << 3) | k_sub;
+    \\                b_nn_lds4[b] = 0u;
+    \\                b_nn_lds6[b] = 0u;
+    \\            }
+    \\        }
+    \\    }
+    \\
+    \\    const u32 a_r0 = warp_m_base + idx16;
+    \\    const u32 b_r0 = warp_n_base + idx16;
+    \\    const u32 a_rd0 = (a_r0 << 5) | (swizzle_c4(a_r0, 0u) << 3);
+    \\    const u32 a_rd1 = (a_r0 << 5) | (swizzle_c4(a_r0, 1u) << 3);
+    \\    const u32 a_rd2 = (a_r0 << 5) | (swizzle_c4(a_r0, 2u) << 3);
+    \\    const u32 a_rd3 = (a_r0 << 5) | (swizzle_c4(a_r0, 3u) << 3);
+    \\    const u32 b_rd0 = (b_r0 << 5) | (swizzle_c4(b_r0, 0u) << 3);
+    \\    const u32 b_rd1 = (b_r0 << 5) | (swizzle_c4(b_r0, 1u) << 3);
+    \\    const u32 b_rd2 = (b_r0 << 5) | (swizzle_c4(b_r0, 2u) << 3);
+    \\    const u32 b_rd3 = (b_r0 << 5) | (swizzle_c4(b_r0, 3u) << 3);
+    \\
+    \\    u64 cur_iter = iter_start;
+    \\    while (cur_iter < iter_end) {
+    \\        if (cur_iter > iter_start) {
+    \\            __syncthreads();
+    \\        }
+    \\        const u32 tile_id = (u32)(cur_iter / (u64)K_iters);
+    \\        const u32 k_it_start = (u32)(cur_iter - (u64)tile_id * (u64)K_iters);
+    \\        const u64 rem_wg = iter_end - cur_iter;
+    \\        const u32 rem_tile = K_iters - k_it_start;
+    \\        const u32 k_it_len = (rem_wg < (u64)rem_tile) ? (u32)rem_wg : rem_tile;
+    \\        const u32 k_it_end = k_it_start + k_it_len;
+    \\
+    \\        // L2-friendly swizzled super-tile ordering (GROUP_M = 8)
+    \\        const u32 group_size = 8u;
+    \\        const u32 num_pid_in_group = group_size * grid_n;
+    \\        const u32 group_id = tile_id / num_pid_in_group;
+    \\        const u32 first_m = group_id * group_size;
+    \\        const u32 gm = (grid_m - first_m < group_size) ? (grid_m - first_m) : group_size;
+    \\        const u32 in_group = tile_id - group_id * num_pid_in_group;
+    \\        const u32 bm = first_m + (in_group % gm);
+    \\        const u32 bn = in_group / gm;
+    \\
+    \\        const u64 k_elem_start = (u64)k_it_start << 5;
+    \\        const u16* a_base = A + (u64)(bm * BM) * K + k_elem_start;
+    \\        const u16* b_tn_base = B + (u64)(bn * BN) * K + k_elem_start;
+    \\        const u16* b_nn_base = B + k_elem_start * N + (u64)(bn * BN);
+    \\
+    \\        f32x8 acc[MT][NT];
+    \\        #pragma unroll
+    \\        for (u32 mt = 0u; mt < MT; ++mt) {
+    \\            #pragma unroll
+    \\            for (u32 nt = 0u; nt < NT; ++nt) {
+    \\                acc[mt][nt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    \\            }
+    \\        }
+    \\
+    \\        wmma_prologue_load<ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\            sA[0], sB[0], a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\            b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6
+    \\        );
+    \\        __syncthreads();
+    \\
+    \\        u32 rem = k_it_len - 1u;
+    \\        while (rem >= 2u) {
+    \\            wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\                sA[0], sB[0], sA[1], sB[1],
+    \\                a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\                b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6,
+    \\                a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
+    \\            );
+    \\            wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\                sA[1], sB[1], sA[0], sB[0],
+    \\                a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\                b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6,
+    \\                a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
+    \\            );
+    \\            rem -= 2u;
+    \\        }
+    \\        if (rem == 1u) {
+    \\            wmma_stage_step<MT, NT, ROW_STEP, A_LOADS, B_LOADS, NN_BLKS, TRANS_B, NN_USE_4X8, NN_USE_4X4>(
+    \\                sA[0], sB[0], sA[1], sB[1],
+    \\                a_base, b_tn_base, b_nn_base, a_voff, ab_lds_off0, k_row_step, N, b_nn_k_step,
+    \\                b_nn_voff, b_nn_lds0, b_nn_lds2, b_nn_lds4, b_nn_lds6,
+    \\                a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc
+    \\            );
+    \\            wmma_compute_tile<MT, NT>(sA[1], sB[1], a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc);
+    \\        } else {
+    \\            wmma_compute_tile<MT, NT>(sA[0], sB[0], a_rd0, a_rd1, a_rd2, a_rd3, b_rd0, b_rd1, b_rd2, b_rd3, acc);
+    \\        }
+    \\
+    \\        if (k_it_start == 0u && k_it_end == K_iters) {
+    \\            wmma_store_epilogue<MT, NT, OUT_F32>(D_raw, bm * BM + warp_m_base, bn * BN + warp_n_base, N, idx16, half, alpha, beta, acc);
+    \\        } else {
+    \\            const u32 slot = (single_slot != 0u) ? p : ((p << 1) + ((tile_id == first_tile_id) ? 0u : 1u));
+    \\            float* dst_tile = ws_partial + (u64)slot * (BM * BN);
+    \\            #pragma unroll
+    \\            for (u32 mt = 0u; mt < MT; ++mt) {
+    \\                #pragma unroll
+    \\                for (u32 nt = 0u; nt < NT; ++nt) {
+    \\                    const u32 n_loc = warp_n_base + nt * 16u + idx16;
+    \\                    #pragma unroll
+    \\                    for (u32 r = 0u; r < 8u; ++r) {
+    \\                        const u32 m_loc = warp_m_base + mt * 16u + half + 2u * r;
+    \\                        dst_tile[m_loc * BN + n_loc] = acc[mt][nt][r];
+    \\                    }
+    \\                }
+    \\            }
+    \\        }
+    \\        cur_iter += (u64)k_it_len;
+    \\    }
+    \\}
+    \\
+    \\// Deterministic Vectorized Stream-K Fixup Kernel (128-bit f32x4 MALL-hit loads -> coalesced D store)
+    \\template<u32 BM, u32 BN, bool OUT_F32>
+    \\__device__ __forceinline__ void wmma_sk_fixup_impl(
+    \\    const float* __restrict__ ws_partial,
+    \\    void* __restrict__ D_raw,
+    \\    u32 M,
+    \\    u32 N,
+    \\    u32 K_iters,
+    \\    u32 P,
+    \\    u32 single_slot,
+    \\    float alpha,
+    \\    float beta
+    \\) {
+    \\    const u32 grid_m = M / BM;
+    \\    const u32 grid_n = N / BN;
+    \\    const u32 T_tiles = grid_m * grid_n;
+    \\    const u32 tile_id = blockIdx.x;
+    \\    if (tile_id >= T_tiles) return;
+    \\
+    \\    const u64 total_iters = (u64)T_tiles * (u64)K_iters;
+    \\    const u64 t_start = (u64)tile_id * (u64)K_iters;
+    \\    const u64 t_end = t_start + (u64)K_iters;
+    \\    const u32 p_first = (u32)(((t_start + 1ULL) * (u64)P + total_iters - 1ULL) / total_iters) - 1u;
+    \\    const u32 p_last  = (u32)((t_end * (u64)P - 1ULL) / total_iters);
+    \\    if (p_first == p_last) return;
+    \\
+    \\    const u32 tid = threadIdx.x;
+    \\    const u32 n_parts = p_last - p_first + 1u;
+    \\    __shared__ u32 s_slots[192];
+    \\    if (tid < n_parts) {
+    \\        const u32 p = p_first + tid;
+    \\        if (single_slot != 0u) {
+    \\            s_slots[tid] = p;
+    \\        } else {
+    \\            const u64 p_start = ((u64)p * total_iters) / (u64)P;
+    \\            const u32 p_first_tile = (u32)(p_start / (u64)K_iters);
+    \\            s_slots[tid] = (p << 1) + ((tile_id == p_first_tile) ? 0u : 1u);
+    \\        }
+    \\    }
+    \\    __syncthreads();
+    \\
+    \\    const u32 group_size = 8u;
+    \\    const u32 num_pid_in_group = group_size * grid_n;
+    \\    const u32 group_id = tile_id / num_pid_in_group;
+    \\    const u32 first_m = group_id * group_size;
+    \\    const u32 gm = (grid_m - first_m < group_size) ? (grid_m - first_m) : group_size;
+    \\    const u32 in_group = tile_id - group_id * num_pid_in_group;
+    \\    const u32 bm = first_m + (in_group % gm);
+    \\    const u32 bn = in_group / gm;
+    \\
+    \\    constexpr u32 TILE_V4 = (BM * BN) >> 2;
+    \\    constexpr u32 BN4 = BN >> 2;
+    \\    const bool has_beta = (beta != 0.0f);
+    \\    const bool scale_alpha = (alpha != 1.0f);
+    \\    const u32 m_base = bm * BM;
+    \\    const u32 n_base = bn * BN;
+    \\
+    \\    for (u32 v = tid; v < TILE_V4; v += 256u) {
+    \\        f32x4 sum = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\        for (u32 k = 0u; k < n_parts; ++k) {
+    \\            const float* src = ws_partial + (u64)s_slots[k] * (BM * BN);
+    \\            sum += reinterpret_cast<const f32x4*>(src)[v];
+    \\        }
+    \\        if (scale_alpha) sum *= alpha;
+    \\
+    \\        const u32 m_loc = v / BN4;
+    \\        const u32 n_loc = (v - m_loc * BN4) << 2;
+    \\        const u64 d_off = (u64)(m_base + m_loc) * N + (u64)(n_base + n_loc);
+    \\
+    \\        if (OUT_F32) {
+    \\            float* Df = reinterpret_cast<float*>(D_raw);
+    \\            if (has_beta) {
+    \\                f32x4 old4 = *reinterpret_cast<const f32x4*>(Df + d_off);
+    \\                sum[0] = fmaf(beta, old4[0], sum[0]);
+    \\                sum[1] = fmaf(beta, old4[1], sum[1]);
+    \\                sum[2] = fmaf(beta, old4[2], sum[2]);
+    \\                sum[3] = fmaf(beta, old4[3], sum[3]);
+    \\            }
+    \\            *reinterpret_cast<f32x4*>(Df + d_off) = sum;
+    \\        } else {
+    \\            u16* D = reinterpret_cast<u16*>(D_raw);
+    \\            if (has_beta) {
+    \\                u32x2 old2 = *reinterpret_cast<const u32x2*>(D + d_off);
+    \\                sum[0] = fmaf(beta, __uint_as_float(old2[0] << 16), sum[0]);
+    \\                sum[1] = fmaf(beta, __uint_as_float(old2[0] & 0xffff0000u), sum[1]);
+    \\                sum[2] = fmaf(beta, __uint_as_float(old2[1] << 16), sum[2]);
+    \\                sum[3] = fmaf(beta, __uint_as_float(old2[1] & 0xffff0000u), sum[3]);
+    \\            }
+    \\            u32x2 out2;
+    \\            out2[0] = (u32)f32_to_bf16_fast(sum[0]) | ((u32)f32_to_bf16_fast(sum[1]) << 16);
+    \\            out2[1] = (u32)f32_to_bf16_fast(sum[2]) | ((u32)f32_to_bf16_fast(sum[3]) << 16);
+    \\            *reinterpret_cast<u32x2*>(D + d_off) = out2;
     \\        }
     \\    }
     \\}
@@ -719,6 +1140,24 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_128x96_w4_tn_f32(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
     \\    wmma_bf16_gemm_impl<128u, 96u, 2u, 2u, true, true>(A, B, D, M, N, K, alpha, beta);
     \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_96x128_w4_tn(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
+    \\    wmma_bf16_gemm_impl<96u, 128u, 2u, 2u, true, false>(A, B, D, M, N, K, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_96x128_w4_nn(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
+    \\    wmma_bf16_gemm_impl<96u, 128u, 2u, 2u, false, false>(A, B, D, M, N, K, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_96x128_w4_tn_f32(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
+    \\    wmma_bf16_gemm_impl<96u, 128u, 2u, 2u, true, true>(A, B, D, M, N, K, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256, 1) void wmma_bf16_128x192_w8_tn(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
+    \\    wmma_bf16_gemm_impl<128u, 192u, 2u, 4u, true, false>(A, B, D, M, N, K, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256, 1) void wmma_bf16_128x192_w8_nn(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
+    \\    wmma_bf16_gemm_impl<128u, 192u, 2u, 4u, false, false>(A, B, D, M, N, K, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256, 1) void wmma_bf16_128x192_w8_tn_f32(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
+    \\    wmma_bf16_gemm_impl<128u, 192u, 2u, 4u, true, true>(A, B, D, M, N, K, alpha, beta);
+    \\}
     \\extern "C" __global__ __launch_bounds__(64, 3) void wmma_bf16_64x96_w2_tn(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
     \\    wmma_bf16_gemm_impl<64u, 96u, 1u, 2u, true, false>(A, B, D, M, N, K, alpha, beta);
     \\}
@@ -730,6 +1169,51 @@ const CUSTOM_WMMA_GEMM_HIP_SRC: []const u8 =
     \\}
     \\extern "C" __global__ __launch_bounds__(64, 3) void wmma_bf16_48x96_w2_nn(const u16* A, const u16* B, void* D, u32 M, u32 N, u32 K, float alpha, float beta) {
     \\    wmma_bf16_gemm_impl<48u, 96u, 1u, 2u, false, false>(A, B, D, M, N, K, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_128x128_w4_tn(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<128u, 128u, 2u, 2u, true, false>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_128x128_w4_nn(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<128u, 128u, 2u, 2u, false, false>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_128x128_w4_tn_f32(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<128u, 128u, 2u, 2u, true, true>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_96x128_w4_tn(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<96u, 128u, 2u, 2u, true, false>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_96x128_w4_nn(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<96u, 128u, 2u, 2u, false, false>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_96x128_w4_tn_f32(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<96u, 128u, 2u, 2u, true, true>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_128x96_w4_tn(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<128u, 96u, 2u, 2u, true, false>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_128x96_w4_nn(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<128u, 96u, 2u, 2u, false, false>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(128, 2) void wmma_bf16_sk_128x96_w4_tn_f32(const u16* A, const u16* B, void* D, float* ws, u32 M, u32 N, u32 K, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_bf16_sk_impl<128u, 96u, 2u, 2u, true, true>(A, B, D, ws, M, N, K, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256) void wmma_sk_fixup_128x128_bf16(const float* ws, void* D, u32 M, u32 N, u32 K_iters, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_sk_fixup_impl<128u, 128u, false>(ws, D, M, N, K_iters, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256) void wmma_sk_fixup_128x128_f32(const float* ws, void* D, u32 M, u32 N, u32 K_iters, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_sk_fixup_impl<128u, 128u, true>(ws, D, M, N, K_iters, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256) void wmma_sk_fixup_96x128_bf16(const float* ws, void* D, u32 M, u32 N, u32 K_iters, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_sk_fixup_impl<96u, 128u, false>(ws, D, M, N, K_iters, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256) void wmma_sk_fixup_96x128_f32(const float* ws, void* D, u32 M, u32 N, u32 K_iters, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_sk_fixup_impl<96u, 128u, true>(ws, D, M, N, K_iters, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256) void wmma_sk_fixup_128x96_bf16(const float* ws, void* D, u32 M, u32 N, u32 K_iters, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_sk_fixup_impl<128u, 96u, false>(ws, D, M, N, K_iters, P, ss, alpha, beta);
+    \\}
+    \\extern "C" __global__ __launch_bounds__(256) void wmma_sk_fixup_128x96_f32(const float* ws, void* D, u32 M, u32 N, u32 K_iters, u32 P, u32 ss, float alpha, float beta) {
+    \\    wmma_sk_fixup_impl<128u, 96u, true>(ws, D, M, N, K_iters, P, ss, alpha, beta);
     \\}
 ;
 
@@ -999,6 +1483,53 @@ pub const HipBlasLt = struct {
         }
 
         if (!found_valid) return;
+        var best_custom: CustomWmmaKind = .none;
+        const is_out_bf16: bool = (key.dtype_c == HIP_R_16BF and key.dtype_d == HIP_R_16BF);
+        const is_out_f32: bool = (key.dtype_c == HIP_R_32F and key.dtype_d == HIP_R_32F);
+        const custom_eligible: bool =
+            best_ms < std.math.inf(f32) and
+            key.dtype_a == HIP_R_16BF and
+            key.dtype_b == HIP_R_16BF and
+            (is_out_bf16 or (is_out_f32 and key.trans_b)) and
+            key.compute_type == HIPBLAS_COMPUTE_32F and
+            !key.trans_a and
+            key.batch_count == 1 and
+            key.k >= 32 and
+            (key.k % 32) == 0 and
+            key.k <= 4_000_000 and
+            key.n <= 4_000_000 and
+            a_ptr != null and b_ptr != null and d_ptr != null and
+            ((@intFromPtr(a_ptr.?) | @intFromPtr(b_ptr.?) | @intFromPtr(d_ptr.?)) & 15) == 0;
+
+        if (custom_eligible and self.ensureCustomWmmaLoaded()) {
+            for (CUSTOM_WMMA_SPECS) |spec| {
+                if ((key.m % spec.bm) != 0 or (key.n % spec.bn) != 0) continue;
+                if (spec.is_stream_k) {
+                    const t_tiles = (key.m / spec.bm) * (key.n / spec.bn);
+                    if (t_tiles >= 384 or (t_tiles % 192) == 0) continue;
+                }
+                if (!self.launchCustomWmmaWithWs(spec.kind, key.trans_b, is_out_f32, @intCast(key.m), @intCast(key.n), @intCast(key.k), alpha_v, a_ptr.?, b_ptr.?, 0.0, d_ptr.?, ws_sub, ws_sub_bytes, null)) continue;
+
+                self.hip_ctx.eventRecord(self.ev_start, null) catch continue;
+                var ok_c = true;
+                for (0..2) |_| {
+                    if (!self.launchCustomWmmaWithWs(spec.kind, key.trans_b, is_out_f32, @intCast(key.m), @intCast(key.n), @intCast(key.k), alpha_v, a_ptr.?, b_ptr.?, 0.0, d_ptr.?, ws_sub, ws_sub_bytes, null)) {
+                        ok_c = false;
+                        break;
+                    }
+                }
+                if (!ok_c) continue;
+
+                self.hip_ctx.eventRecord(self.ev_stop, null) catch continue;
+                self.hip_ctx.eventSynchronize(self.ev_stop) catch continue;
+                const elapsed_ms = self.hip_ctx.eventElapsedTime(self.ev_start, self.ev_stop) catch continue;
+                if (elapsed_ms > 0.0 and elapsed_ms < best_ms) {
+                    best_ms = elapsed_ms;
+                    best_custom = spec.kind;
+                }
+            }
+        }
+
         const plan = CachedPlan{
             .desc = desc,
             .lay_first = lay_first,
@@ -1007,6 +1538,7 @@ pub const HipBlasLt = struct {
             .lay_d = lay_d,
             .algo = results[best_idx].algo,
             .workspace_needed = results[best_idx].workspace_size,
+            .custom_kind = best_custom,
         };
         self.plans.put(key, plan) catch return;
         keep_plan = true;
@@ -1194,7 +1726,7 @@ pub const HipBlasLt = struct {
             self.hip_ctx,
             self.allocator,
             CUSTOM_WMMA_GEMM_HIP_SRC,
-            "wmma_bf16_gemm_96cu_v2.hip",
+            "wmma_bf16_gemm_96cu_v3.hip",
             &.{},
         ) catch {
             self.custom_wmma.failed = true;
@@ -1219,10 +1751,31 @@ pub const HipBlasLt = struct {
             .{ .name = "wmma_bf16_128x96_w4_tn", .dst = &self.custom_wmma.fn_128x96_w4_tn },
             .{ .name = "wmma_bf16_128x96_w4_nn", .dst = &self.custom_wmma.fn_128x96_w4_nn },
             .{ .name = "wmma_bf16_128x96_w4_tn_f32", .dst = &self.custom_wmma.fn_128x96_w4_tn_f32 },
+            .{ .name = "wmma_bf16_96x128_w4_tn", .dst = &self.custom_wmma.fn_96x128_w4_tn },
+            .{ .name = "wmma_bf16_96x128_w4_nn", .dst = &self.custom_wmma.fn_96x128_w4_nn },
+            .{ .name = "wmma_bf16_96x128_w4_tn_f32", .dst = &self.custom_wmma.fn_96x128_w4_tn_f32 },
+            .{ .name = "wmma_bf16_128x192_w8_tn", .dst = &self.custom_wmma.fn_128x192_w8_tn },
+            .{ .name = "wmma_bf16_128x192_w8_nn", .dst = &self.custom_wmma.fn_128x192_w8_nn },
+            .{ .name = "wmma_bf16_128x192_w8_tn_f32", .dst = &self.custom_wmma.fn_128x192_w8_tn_f32 },
             .{ .name = "wmma_bf16_64x96_w2_tn", .dst = &self.custom_wmma.fn_64x96_w2_tn },
             .{ .name = "wmma_bf16_64x96_w2_nn", .dst = &self.custom_wmma.fn_64x96_w2_nn },
             .{ .name = "wmma_bf16_48x96_w2_tn", .dst = &self.custom_wmma.fn_48x96_w2_tn },
             .{ .name = "wmma_bf16_48x96_w2_nn", .dst = &self.custom_wmma.fn_48x96_w2_nn },
+            .{ .name = "wmma_bf16_sk_128x128_w4_tn", .dst = &self.custom_wmma.fn_sk_128x128_w4_tn },
+            .{ .name = "wmma_bf16_sk_128x128_w4_nn", .dst = &self.custom_wmma.fn_sk_128x128_w4_nn },
+            .{ .name = "wmma_bf16_sk_128x128_w4_tn_f32", .dst = &self.custom_wmma.fn_sk_128x128_w4_tn_f32 },
+            .{ .name = "wmma_bf16_sk_96x128_w4_tn", .dst = &self.custom_wmma.fn_sk_96x128_w4_tn },
+            .{ .name = "wmma_bf16_sk_96x128_w4_nn", .dst = &self.custom_wmma.fn_sk_96x128_w4_nn },
+            .{ .name = "wmma_bf16_sk_96x128_w4_tn_f32", .dst = &self.custom_wmma.fn_sk_96x128_w4_tn_f32 },
+            .{ .name = "wmma_bf16_sk_128x96_w4_tn", .dst = &self.custom_wmma.fn_sk_128x96_w4_tn },
+            .{ .name = "wmma_bf16_sk_128x96_w4_nn", .dst = &self.custom_wmma.fn_sk_128x96_w4_nn },
+            .{ .name = "wmma_bf16_sk_128x96_w4_tn_f32", .dst = &self.custom_wmma.fn_sk_128x96_w4_tn_f32 },
+            .{ .name = "wmma_sk_fixup_128x128_bf16", .dst = &self.custom_wmma.fn_sk_fixup_128x128_bf16 },
+            .{ .name = "wmma_sk_fixup_128x128_f32", .dst = &self.custom_wmma.fn_sk_fixup_128x128_f32 },
+            .{ .name = "wmma_sk_fixup_96x128_bf16", .dst = &self.custom_wmma.fn_sk_fixup_96x128_bf16 },
+            .{ .name = "wmma_sk_fixup_96x128_f32", .dst = &self.custom_wmma.fn_sk_fixup_96x128_f32 },
+            .{ .name = "wmma_sk_fixup_128x96_bf16", .dst = &self.custom_wmma.fn_sk_fixup_128x96_bf16 },
+            .{ .name = "wmma_sk_fixup_128x96_f32", .dst = &self.custom_wmma.fn_sk_fixup_128x96_f32 },
         };
         for (entries) |e| {
             e.dst.* = self.hip_ctx.moduleGetFunction(mod, e.name) catch {
@@ -1235,13 +1788,25 @@ pub const HipBlasLt = struct {
         return true;
     }
 
-    fn customWmmaFnAndSpec(self: *const HipBlasLt, kind: CustomWmmaKind, trans_b: bool, out_f32: bool) ?struct { func: hip.hipFunction_t, bm: u64, bn: u64, threads: u32 } {
+    fn customWmmaFnAndSpec(self: *const HipBlasLt, kind: CustomWmmaKind, trans_b: bool, out_f32: bool) ?struct {
+        func: hip.hipFunction_t,
+        fixup: hip.hipFunction_t = null,
+        bm: u64,
+        bn: u64,
+        threads: u32,
+        is_stream_k: bool = false,
+    } {
         if (out_f32) {
             if (!trans_b) return null;
             return switch (kind) {
                 .t96x96_w4 => .{ .func = self.custom_wmma.fn_96x96_w4_tn_f32, .bm = 96, .bn = 96, .threads = 128 },
                 .t128x128_w4 => .{ .func = self.custom_wmma.fn_128x128_w4_tn_f32, .bm = 128, .bn = 128, .threads = 128 },
                 .t128x96_w4 => .{ .func = self.custom_wmma.fn_128x96_w4_tn_f32, .bm = 128, .bn = 96, .threads = 128 },
+                .t96x128_w4 => .{ .func = self.custom_wmma.fn_96x128_w4_tn_f32, .bm = 96, .bn = 128, .threads = 128 },
+                .t128x192_w8 => .{ .func = self.custom_wmma.fn_128x192_w8_tn_f32, .bm = 128, .bn = 192, .threads = 256 },
+                .sk_128x128_w4 => .{ .func = self.custom_wmma.fn_sk_128x128_w4_tn_f32, .fixup = self.custom_wmma.fn_sk_fixup_128x128_f32, .bm = 128, .bn = 128, .threads = 128, .is_stream_k = true },
+                .sk_96x128_w4 => .{ .func = self.custom_wmma.fn_sk_96x128_w4_tn_f32, .fixup = self.custom_wmma.fn_sk_fixup_96x128_f32, .bm = 96, .bn = 128, .threads = 128, .is_stream_k = true },
+                .sk_128x96_w4 => .{ .func = self.custom_wmma.fn_sk_128x96_w4_tn_f32, .fixup = self.custom_wmma.fn_sk_fixup_128x96_f32, .bm = 128, .bn = 96, .threads = 128, .is_stream_k = true },
                 else => null,
             };
         }
@@ -1253,12 +1818,17 @@ pub const HipBlasLt = struct {
             .t192x96_w6 => .{ .func = if (trans_b) self.custom_wmma.fn_192x96_w6_tn else self.custom_wmma.fn_192x96_w6_nn, .bm = 192, .bn = 96, .threads = 192 },
             .t128x128_w4 => .{ .func = if (trans_b) self.custom_wmma.fn_128x128_w4_tn else self.custom_wmma.fn_128x128_w4_nn, .bm = 128, .bn = 128, .threads = 128 },
             .t128x96_w4 => .{ .func = if (trans_b) self.custom_wmma.fn_128x96_w4_tn else self.custom_wmma.fn_128x96_w4_nn, .bm = 128, .bn = 96, .threads = 128 },
+            .t96x128_w4 => .{ .func = if (trans_b) self.custom_wmma.fn_96x128_w4_tn else self.custom_wmma.fn_96x128_w4_nn, .bm = 96, .bn = 128, .threads = 128 },
+            .t128x192_w8 => .{ .func = if (trans_b) self.custom_wmma.fn_128x192_w8_tn else self.custom_wmma.fn_128x192_w8_nn, .bm = 128, .bn = 192, .threads = 256 },
             .t64x96_w2 => .{ .func = if (trans_b) self.custom_wmma.fn_64x96_w2_tn else self.custom_wmma.fn_64x96_w2_nn, .bm = 64, .bn = 96, .threads = 64 },
             .t48x96_w2 => .{ .func = if (trans_b) self.custom_wmma.fn_48x96_w2_tn else self.custom_wmma.fn_48x96_w2_nn, .bm = 48, .bn = 96, .threads = 64 },
+            .sk_128x128_w4 => .{ .func = if (trans_b) self.custom_wmma.fn_sk_128x128_w4_tn else self.custom_wmma.fn_sk_128x128_w4_nn, .fixup = self.custom_wmma.fn_sk_fixup_128x128_bf16, .bm = 128, .bn = 128, .threads = 128, .is_stream_k = true },
+            .sk_96x128_w4 => .{ .func = if (trans_b) self.custom_wmma.fn_sk_96x128_w4_tn else self.custom_wmma.fn_sk_96x128_w4_nn, .fixup = self.custom_wmma.fn_sk_fixup_96x128_bf16, .bm = 96, .bn = 128, .threads = 128, .is_stream_k = true },
+            .sk_128x96_w4 => .{ .func = if (trans_b) self.custom_wmma.fn_sk_128x96_w4_tn else self.custom_wmma.fn_sk_128x96_w4_nn, .fixup = self.custom_wmma.fn_sk_fixup_128x96_bf16, .bm = 128, .bn = 96, .threads = 128, .is_stream_k = true },
         };
     }
 
-    fn launchCustomWmma(
+    fn launchCustomWmmaWithWs(
         self: *const HipBlasLt,
         kind: CustomWmmaKind,
         trans_b: bool,
@@ -1271,6 +1841,8 @@ pub const HipBlasLt = struct {
         b_ptr: *const anyopaque,
         beta: f32,
         d_ptr: *anyopaque,
+        ws_ptr: ?*anyopaque,
+        ws_bytes: usize,
         stream: hip.hipStream_t,
     ) bool {
         const info = self.customWmmaFnAndSpec(kind, trans_b, out_f32) orelse return false;
@@ -1282,6 +1854,76 @@ pub const HipBlasLt = struct {
         const grid_n = n / info.bn;
         const total_blocks = grid_m * grid_n;
         if (total_blocks == 0 or total_blocks > std.math.maxInt(u32)) return false;
+
+        if (info.is_stream_k) {
+            if (info.fixup == null or ws_ptr == null) return false;
+            if ((@intFromPtr(ws_ptr.?) & 15) != 0) return false;
+            const k_iters: u64 = @intCast(k / 32);
+            const t_tiles: u64 = @intCast(total_blocks);
+            const total_iters: u64 = t_tiles * k_iters;
+            const p_wgs: u32 = 192;
+            if (total_iters < p_wgs or t_tiles > 65535) return false;
+
+            const single_slot_bool: bool = ((total_iters % p_wgs) == 0) and ((k_iters % (total_iters / p_wgs)) == 0);
+            const slots: usize = if (single_slot_bool) p_wgs else (2 * p_wgs);
+            const needed_ws: usize = slots * @as(usize, @intCast(info.bm * info.bn)) * @sizeOf(f32);
+            if (ws_bytes < needed_ws) return false;
+
+            var a_p = a_ptr;
+            var b_p = b_ptr;
+            var d_p = d_ptr;
+            var w_p = ws_ptr.?;
+            var m_u: u32 = @intCast(m);
+            var n_u: u32 = @intCast(n);
+            var k_u: u32 = @intCast(k);
+            var p_u: u32 = p_wgs;
+            var ss_u: u32 = if (single_slot_bool) 1 else 0;
+            var alpha_v: f32 = alpha;
+            var beta_v: f32 = beta;
+            var params_gemm = [_]?*anyopaque{
+                @ptrCast(&a_p),
+                @ptrCast(&b_p),
+                @ptrCast(&d_p),
+                @ptrCast(&w_p),
+                @ptrCast(&m_u),
+                @ptrCast(&n_u),
+                @ptrCast(&k_u),
+                @ptrCast(&p_u),
+                @ptrCast(&ss_u),
+                @ptrCast(&alpha_v),
+                @ptrCast(&beta_v),
+            };
+            self.hip_ctx.launchKernel(
+                info.func,
+                .{ p_wgs, 1, 1 },
+                .{ info.threads, 1, 1 },
+                0,
+                stream,
+                &params_gemm,
+            ) catch return false;
+
+            var ki_u: u32 = @intCast(k_iters);
+            var params_fixup = [_]?*anyopaque{
+                @ptrCast(&w_p),
+                @ptrCast(&d_p),
+                @ptrCast(&m_u),
+                @ptrCast(&n_u),
+                @ptrCast(&ki_u),
+                @ptrCast(&p_u),
+                @ptrCast(&ss_u),
+                @ptrCast(&alpha_v),
+                @ptrCast(&beta_v),
+            };
+            self.hip_ctx.launchKernel(
+                info.fixup,
+                .{ @intCast(total_blocks), 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                stream,
+                &params_fixup,
+            ) catch return false;
+            return true;
+        }
 
         var a_p = a_ptr;
         var b_p = b_ptr;
@@ -1310,6 +1952,39 @@ pub const HipBlasLt = struct {
             &params,
         ) catch return false;
         return true;
+    }
+
+    fn launchCustomWmma(
+        self: *const HipBlasLt,
+        kind: CustomWmmaKind,
+        trans_b: bool,
+        out_f32: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a_ptr: *const anyopaque,
+        b_ptr: *const anyopaque,
+        beta: f32,
+        d_ptr: *anyopaque,
+        stream: hip.hipStream_t,
+    ) bool {
+        return self.launchCustomWmmaWithWs(
+            kind,
+            trans_b,
+            out_f32,
+            m,
+            n,
+            k,
+            alpha,
+            a_ptr,
+            b_ptr,
+            beta,
+            d_ptr,
+            self.workspace,
+            self.workspace_bytes,
+            stream,
+        );
     }
 
     pub fn getVersion(self: *const HipBlasLt) Error!c_int {
@@ -1551,6 +2226,10 @@ pub const HipBlasLt = struct {
             if (custom_eligible and self.ensureCustomWmmaLoaded()) {
                 for (CUSTOM_WMMA_SPECS) |spec| {
                     if ((key.m % spec.bm) != 0 or (key.n % spec.bn) != 0) continue;
+                    if (spec.is_stream_k) {
+                        const t_tiles = (key.m / spec.bm) * (key.n / spec.bn);
+                        if (t_tiles >= 384 or (t_tiles % 192) == 0) continue;
+                    }
                     // 1 warmup launch
                     if (!self.launchCustomWmma(spec.kind, key.trans_b, is_out_f32, @intCast(key.m), @intCast(key.n), @intCast(key.k), alpha_v, a_ptr.?, b_ptr.?, 0.0, d_ptr.?, stream)) continue;
 
