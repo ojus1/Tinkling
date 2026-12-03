@@ -234,6 +234,7 @@ const HelperKernels = struct {
     fn_moe_batch_dedup_experts: rocm.hip.hipFunction_t,
     fn_moe_router_topk_dedup_b: rocm.hip.hipFunction_t,
     fn_moe_decode_w13_swiglu_dedup_b: rocm.hip.hipFunction_t,
+    fn_moe_decode_w13_swiglu_dedup_b_r3: rocm.hip.hipFunction_t,
     fn_moe_decode_w2_reduce_dedup_b: rocm.hip.hipFunction_t,
     fn_attn_prep_kv_b: rocm.hip.hipFunction_t,
     fn_flash_attn_decode_graph_b: rocm.hip.hipFunction_t,
@@ -309,6 +310,7 @@ const HelperKernels = struct {
             .fn_moe_batch_dedup_experts = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_batch_dedup_experts"),
             .fn_moe_router_topk_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_router_topk_dedup_b"),
             .fn_moe_decode_w13_swiglu_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w13_swiglu_dedup_b"),
+            .fn_moe_decode_w13_swiglu_dedup_b_r3 = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w13_swiglu_dedup_b_r3"),
             .fn_moe_decode_w2_reduce_dedup_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "moe_decode_w2_reduce_dedup_b"),
             .fn_attn_prep_kv_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "attn_prep_kv_b"),
             .fn_flash_attn_decode_graph_b = try hip_ctx.moduleGetFunction(attn_ops_mod, "flash_attn_decode_graph_b"),
@@ -1549,8 +1551,8 @@ const HelperKernels = struct {
         M_vdyn: u32,
         stream: rocm.hip.hipStream_t,
     ) !void {
-        const gx: u32 = ((M_q + 15) / 16) + ((M_gate + 15) / 16) + ((M_r + 15) / 16) + ((M_sink + 15) / 16) +
-            ((M_k + 15) / 16) + ((M_v + 15) / 16) + ((M_kdyn + 15) / 16) + ((M_vdyn + 15) / 16);
+        const gx: u32 = ((M_q + 23) / 24) + ((M_gate + 23) / 24) + ((M_r + 23) / 24) + ((M_sink + 23) / 24) +
+            ((M_k + 23) / 24) + ((M_v + 23) / 24) + ((M_kdyn + 23) / 24) + ((M_vdyn + 23) / 24);
         if (B == 0 or gx == 0) return;
         var p_xq = x_q;
         var p_xk = x_k;
@@ -1896,9 +1898,9 @@ const HelperKernels = struct {
             @ptrCast(&a_b),   @ptrCast(&a_d),   @ptrCast(&a_i),   @ptrCast(&a_k),
             @ptrCast(&a_fmt), @ptrCast(&a_den), @ptrCast(&a_gc),  @ptrCast(&a_uc),
         };
-        const gx: u32 = @intCast((@as(usize, @intCast(I)) + 7) / 8);
+        const gx: u32 = @intCast((@as(usize, @intCast(I)) + 23) / 24);
         const gy: u32 = B * @as(u32, @intCast(K_top));
-        try self.hip_ctx.launchKernel(self.fn_moe_decode_w13_swiglu_dedup_b, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+        try self.hip_ctx.launchKernel(self.fn_moe_decode_w13_swiglu_dedup_b_r3, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
     fn moeDecodeW2ReduceDedupB(
