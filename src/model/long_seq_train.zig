@@ -45,10 +45,59 @@ const HostSlab = struct {
     }
 };
 
+extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
+const POSIX_FADV_DONTNEED: c_int = 4;
+
+fn readMemAvailableBytes() ?usize {
+    const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    const text = buf[0..@intCast(n)];
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+            var toks = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+            if (toks.next()) |kb_str| {
+                const kb = std.fmt.parseInt(usize, kb_str, 10) catch return null;
+                return kb * 1024;
+            }
+        }
+    }
+    return null;
+}
+
+fn pwriteAll(fd: c_int, buf: [*]const u8, len: usize, base_offset: usize) !void {
+    var done: usize = 0;
+    while (done < len) {
+        const n = std.c.pwrite(fd, buf + done, len - done, @intCast(base_offset + done));
+        if (n <= 0) return error.LongSeqSpillIoError;
+        done += @intCast(n);
+    }
+    _ = posix_fadvise(fd, @intCast(base_offset), @intCast(len), POSIX_FADV_DONTNEED);
+}
+
+fn preadAll(fd: c_int, buf: [*]u8, len: usize, base_offset: usize) !void {
+    var done: usize = 0;
+    while (done < len) {
+        const n = std.c.pread(fd, buf + done, len - done, @intCast(base_offset + done));
+        if (n <= 0) return error.LongSeqSpillIoError;
+        done += @intCast(n);
+    }
+}
+
 /// Host-side bank for `[T_total, D]` forward activations (`h_slots`, FP32 for <=32K or BF16 for >32K)
 /// and FP32 reverse-mode gradients (`d_slots`).
+/// Automatically spills `h_slots` to an unlinked NVMe temp file (`pread`/`pwrite` + `POSIX_FADV_DONTNEED`)
+/// whenever keeping both `h_slots` and `d_slots` in RAM would leave < 18 GiB headroom for the host OS/desktop,
+/// preventing `systemd-oomd` desktop kills on 64 GiB workstations!
 const HostSeqBank = struct {
+    allocator: std.mem.Allocator,
     slab: HostSlab,
+    h_spill_fd: c_int = -1,
+    h_io_buf: []u8 = &.{},
     T_total: u32,
     D: u32,
     h_is_bf16: bool,
@@ -62,11 +111,65 @@ const HostSeqBank = struct {
         const h_elem: usize = if (h_is_bf16) @sizeOf(u16) else @sizeOf(f32);
         const h_slot_bytes = std.mem.alignForward(usize, @as(usize, T_total) * D * h_elem, 4096);
         const d_slot_bytes = std.mem.alignForward(usize, @as(usize, T_total) * D * @sizeOf(f32), 4096);
-        const d_base_off = n_h * h_slot_bytes;
-        const total = d_base_off + n_d * d_slot_bytes;
+        const h_total = n_h * h_slot_bytes;
+        const d_total = n_d * d_slot_bytes;
+
+        const DESKTOP_HEADROOM_SPILL: usize = 18 * 1024 * 1024 * 1024; // Leave >=18 GiB RAM free before spilling h_slots
+        const DESKTOP_HEADROOM_HARD: usize = 10 * 1024 * 1024 * 1024;  // Hard >=10 GiB safety floor
+        const BWD_SLAB_RESERVE: usize = 4 * 1024 * 1024 * 1024;        // ~3.2 GiB bwd_slab + misc
+
+        var spill_h = false;
+        if (readMemAvailableBytes()) |avail| {
+            if (h_total > 256 * 1024 * 1024 and (h_total + d_total + BWD_SLAB_RESERVE + DESKTOP_HEADROOM_SPILL > avail)) {
+                spill_h = true;
+            }
+            const ram_needed = (if (spill_h) 0 else h_total) + d_total + BWD_SLAB_RESERVE;
+            if (d_total > 256 * 1024 * 1024 and (ram_needed + DESKTOP_HEADROOM_HARD > avail)) {
+                std.log.err("[long_seq_train] Refusing {d:.2} GiB allocation with only {d:.2} GiB MemAvailable (protecting OS/desktop from OOM)", .{
+                    @as(f64, @floatFromInt(ram_needed)) / (1024.0 * 1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(avail)) / (1024.0 * 1024.0 * 1024.0),
+                });
+                return error.InsufficientHostRam;
+            }
+        }
+
+        var h_spill_fd: c_int = -1;
+        var h_io_buf: []u8 = &.{};
+        if (spill_h) {
+            var path_buf: [128]u8 = @splat(0);
+            const path = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/tmp/inkling_long_h_{d}_{d}.bin", .{
+                std.c.getpid(), @intFromPtr(&path_buf),
+            }) catch return error.LongSeqSpillIoError;
+            path_buf[path.len] = 0;
+            const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+            const fd = std.c.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            if (fd < 0) return error.LongSeqSpillIoError;
+            _ = std.c.unlink(path_z);
+            if (std.c.ftruncate(fd, @intCast(@max(h_total, 4096))) != 0) {
+                _ = std.c.close(fd);
+                return error.LongSeqSpillIoError;
+            }
+            h_spill_fd = fd;
+            const max_chunk_bytes = @as(usize, @min(T_total, 4096)) * D * h_elem;
+            h_io_buf = try allocator.alloc(u8, @max(max_chunk_bytes, 4096));
+            std.log.info("[long_seq_train] Auto-spilling {d:.2} GiB forward h_slots to NVMe (keeping only {d:.2} GiB d_slots in RAM for OOM safety)", .{
+                @as(f64, @floatFromInt(h_total)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(d_total)) / (1024.0 * 1024.0 * 1024.0),
+            });
+        }
+        errdefer {
+            if (h_io_buf.len > 0) allocator.free(h_io_buf);
+            if (h_spill_fd >= 0) _ = std.c.close(h_spill_fd);
+        }
+
+        const d_base_off = if (spill_h) 0 else h_total;
+        const total = d_base_off + d_total;
         const slab = try HostSlab.init(allocator, total);
         return .{
+            .allocator = allocator,
             .slab = slab,
+            .h_spill_fd = h_spill_fd,
+            .h_io_buf = h_io_buf,
             .T_total = T_total,
             .D = D,
             .h_is_bf16 = h_is_bf16,
@@ -80,11 +183,18 @@ const HostSeqBank = struct {
 
     fn deinit(self: *HostSeqBank) void {
         self.slab.deinit();
+        if (self.h_io_buf.len > 0) self.allocator.free(self.h_io_buf);
+        if (self.h_spill_fd >= 0) _ = std.c.close(self.h_spill_fd);
+    }
+
+    fn hChunkOffset(self: *const HostSeqBank, slot: usize, c0: u32) usize {
+        const elem: usize = if (self.h_is_bf16) @sizeOf(u16) else @sizeOf(f32);
+        return slot * self.h_slot_bytes + @as(usize, c0) * self.D * elem;
     }
 
     fn hChunkBytes(self: *const HostSeqBank, slot: usize, c0: u32, c_len: u32) []u8 {
         const elem: usize = if (self.h_is_bf16) @sizeOf(u16) else @sizeOf(f32);
-        const off = slot * self.h_slot_bytes + @as(usize, c0) * self.D * elem;
+        const off = self.hChunkOffset(slot, c0);
         return self.slab.bytes[off .. off + @as(usize, c_len) * self.D * elem];
     }
 
@@ -123,13 +233,22 @@ const HostSeqBank = struct {
         dst_gpu_f32: *anyopaque,
         scratch_bf16: ?*anyopaque,
     ) !void {
-        const src_b = self.hChunkBytes(slot, c0, c_len);
+        const elem: usize = if (self.h_is_bf16) @sizeOf(u16) else @sizeOf(f32);
+        const n_bytes = @as(usize, c_len) * self.D * elem;
+        const src_b: []u8 = if (self.h_spill_fd >= 0) blk: {
+            try preadAll(self.h_spill_fd, self.h_io_buf.ptr, n_bytes, self.hChunkOffset(slot, c0));
+            break :blk self.h_io_buf[0..n_bytes];
+        } else self.hChunkBytes(slot, c0, c_len);
+
         if (self.h_is_bf16) {
             const tmp = scratch_bf16.?;
             try engine.hip_ctx.memcpyAsync(tmp, @ptrCast(src_b.ptr), src_b.len, .HostToDevice, engine.compute_stream);
             try engine.moe.bf16ToFp32(tmp, dst_gpu_f32, @as(usize, c_len) * self.D, engine.compute_stream);
         } else {
             try engine.hip_ctx.memcpyAsync(dst_gpu_f32, @ptrCast(src_b.ptr), src_b.len, .HostToDevice, engine.compute_stream);
+        }
+        if (self.h_spill_fd >= 0) {
+            try engine.hip_ctx.streamSynchronize(engine.compute_stream);
         }
     }
 
@@ -142,7 +261,9 @@ const HostSeqBank = struct {
         src_gpu_f32: *const anyopaque,
         scratch_bf16: ?*anyopaque,
     ) !void {
-        const dst_b = self.hChunkBytes(slot, c0, c_len);
+        const elem: usize = if (self.h_is_bf16) @sizeOf(u16) else @sizeOf(f32);
+        const n_bytes = @as(usize, c_len) * self.D * elem;
+        const dst_b: []u8 = if (self.h_spill_fd >= 0) self.h_io_buf[0..n_bytes] else self.hChunkBytes(slot, c0, c_len);
         if (self.h_is_bf16) {
             const tmp = scratch_bf16.?;
             try engine.moe.fp32ToBf16(src_gpu_f32, tmp, @as(usize, c_len) * self.D, engine.compute_stream);
@@ -151,6 +272,9 @@ const HostSeqBank = struct {
             try engine.hip_ctx.memcpyAsync(@ptrCast(dst_b.ptr), src_gpu_f32, dst_b.len, .DeviceToHost, engine.compute_stream);
         }
         try engine.hip_ctx.streamSynchronize(engine.compute_stream);
+        if (self.h_spill_fd >= 0) {
+            try pwriteAll(self.h_spill_fd, dst_b.ptr, n_bytes, self.hChunkOffset(slot, c0));
+        }
     }
 
     fn uploadBlocksChunkF32(
