@@ -154,11 +154,13 @@ pub const DsparkEngine = struct {
     fn_m3_gemm_bf16: hip.hipFunction_t,
     fn_m3_gate_up_swiglu_bf16: hip.hipFunction_t,
     fn_fuse_hidden_out: hip.hipFunction_t,
+    fn_rnn_gates_fuse_hidden_out_k0: hip.hipFunction_t,
     fn_smallm_gemm_bf16_to_f32: hip.hipFunction_t,
     fn_m3_gemm_bf16_to_f32: hip.hipFunction_t,
     fn_m3_lm_head_fused_k0: hip.hipFunction_t,
     fn_smallm_kv_ctx_bf16: hip.hipFunction_t,
     fn_smallm_kv_ctx_3layer: hip.hipFunction_t,
+    fn_kv_ctx_wmma_3layer: hip.hipFunction_t,
     fn_rnn_proj_gemv: hip.hipFunction_t,
     fn_rnn_static_m3: hip.hipFunction_t,
     fn_rnn_dyn_gemv: hip.hipFunction_t,
@@ -479,11 +481,13 @@ pub const DsparkEngine = struct {
             .fn_m3_gemm_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_m3_gemm_bf16"),
             .fn_m3_gate_up_swiglu_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_m3_gate_up_swiglu_bf16"),
             .fn_fuse_hidden_out = try hip_ctx.moduleGetFunction(mod, "dspark_fuse_hidden_out"),
+            .fn_rnn_gates_fuse_hidden_out_k0 = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_gates_fuse_hidden_out_k0"),
             .fn_smallm_gemm_bf16_to_f32 = try hip_ctx.moduleGetFunction(mod, "dspark_smallm_gemm_bf16_to_f32"),
             .fn_m3_gemm_bf16_to_f32 = try hip_ctx.moduleGetFunction(mod, "dspark_m3_gemm_bf16_to_f32"),
             .fn_m3_lm_head_fused_k0 = try hip_ctx.moduleGetFunction(mod, "dspark_m3_lm_head_fused_k0"),
             .fn_smallm_kv_ctx_bf16 = try hip_ctx.moduleGetFunction(mod, "dspark_smallm_kv_ctx_bf16"),
             .fn_smallm_kv_ctx_3layer = try hip_ctx.moduleGetFunction(mod, "dspark_smallm_kv_ctx_3layer"),
+            .fn_kv_ctx_wmma_3layer = try hip_ctx.moduleGetFunction(mod, "dspark_kv_ctx_wmma_3layer"),
             .fn_rnn_proj_gemv = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_proj_gemv"),
             .fn_rnn_static_m3 = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_static_m3"),
             .fn_rnn_dyn_gemv = try hip_ctx.moduleGetFunction(mod, "dspark_rnn_dyn_gemv"),
@@ -934,9 +938,13 @@ pub const DsparkEngine = struct {
 
         // 2. K/V context projections across all 3 layers
         const use_fused_3l = (T <= 8 and (D % 8 == 0));
+        const use_wmma_3l = (!use_fused_3l and (D % 32 == 0) and (kv_dim % 64 == 0));
         if (use_fused_3l) {
             // 768 WGs across all 96 CUs simultaneously; writes V directly into draft kv_v[0..2]!
             try self.launchSmallMKvCtx3Layer(self.ctx_mix_gpu.?, self.ctx_k_gpu.?, null, pos_offset, T, kv_dim, D, stream);
+        } else if (use_wmma_3l) {
+            // 1-launch RDNA3 Wave32 WMMA across all 3 layers (zero cold hipBLASLt heuristic stalls, direct V ring scatter!)
+            try self.launchKvCtxWmma3Layer(self.ctx_mix_gpu.?, self.ctx_k_gpu.?, null, pos_offset, T, kv_dim, D, stream);
         } else {
             const mix_stride_bytes = @as(usize, T) * D * @sizeOf(u16);
             const kv_stride_bytes = @as(usize, T) * kv_dim * @sizeOf(u16);
@@ -956,7 +964,7 @@ pub const DsparkEngine = struct {
             null,
             pos_offset,
             T,
-            if (use_fused_3l) 0 else 1,
+            if (use_fused_3l or use_wmma_3l) 0 else 1,
             stream,
         );
 
@@ -1077,9 +1085,14 @@ pub const DsparkEngine = struct {
             const tok1_ptr = hip.ptrAdd(self.draft_toks_gpu, @sizeOf(u32)).?;
 
             try self.launchRnnStaticM3(tok0_ptr, dh_row1, stream);
-            try self.launchRnnGates(self.rnn_state_a_gpu, self.rnn_state_b_gpu, null, null, null, stream);
-            // Reuse block_norm_gpu[0..D) as eff_h0 scratch (zero extra VRAM!)
-            try self.launchFuseHiddenOut(dh_row1, self.rnn_latent_gpu, self.block_norm_gpu, stream);
+            if (self.cfg.markov_rank == 256) {
+                // Fused k=0 RNN gates (state_in == 0) + hidden_out projection in 1 launch (zero global latent round-trip!)
+                try self.launchRnnGatesFuseHiddenOutK0(self.rnn_state_b_gpu, dh_row1, self.block_norm_gpu, stream);
+            } else {
+                try self.launchRnnGates(self.rnn_state_a_gpu, self.rnn_state_b_gpu, null, null, null, stream);
+                // Reuse block_norm_gpu[0..D) as eff_h0 scratch (zero extra VRAM!)
+                try self.launchFuseHiddenOut(dh_row1, self.rnn_latent_gpu, self.block_norm_gpu, stream);
+            }
             const lm_blocks = try self.launchM3LmHeadFusedK0I8(self.block_norm_gpu, dh_row2, self.lm_head_i8_gpu, self.lm_head_scale_gpu, self.fold_b_gpu, self.base_logits_f32_gpu, V, D, stream);
             try self.launchArgmaxStage2M3(lm_blocks, tok1_ptr, self.prune_seed_idx_gpu, stream);
 
@@ -1501,6 +1514,19 @@ pub const DsparkEngine = struct {
         try self.hip_ctx.launchKernel(self.fn_fuse_hidden_out, .{ (self.cfg.hidden_size + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
     }
 
+    fn launchRnnGatesFuseHiddenOutK0(self: *const DsparkEngine, state_out: *anyopaque, draft_h1: *const anyopaque, out_h0: *anyopaque, stream: hip.hipStream_t) !void {
+        var a0: *const anyopaque = self.rnn_proj_out_gpu;
+        var a1 = state_out;
+        var a2 = self.rnn_latent_gpu;
+        var a3 = draft_h1;
+        var a4: *const anyopaque = self.hidden_out_w_gpu;
+        var a5: *const anyopaque = self.hidden_out_b_gpu;
+        var a6 = out_h0;
+        var a7 = self.cfg.hidden_size;
+        var params = [_]?*anyopaque{ @ptrCast(&a0), @ptrCast(&a1), @ptrCast(&a2), @ptrCast(&a3), @ptrCast(&a4), @ptrCast(&a5), @ptrCast(&a6), @ptrCast(&a7) };
+        try self.hip_ctx.launchKernel(self.fn_rnn_gates_fuse_hidden_out_k0, .{ (self.cfg.hidden_size + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, stream, &params);
+    }
+
     fn launchM3LmHeadFusedK0(self: *const DsparkEngine, x0: *const anyopaque, x12: *const anyopaque, w: *const anyopaque, bias: ?*const anyopaque, y12: *anyopaque, N: u32, K: u32, stream: hip.hipStream_t) !void {
         var a0 = x0;
         var a1 = x12;
@@ -1544,6 +1570,37 @@ pub const DsparkEngine = struct {
         };
         const smem_bytes: u32 = M * K * @sizeOf(u16);
         try self.hip_ctx.launchKernel(self.fn_smallm_kv_ctx_3layer, .{ (2 * N_kv + 7) / 8, 3, 1 }, .{ 256, 1, 1 }, smem_bytes, stream, &params);
+    }
+
+    fn launchKvCtxWmma3Layer(self: *const DsparkEngine, x_3l: *const anyopaque, k_out_3l: *anyopaque, pos_offset_ptr: ?*const anyopaque, pos_offset_val: u32, T: u32, N_kv: u32, K: u32, stream: hip.hipStream_t) !void {
+        var a0 = x_3l;
+        var a1: *const anyopaque = self.layers[0].k_proj_ctx.?;
+        var a2: *const anyopaque = self.layers[1].k_proj_ctx.?;
+        var a3: *const anyopaque = self.layers[2].k_proj_ctx.?;
+        var a4: *const anyopaque = self.layers[0].v_proj_ctx.?;
+        var a5: *const anyopaque = self.layers[1].v_proj_ctx.?;
+        var a6: *const anyopaque = self.layers[2].v_proj_ctx.?;
+        var a7 = k_out_3l;
+        var a8 = self.kv_v[0];
+        var a9 = self.kv_v[1];
+        var a10 = self.kv_v[2];
+        var a11 = self.kv_cap[0];
+        var a12 = self.kv_cap[1];
+        var a13 = self.kv_cap[2];
+        var a14: ?*const anyopaque = pos_offset_ptr;
+        var a15 = pos_offset_val;
+        var a16 = T;
+        var a17 = N_kv;
+        var a18 = K;
+        var params = [_]?*anyopaque{
+            @ptrCast(&a0),  @ptrCast(&a1),  @ptrCast(&a2),  @ptrCast(&a3),  @ptrCast(&a4),  @ptrCast(&a5),
+            @ptrCast(&a6),  @ptrCast(&a7),  @ptrCast(&a8),  @ptrCast(&a9),  @ptrCast(&a10), @ptrCast(&a11),
+            @ptrCast(&a12), @ptrCast(&a13), @ptrCast(&a14), @ptrCast(&a15), @ptrCast(&a16), @ptrCast(&a17),
+            @ptrCast(&a18),
+        };
+        const tiles_m: u32 = (T + 15) / 16;
+        const tiles_n: u32 = (2 * N_kv) / 64;
+        try self.hip_ctx.launchKernel(self.fn_kv_ctx_wmma_3layer, .{ tiles_m, tiles_n, 3 }, .{ 128, 1, 1 }, 0, stream, &params);
     }
 
     fn launchRnnProjGemv(self: *const DsparkEngine, state: ?*const anyopaque, prev_tok_ptr: *const anyopaque, hid_k: *const anyopaque, stream: hip.hipStream_t) !void {

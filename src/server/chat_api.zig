@@ -1460,7 +1460,23 @@ fn handleOpenAiChatCompletionsEx(
         } else {
             // Allow free `<|content_thinking|>`, then activate grammar automatically on `<|content_text|>`!
             grammar_trigger = tok.id_content_text;
+            if (tok.id_message_model != null and tok.id_content_thinking != null) {
+                prefill_suffix = "<|message_model|><|content_thinking|>";
+                try prompt_buf.appendSlice(allocator, prefill_suffix);
+            }
         }
+    } else if (std.mem.eql(u8, effort_str, "0")) {
+        if ((tools_list.items.len == 0 or tool_choice == .none) and tok.id_message_model != null and tok.id_content_text != null) {
+            prefill_suffix = "<|message_model|><|content_text|>";
+            try prompt_buf.appendSlice(allocator, prefill_suffix);
+        } else if (tok.id_message_model != null) {
+            prefill_suffix = "<|message_model|>";
+            try prompt_buf.appendSlice(allocator, prefill_suffix);
+        }
+    } else if (tok.id_message_model != null and tok.id_content_thinking != null) {
+        // Prefill deterministic Inkling-2 thinking header so Token 0 emits the first visible thinking token directly from prefill (cuts 1 full DSpark verify step off TTFT!).
+        prefill_suffix = "<|message_model|><|content_thinking|>";
+        try prompt_buf.appendSlice(allocator, prefill_suffix);
     }
 
     var live_sink_opt: ?LiveSseSink = if (live_bw) |bw|
@@ -1875,7 +1891,23 @@ fn handleAnthropicMessagesEx(
             try prompt_buf.appendSlice(allocator, prefill_suffix);
         } else {
             grammar_trigger = tok.id_content_text;
+            if (tok.id_message_model != null and tok.id_content_thinking != null) {
+                prefill_suffix = "<|message_model|><|content_thinking|>";
+                try prompt_buf.appendSlice(allocator, prefill_suffix);
+            }
         }
+    } else if (std.mem.eql(u8, effort_str, "0")) {
+        if ((tools_list.items.len == 0 or tool_choice == .none) and tok.id_message_model != null and tok.id_content_text != null) {
+            prefill_suffix = "<|message_model|><|content_text|>";
+            try prompt_buf.appendSlice(allocator, prefill_suffix);
+        } else if (tok.id_message_model != null) {
+            prefill_suffix = "<|message_model|>";
+            try prompt_buf.appendSlice(allocator, prefill_suffix);
+        }
+    } else if (tok.id_message_model != null and tok.id_content_thinking != null) {
+        // Prefill deterministic Inkling-2 thinking header so Token 0 emits the first visible thinking token directly from prefill (cuts 1 full DSpark verify step off TTFT!).
+        prefill_suffix = "<|message_model|><|content_thinking|>";
+        try prompt_buf.appendSlice(allocator, prefill_suffix);
     }
 
     var live_sink_opt: ?LiveSseSink = if (live_bw) |bw|
