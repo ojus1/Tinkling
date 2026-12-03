@@ -1,6 +1,10 @@
 <div align="center">
 
-# Tinkling
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/tinkling-wordmark-light.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/tinkling-wordmark-dark.png">
+  <img src="assets/tinkling-wordmark-dark.png" alt="Tinkling" width="420">
+</picture>
 
 **Continual learning at home.**
 
