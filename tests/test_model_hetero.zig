@@ -715,4 +715,160 @@ test "10. Signed-weight CE (DPO) + Immutable SoftPrompt Snapshot + Multi-Length 
     });
 }
 
+test "11. OOM Double-Free Guard (HybridKvCache/BatchDecodeState) & 4K+ owned_kv Tier-1 Prefix Parity" {
+    const alloc = std.testing.allocator;
+    const cfg = model.ModelConfig.syntheticMicro();
+
+    var hip_ctx = try rocm.Hip.init();
+    defer hip_ctx.deinit();
+
+    // 11a. Host OOM unwind in HybridKvCache.init & BatchDecodeState.init (zero double-free, zero leak)
+    for (0..2) |fi| {
+        var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fi });
+        try std.testing.expectError(error.OutOfMemory, model.HybridKvCache.init(fa.allocator(), &hip_ctx, cfg, 64, 3, false));
+        var fa2 = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fi });
+        try std.testing.expectError(error.OutOfMemory, model.kv_cache.BatchDecodeState.init(fa2.allocator(), &hip_ctx, cfg, 2, 16, 3, false));
+    }
+    // 11b. Deliberate GPU OOM inside HybridKvCache.init must unwind cleanly without double-freeing kv_slots/conv_slots
+    if (model.HybridKvCache.init(alloc, &hip_ctx, cfg, 200_000_000, 3, false)) |*kv_ok| {
+        var kv = kv_ok.*;
+        kv.deinit();
+    } else |_| {}
+
+    // 11c. Crossing max_seq > 4096 (cached_kv -> owned_kv) with enable_prefix_cache=true must
+    //      invalidate Tier-0 VRAM, restore from Tier-1 DDR4 into owned_kv, and match cold uncached parity!
+    var eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    const p4k = try alloc.alloc(u32, 4100);
+    defer alloc.free(p4k);
+    for (p4k, 0..) |*t, i| t.* = @intCast((i * 19 + 3) % cfg.unpadded_vocab_size);
+
+    // Cold reference with prefix cache disabled
+    var s_ref = try eng.sample(p4k, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 99,
+        .num_passes = 3,
+        .enable_prefix_cache = false,
+    }, null, null);
+    defer s_ref.deinit();
+
+    // Warm Tier-0 + Tier-1 with short prefix (p4k[0..32]) inside cached_kv
+    var s_short = try eng.sample(p4k[0..32], .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 99,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer s_short.deinit();
+
+    // Now cross max_seq > 4096 (owned_kv): must NOT blindly reuse empty owned_kv as Tier-0!
+    var s_cross = try eng.sample(p4k, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 99,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer s_cross.deinit();
+
+    try std.testing.expectEqualSlices(u32, s_ref.tokens, s_cross.tokens);
+    for (s_ref.logprobs, s_cross.logprobs) |a, b| {
+        try std.testing.expect(@abs(a - b) < 5e-2);
+    }
+    std.debug.print("[test-model] Guard11 OK: OOM unwind clean + 4K+ owned_kv prefix hit={d} exact parity\n", .{
+        s_cross.prompt_cache_hit_tokens,
+    });
+}
+
+test "12. Soft-Prompt 3-Tier Prefix KV Cache Parity, Isolation & Step Invalidation" {
+    const alloc = std.testing.allocator;
+    const cfg = model.ModelConfig.syntheticMicro();
+
+    var eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    var sp = try eng.createSoftPrompt("sp-cache-test", .{
+        .mode = .cspd,
+        .num_tokens = 8,
+        .optimizer = .muon,
+        .pinned_prefix_swa = false,
+    }, null, 123);
+    defer sp.deinit();
+
+    var p_turn1: [32]u32 = undefined;
+    for (&p_turn1, 0..) |*t, i| t.* = @intCast((i * 11 + 5) % cfg.unpadded_vocab_size);
+    // Turn 1 with soft prompt + prefix cache enabled (warms Tier-0 + Tier-1 with `[sp, p_turn1, gen[0..3]]`)
+    var s_t1 = try eng.sample(&p_turn1, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 77,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, &sp, null);
+    defer s_t1.deinit();
+
+    // Multi-turn Turn 2 extends `p_turn1 ++ s_t1.tokens[0..3]` (exact cached prefix, like chat history!)
+    var p_turn2: [48]u32 = undefined;
+    @memcpy(p_turn2[0..32], &p_turn1);
+    const fed_gen = if (s_t1.tokens.len > 0) s_t1.tokens.len - 1 else 0;
+    for (0..fed_gen) |gi| p_turn2[32 + gi] = s_t1.tokens[gi];
+    for (p_turn2[32 + fed_gen ..], 0..) |*t, i| t.* = @intCast((i * 7 + 13) % cfg.unpadded_vocab_size);
+
+    // Base model on Turn 2 must NOT hit soft-prompt cache (soft_prompt_hash isolation)
+    var s_base = try eng.sample(&p_turn2, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 77,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, null, null);
+    defer s_base.deinit();
+    try std.testing.expectEqual(@as(u32, 0), s_base.prompt_cache_hit_tokens);
+
+    // Turn 2 with soft prompt must hit Tier-1 DDR4 (Base evicted Tier-0) and match cold ref!
+    var s_t2_cached = try eng.sample(&p_turn2, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 77,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, &sp, null);
+    defer s_t2_cached.deinit();
+    try std.testing.expectEqual(@as(u32, @intCast(32 + fed_gen)), s_t2_cached.prompt_cache_hit_tokens);
+
+    // Cold uncached reference on Turn 2 with soft prompt (must match cached Turn 2!)
+    var s_ref = try eng.sample(&p_turn2, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 77,
+        .num_passes = 3,
+        .enable_prefix_cache = false,
+    }, &sp, null);
+    defer s_ref.deinit();
+    try std.testing.expectEqualSlices(u32, s_ref.tokens, s_t2_cached.tokens);
+    for (s_ref.logprobs, s_t2_cached.logprobs) |a, b| {
+        try std.testing.expect(@abs(a - b) < 5e-2);
+    }
+
+    // Bumping soft_prompt.step (simulating optim_step) must invalidate cache key cleanly
+    sp.step += 1;
+    var s_after_step = try eng.sample(&p_turn2, .{
+        .max_tokens = 4,
+        .temperature = 0.0,
+        .seed = 77,
+        .num_passes = 3,
+        .enable_prefix_cache = true,
+    }, &sp, null);
+    defer s_after_step.deinit();
+    try std.testing.expectEqual(@as(u32, 0), s_after_step.prompt_cache_hit_tokens);
+
+    std.debug.print("[test-model] Guard12 OK: Soft-prompt prefix cache hit={d}, isolation + step-invalidation + exact parity verified\n", .{
+        s_t2_cached.prompt_cache_hit_tokens,
+    });
+}
+
+
 

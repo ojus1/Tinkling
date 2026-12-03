@@ -914,21 +914,29 @@ pub fn parseSampleRequest(allocator: Allocator, body: []const u8, default_loopcd
 
     const prompt_val = root.get("prompt") orelse return error.MissingPrompt;
     const prompt_tokens = try extractModelInputTokens(allocator, prompt_val);
-    errdefer allocator.free(prompt_tokens);
+    var owns_prompt = true;
+    errdefer if (owns_prompt) allocator.free(prompt_tokens);
 
     var req: ParsedSampleRequest = .{
-        .sampling_session_id = if (getJsonString(root, "sampling_session_id")) |s| try allocator.dupe(u8, s) else null,
-        .model_path = if (getJsonString(root, "model_path")) |s| try allocator.dupe(u8, s) else null,
-        .base_model = if (getJsonString(root, "base_model")) |s| try allocator.dupe(u8, s) else null,
-        .model_id = if (getJsonString(root, "model_id")) |s| try allocator.dupe(u8, s) else null,
+        .sampling_session_id = null,
+        .model_path = null,
+        .base_model = null,
+        .model_id = null,
         .seq_id = getJsonInt(root, "seq_id"),
         .num_samples = @intCast(@max(getJsonInt(root, "num_samples") orelse 1, 1)),
         .prompt_tokens = prompt_tokens,
-        .stop_tokens = try allocator.alloc(u32, 0),
+        .stop_tokens = &.{},
         .prompt_logprobs = getJsonBool(root, "prompt_logprobs") orelse false,
         .loopcd = .{ .enabled = default_loopcd, .mode = if (default_loopcd) .logits else .none },
     };
+    owns_prompt = false;
     errdefer req.deinit(allocator);
+
+    if (getJsonString(root, "sampling_session_id")) |s| req.sampling_session_id = try allocator.dupe(u8, s);
+    if (getJsonString(root, "model_path")) |s| req.model_path = try allocator.dupe(u8, s);
+    if (getJsonString(root, "base_model")) |s| req.base_model = try allocator.dupe(u8, s);
+    if (getJsonString(root, "model_id")) |s| req.model_id = try allocator.dupe(u8, s);
+    req.stop_tokens = try allocator.alloc(u32, 0);
 
     if (getJsonInt(root, "num_passes")) |np| {
         req.num_passes = @intCast(@max(np, 1));
@@ -954,6 +962,7 @@ pub fn parseSampleRequest(allocator: Allocator, body: []const u8, default_loopcd
                     if (jsonValueToU32(it)) |tok| try stops.append(allocator, tok);
                 }
                 allocator.free(req.stop_tokens);
+                req.stop_tokens = &.{};
                 req.stop_tokens = try stops.toOwnedSlice(allocator);
             }
         }
@@ -1095,4 +1104,24 @@ test "tinker_types parseSampleRequest with LoopCD" {
     try std.testing.expectEqual(LoopCDMode.logits, req.loopcd.mode);
     try std.testing.expectApproxEqAbs(@as(f32, 0.6), req.loopcd.alpha, 1e-6);
     try std.testing.expectEqual(@as(u32, 2), req.num_passes);
+}
+
+test "tinker_types parseSampleRequest OOM unwind has no double-free or leak" {
+    const body =
+        \\{"sampling_session_id":"samp-1","model_path":"tinker://m/w","base_model":"bm","model_id":"m-1","num_samples":2,
+        \\"prompt":{"chunks":[{"tokens":[1,2,3,4],"type":"encoded_text"}]},
+        \\"sampling_params":{"max_tokens":16,"stop":[10,20]}}
+    ;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const res = parseSampleRequest(fa.allocator(), body, false);
+        if (res) |*r_const| {
+            var r = r_const.*;
+            r.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

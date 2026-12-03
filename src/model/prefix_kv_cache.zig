@@ -144,7 +144,6 @@ pub const PrefixKvCache = struct {
 
     pub fn init(allocator: Allocator, hip_ctx: *const hip.Hip, cfg: Config) !PrefixKvCache {
         const sd = if (cfg.spill_dir) |d| try allocator.dupe(u8, d) else null;
-        errdefer if (sd) |s| allocator.free(s);
 
         var cache = PrefixKvCache{
             .allocator = allocator,
@@ -175,7 +174,10 @@ pub const PrefixKvCache = struct {
     }
 
     pub fn setSpillDir(self: *PrefixKvCache, spill_dir: []const u8) !void {
-        if (self.spill_dir_owned) |old| self.allocator.free(old);
+        if (self.spill_dir_owned) |old| {
+            self.allocator.free(old);
+            self.spill_dir_owned = null;
+        }
         self.spill_dir_owned = try self.allocator.dupe(u8, spill_dir);
         const dir_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}", .{spill_dir}, 0);
         defer self.allocator.free(dir_z);
@@ -326,12 +328,12 @@ pub const PrefixKvCache = struct {
             },
             .tier1_ddr4, .tier2_ssd => {
                 self.conv_copy_pending = false;
-                const idx = lookup.entry_idx orelse return 0;
+                var idx = lookup.entry_idx orelse return 0;
                 if (idx >= self.entries.items.len) return 0;
 
                 // Promote from Tier-2 SSD to Tier-1 pinned DDR4 if spilled
                 if (self.entries.items[idx].location == .tier2_disk) {
-                    try self.promoteFromTier2(idx);
+                    idx = try self.promoteFromTier2(idx);
                     self.stats.tier2_hits += 1;
                 } else {
                     self.stats.tier1_hits += 1;
@@ -351,10 +353,20 @@ pub const PrefixKvCache = struct {
                 for (entry.kv_spans) |span| {
                     const slot = &kv_cache.kv_slots[span.slot_idx];
                     if (span.copy_bytes > 0) {
-                        try self.hip_ctx.memcpyAsync(slot.k_gpu, @ptrCast(base + off), span.copy_bytes, .HostToDevice, stream);
-                        off += span.copy_bytes;
-                        try self.hip_ctx.memcpyAsync(slot.v_gpu, @ptrCast(base + off), span.copy_bytes, .HostToDevice, stream);
-                        off += span.copy_bytes;
+                        if (slot.k_gpu != null and slot.v_gpu != null) {
+                            try self.hip_ctx.memcpyAsync(slot.k_gpu, @ptrCast(base + off), span.copy_bytes, .HostToDevice, stream);
+                            off += span.copy_bytes;
+                            try self.hip_ctx.memcpyAsync(slot.v_gpu, @ptrCast(base + off), span.copy_bytes, .HostToDevice, stream);
+                            off += span.copy_bytes;
+                        } else if (slot.k_host != null and slot.v_host != null) {
+                            entry.waitPending(self.hip_ctx);
+                            @memcpy(@as([*]u8, @ptrCast(slot.k_host.?))[0..span.copy_bytes], base[off .. off + span.copy_bytes]);
+                            off += span.copy_bytes;
+                            @memcpy(@as([*]u8, @ptrCast(slot.v_host.?))[0..span.copy_bytes], base[off .. off + span.copy_bytes]);
+                            off += span.copy_bytes;
+                        } else {
+                            off += 2 * span.copy_bytes;
+                        }
                     }
                 }
                 for (kv_cache.conv_slots) |c| {
@@ -614,10 +626,17 @@ pub const PrefixKvCache = struct {
         self.stats.tier2_spills += 1;
     }
 
-    fn promoteFromTier2(self: *PrefixKvCache, idx: usize) !void {
+    fn promoteFromTier2(self: *PrefixKvCache, idx: usize) !usize {
+        const target_id = self.entries.items[idx].id;
         const needed = self.entries.items[idx].payload_bytes;
         try self.ensureTier1Space(needed);
-        var e = &self.entries.items[idx];
+        const cur_idx: usize = blk: {
+            for (self.entries.items, 0..) |item, i| {
+                if (item.id == target_id) break :blk i;
+            }
+            return error.Tier2IoError;
+        };
+        var e = &self.entries.items[cur_idx];
         const sp = e.spill_path orelse return error.Tier2IoError;
 
         const p_alloc = try self.allocPinned(needed);
@@ -645,6 +664,7 @@ pub const PrefixKvCache = struct {
         e.location = .tier1_pinned;
         self.tier1_bytes_used += needed;
         self.stats.tier2_reloads += 1;
+        return cur_idx;
     }
 
     fn evictOldestEntry(self: *PrefixKvCache) void {

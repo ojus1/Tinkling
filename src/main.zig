@@ -317,7 +317,7 @@ const GpuEngineAdapter = struct {
 
         var outputs = try allocator.alloc(types.LossFnOutputDatum, req.data.len);
         var built_outputs: usize = 0;
-        errdefer {
+        defer {
             for (outputs[0..built_outputs]) |o| {
                 allocator.free(o.logprobs.data);
                 allocator.free(o.elementwise_loss.data);
@@ -403,14 +403,6 @@ const GpuEngineAdapter = struct {
                 .elementwise_loss = .{ .data = els, .shape = .{els.len} },
             };
             built_outputs += 1;
-        }
-
-        defer {
-            for (outputs[0..built_outputs]) |o| {
-                allocator.free(o.logprobs.data);
-                allocator.free(o.elementwise_loss.data);
-            }
-            allocator.free(outputs);
         }
 
         const t1 = std.Io.Timestamp.now(self.io, .awake);
@@ -529,7 +521,7 @@ const GpuEngineAdapter = struct {
         const n_samples = @max(req.num_samples, 1);
         var seqs = try allocator.alloc(types.SampledSequence, n_samples);
         var built: usize = 0;
-        errdefer {
+        defer {
             for (seqs[0..built]) |s| {
                 allocator.free(s.sequence_id);
                 allocator.free(s.tokens);
@@ -599,14 +591,6 @@ const GpuEngineAdapter = struct {
                 .logprobs = try allocator.dupe(f32, res.logprobs),
             };
             built += 1;
-        }
-        defer {
-            for (seqs[0..built]) |s| {
-                allocator.free(s.sequence_id);
-                allocator.free(s.tokens);
-                allocator.free(s.logprobs);
-            }
-            allocator.free(seqs);
         }
 
         var prompt_lps_out: ?[]?f32 = null;
@@ -765,8 +749,10 @@ const GpuEngineAdapter = struct {
         self.mem_mutex.lockUncancelable(self.io);
         defer self.mem_mutex.unlock(self.io);
 
-        const mem_id = self.ckpt_to_mem.get(tinker_path) orelse model_id;
-        const entry = self.engine.memory_pool.get(mem_id) orelse return;
+        const mem_id = self.ckpt_to_mem.get(tinker_path) orelse
+            server.scheduler.extractModelIdFromTinkerPath(tinker_path) orelse
+            model_id;
+        const entry = self.engine.memory_pool.get(mem_id) orelse return error.ModelNotFound;
         if (entry.prompt_data.len == sp_ptr.host_params_f32.len) {
             try sp_ptr.uploadFromHost(entry.prompt_data, self.engine.compute_stream);
             try self.engine.hip_ctx.streamSynchronize(self.engine.compute_stream);

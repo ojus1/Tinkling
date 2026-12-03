@@ -2692,7 +2692,12 @@ pub const ModelWeights = struct {
 
     pub fn initSynthetic(allocator: std.mem.Allocator, hip_ctx: *const rocm.Hip, cfg: ModelConfig, seed: u64) !ModelWeights {
         const layers = try allocator.alloc(LayerWeights, cfg.num_hidden_layers);
-        errdefer allocator.free(layers);
+        for (0..cfg.num_hidden_layers) |l| {
+            layers[l] = .{
+                .is_local = cfg.isLocalLayer(@intCast(l)),
+                .is_loop = cfg.isLoopLayer(@intCast(l)),
+            };
+        }
 
         var self = ModelWeights{
             .allocator = allocator,
@@ -2847,7 +2852,6 @@ pub const ModelWeights = struct {
         col: *const safetensors.SafetensorsCollection,
     ) !ModelWeights {
         const layers = try allocator.alloc(LayerWeights, cfg.num_hidden_layers);
-        errdefer allocator.free(layers);
         for (0..cfg.num_hidden_layers) |l| {
             layers[l] = .{
                 .is_local = cfg.isLocalLayer(@intCast(l)),
@@ -6130,7 +6134,7 @@ pub const Inkling2Engine = struct {
         const pinned_prefix_len: u32 = if (soft_prompt) |sp| sp.pinnedPrefixLen() else 0;
         const T_tok: u32 = @intCast(tokens.len);
         const T_total: u32 = K_sp + T_tok;
-        if (T_total > 12288) {
+        if (T_total > 1536) {
             return self.forwardBackwardLongSeq(tokens, targets, weights_opt, loss_type, rl_inputs, soft_prompt, active_passes_opt, skip_backward, null);
         }
         const core_start = self.cfg.loop_config.core_start;
@@ -6878,6 +6882,7 @@ pub const Inkling2Engine = struct {
 
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| {
+            self.prefix_cache.invalidateTier0();
             self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
             self.invalidateDecodeGraph();
             kvc.deinit();
@@ -6902,15 +6907,21 @@ pub const Inkling2Engine = struct {
             }
             break :blk &self.cached_kv.?;
         } else blk: {
-            if (max_seq > 32768) {
-                if (self.cached_kv) |*old| {
-                    try self.hip_ctx.streamSynchronize(self.compute_stream);
-                    self.invalidateDecodeGraph();
-                    self.prefix_cache.invalidateTier0();
+            // Release cached_kv (~300 MiB) and invalidate Tier-0 VRAM tracking BEFORE allocating
+            // `owned_kv`: (1) avoids duplicate VRAM pressure on desktop GPUs when crossing 4K+,
+            // and (2) ensures `findBestPrefix` restores from Tier-1 DDR4 into the fresh `owned_kv`
+            // instead of treating the empty `owned_kv` as a Tier-0 VRAM hit!
+            if (self.cached_kv) |*old| {
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                self.invalidateDecodeGraph();
+                self.prefix_cache.invalidateTier0();
+                if (max_seq > 32768) {
                     if (self.dspark) |ds| ds.invalidateSync();
-                    old.deinit();
-                    self.cached_kv = null;
                 }
+                old.deinit();
+                self.cached_kv = null;
+            } else {
+                self.prefix_cache.invalidateTier0();
             }
             owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
             break :blk &owned_kv.?;
@@ -6918,18 +6929,48 @@ pub const Inkling2Engine = struct {
         kv_cache.pinned_prefix_len = pin_len;
 
         // 3-Tier Multi-Turn Prefix KV Cache Lookup (Tier-0 VRAM -> Tier-1 Pinned DDR4 -> Tier-2 SSD)
-        const use_prefix_cache = params.enable_prefix_cache and (external_kv == null) and (soft_prompt == null) and !params.loopcd.enabled;
+        // Supports both base model (`soft_prompt == null`) and ELM/CSPD soft prompts by keying
+        // `soft_prompt_hash` on `(id, num_tokens, step, weights)` and prefixing `K_sp` sentinel
+        // IDs (`0xFFFF_0000 + i`) so physical KV positions `[0..K_sp + T)` match 1:1.
+        const use_prefix_cache = params.enable_prefix_cache and (external_kv == null) and !params.loopcd.enabled;
+        const sp_hash: u64 = if (soft_prompt) |sp| blk_sph: {
+            var h = std.hash.Wyhash.init(0x50F7_9A01_C59D_0001);
+            h.update(sp.id);
+            h.update(std.mem.asBytes(&sp.num_tokens));
+            h.update(std.mem.asBytes(&sp.step));
+            h.update(std.mem.sliceAsBytes(sp.host_params_f32));
+            const v = h.final();
+            break :blk_sph if (v == 0) 1 else v;
+        } else 0;
         const prefix_key = prefix_cache_mod.PrefixKvCache.MatchKey{
             .passes = passes,
             .loop_share_cache = share_kv,
             .pinned_prefix_len = pin_len,
-            .soft_prompt_hash = 0,
+            .soft_prompt_hash = sp_hash,
         };
+        var kv_hit_len: u32 = 0;
         var prompt_cache_hit: u32 = 0;
         if (use_prefix_cache and prompt_tokens.len > 1) {
-            const lookup = self.prefix_cache.findBestPrefix(prefix_key, prompt_tokens, kv_cache.max_seq_len);
-            if (lookup.hit_tokens > 0) {
-                prompt_cache_hit = try self.prefix_cache.restorePrefix(lookup, kv_cache, self.compute_stream);
+            const lookup_buf: ?[]u32 = if (K_sp > 0) blk_lb: {
+                const buf = try self.allocator.alloc(u32, @as(usize, K_sp) + prompt_tokens.len);
+                for (0..K_sp) |si| buf[si] = 0xFFFF_0000 +% @as(u32, @intCast(si));
+                @memcpy(buf[K_sp..], prompt_tokens);
+                break :blk_lb buf;
+            } else null;
+            defer if (lookup_buf) |lb| self.allocator.free(lb);
+            const lookup_seq: []const u32 = lookup_buf orelse prompt_tokens;
+
+            const lookup = self.prefix_cache.findBestPrefix(prefix_key, lookup_seq, kv_cache.max_seq_len);
+            if (lookup.hit_tokens >= K_sp and lookup.hit_tokens > 0) {
+                kv_hit_len = try self.prefix_cache.restorePrefix(lookup, kv_cache, self.compute_stream);
+                if (kv_hit_len >= K_sp) {
+                    prompt_cache_hit = kv_hit_len - K_sp;
+                } else {
+                    kv_hit_len = 0;
+                    prompt_cache_hit = 0;
+                    self.prefix_cache.invalidateTier0();
+                    try kv_cache.reset(self.compute_stream);
+                }
             } else {
                 self.prefix_cache.stats.misses += 1;
                 try kv_cache.reset(self.compute_stream);
@@ -6984,14 +7025,14 @@ pub const Inkling2Engine = struct {
             if (self.dspark) |ds| ds.invalidateSync();
         }
 
-        if (prefill_len > prompt_cache_hit) {
+        if (prefill_len > kv_hit_len) {
             const step_seed0: u64 = if (inv_temp_bits != 0) splitmix64Host(params.seed) else 0;
             const suffix_tokens = prompt_tokens[prompt_cache_hit..];
             const prefill_chunk_max: usize = 1024;
 
             if (suffix_tokens.len > prefill_chunk_max) {
                 // Chunked long-context prefill (supports 32K / 64K / 128K prompts inside existing 1.5 GiB arena!)
-                const sp_prefix_offset: u32 = if (prompt_cache_hit == 0) K_sp else 0;
+                const sp_prefix_offset: u32 = if (kv_hit_len == 0) K_sp else 0;
                 var c_off: usize = 0;
                 while (c_off < suffix_tokens.len) {
                     const is_first = (c_off == 0);
@@ -6999,7 +7040,7 @@ pub const Inkling2Engine = struct {
                     const c_len = @min(max_toks, suffix_tokens.len - c_off);
                     const c_end = c_off + c_len;
                     const is_last = (c_end == suffix_tokens.len);
-                    const chunk_pos_off: u32 = prompt_cache_hit + (if (is_first) 0 else sp_prefix_offset) + @as(u32, @intCast(c_off));
+                    const chunk_pos_off: u32 = kv_hit_len + (if (is_first) 0 else sp_prefix_offset) + @as(u32, @intCast(c_off));
 
                     var prefill_hooks: SpecVerifyHooks = undefined;
                     if (dspark_eligible) {
@@ -7016,7 +7057,7 @@ pub const Inkling2Engine = struct {
 
                     const chunk_loopcd = try self.runInferenceStep(
                         suffix_tokens[c_off..c_end],
-                        if (is_first and prompt_cache_hit == 0) soft_prompt else null,
+                        if (is_first and kv_hit_len == 0) soft_prompt else null,
                         chunk_pos_off,
                         passes,
                         pin_len,
@@ -7056,8 +7097,8 @@ pub const Inkling2Engine = struct {
 
                 loopcd_applied = try self.runInferenceStep(
                     suffix_tokens,
-                    if (prompt_cache_hit == 0) soft_prompt else null,
-                    prompt_cache_hit,
+                    if (kv_hit_len == 0) soft_prompt else null,
+                    kv_hit_len,
                     passes,
                     pin_len,
                     params.loopcd,
@@ -7073,18 +7114,9 @@ pub const Inkling2Engine = struct {
 
                 if (dspark_eligible) {
                     const ds = self.dspark.?;
-                    try ds.commitTargetTaps(prefill_hooks.taps_gpu, prompt_cache_hit, @intCast(suffix_tokens.len), &self.blas, self.compute_stream);
-                    try ds.recordSyncedTokens(prompt_cache_hit, suffix_tokens);
+                    try ds.commitTargetTaps(prefill_hooks.taps_gpu, kv_hit_len, @intCast(suffix_tokens.len), &self.blas, self.compute_stream);
+                    try ds.recordSyncedTokens(kv_hit_len, suffix_tokens);
                 }
-            }
-
-            // Snapshot exact prompt boundary into Tier-1 DDR4 so multi-turn agentic loops hit even if
-            // the client re-serializes assistant tool-call JSON with slightly different whitespace!
-            if (use_prefix_cache and owned_kv == null and
-                prompt_tokens.len >= self.prefix_cache.cfg.min_prefix_tokens and
-                prompt_cache_hit + 8 <= prompt_tokens.len)
-            {
-                self.prefix_cache.saveSnapshot(prefix_key, prompt_tokens, kv_cache, self.compute_stream) catch {};
             }
         }
 
@@ -7361,14 +7393,17 @@ pub const Inkling2Engine = struct {
             }
         }
 
-        // Update 3-tier prefix cache with exact tokens currently stored in `kv_cache` (`prompt ++ out_tokens[0..fed_gen_tokens]`)
-        if (use_prefix_cache and owned_kv == null and kv_cache.seq_len == prompt_tokens.len + fed_gen_tokens) {
-            const total_fed = prompt_tokens.len + fed_gen_tokens;
-            const full_seq = try self.allocator.alloc(u32, total_fed);
+        // Update 3-tier prefix cache with exact KV tokens (`[sp_sentinels] ++ prompt ++ out_tokens[0..fed_gen_tokens]`).
+        // Supports both `cached_kv` (Tier-0 + Tier-1) and `owned_kv` up to 16K (Tier-1 DDR4; Tier-0 cleared on `owned_kv.deinit()`).
+        const total_kv_fed: usize = @as(usize, K_sp) + prompt_tokens.len + fed_gen_tokens;
+        const can_snapshot_kv = (owned_kv == null) or (kv_cache.seq_len <= 16384);
+        if (use_prefix_cache and can_snapshot_kv and kv_cache.seq_len == total_kv_fed) {
+            const full_seq = try self.allocator.alloc(u32, total_kv_fed);
             defer self.allocator.free(full_seq);
-            @memcpy(full_seq[0..prompt_tokens.len], prompt_tokens);
+            for (0..K_sp) |si| full_seq[si] = 0xFFFF_0000 +% @as(u32, @intCast(si));
+            @memcpy(full_seq[K_sp .. K_sp + prompt_tokens.len], prompt_tokens);
             if (fed_gen_tokens > 0) {
-                @memcpy(full_seq[prompt_tokens.len..], out_tokens.items[0..fed_gen_tokens]);
+                @memcpy(full_seq[K_sp + prompt_tokens.len ..], out_tokens.items[0..fed_gen_tokens]);
             }
             self.prefix_cache.recordTier0(prefix_key, full_seq) catch {};
             self.prefix_cache.saveSnapshot(prefix_key, full_seq, kv_cache, self.compute_stream) catch {};
@@ -7452,6 +7487,7 @@ pub const Inkling2Engine = struct {
         // 2. Decode in lockstep batches (`B <= 4`) reading weights ONCE per step inside a captured HIP Graph!
         var owned_kv: ?HybridKvCache = null;
         defer if (owned_kv) |*kvc| {
+            self.prefix_cache.invalidateTier0();
             self.hip_ctx.streamSynchronize(self.compute_stream) catch {};
             self.invalidateDecodeGraph();
             kvc.deinit();
@@ -7474,15 +7510,21 @@ pub const Inkling2Engine = struct {
             }
             break :blk &self.cached_kv.?;
         } else blk: {
-            if (max_seq > 32768) {
-                if (self.cached_kv) |*old| {
-                    try self.hip_ctx.streamSynchronize(self.compute_stream);
-                    self.invalidateDecodeGraph();
-                    self.prefix_cache.invalidateTier0();
+            // Release cached_kv (~300 MiB) and invalidate Tier-0 VRAM tracking BEFORE allocating
+            // `owned_kv`: (1) avoids duplicate VRAM pressure on desktop GPUs when crossing 4K+,
+            // and (2) ensures `findBestPrefix` restores from Tier-1 DDR4 into the fresh `owned_kv`
+            // instead of treating the empty `owned_kv` as a Tier-0 VRAM hit!
+            if (self.cached_kv) |*old| {
+                try self.hip_ctx.streamSynchronize(self.compute_stream);
+                self.invalidateDecodeGraph();
+                self.prefix_cache.invalidateTier0();
+                if (max_seq > 32768) {
                     if (self.dspark) |ds| ds.invalidateSync();
-                    old.deinit();
-                    self.cached_kv = null;
                 }
+                old.deinit();
+                self.cached_kv = null;
+            } else {
+                self.prefix_cache.invalidateTier0();
             }
             owned_kv = try HybridKvCache.init(self.allocator, &self.hip_ctx, self.cfg, max_seq, passes, share_kv);
             break :blk &owned_kv.?;

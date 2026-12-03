@@ -583,11 +583,29 @@ pub const DsparkEngine = struct {
         if (self.ctx_k_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.ctx_v_gpu) |p| self.hip_ctx.free(p) catch {};
         if (self.taps_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.trace_blob_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.trace_slots.len > 0) self.allocator.free(self.trace_slots);
-        if (self.sconv_descs_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.swa_bak_blob_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.swa_bak_slots.len > 0) self.allocator.free(self.swa_bak_slots);
+        if (self.trace_blob_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.trace_blob_gpu = null;
+        }
+        if (self.trace_slots.len > 0) {
+            self.allocator.free(self.trace_slots);
+            self.trace_slots = &.{};
+        }
+        if (self.sconv_descs_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.sconv_descs_gpu = null;
+        }
+        if (self.swa_bak_blob_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.swa_bak_blob_gpu = null;
+        }
+        if (self.swa_bak_slots.len > 0) {
+            self.allocator.free(self.swa_bak_slots);
+            self.swa_bak_slots = &.{};
+        }
+        self.trace_visits = 0;
+        self.trace_kv_hash = 0;
+        self.sconv_descs_count = 0;
 
         if (self.propose_graph_exec) |exec| {
             self.hip_ctx.graphExecDestroy(exec) catch {};
@@ -659,7 +677,11 @@ pub const DsparkEngine = struct {
 
     pub fn ensureTapsBuffer(self: *DsparkEngine, T: u32) !*anyopaque {
         if (self.taps_buf_cap < T or self.taps_gpu == null) {
-            if (self.taps_gpu) |old| self.hip_ctx.free(old) catch {};
+            if (self.taps_gpu) |old| {
+                self.hip_ctx.free(old) catch {};
+                self.taps_gpu = null;
+                self.taps_buf_cap = 0;
+            }
             const cap = @max(T, 64);
             const bytes = @as(usize, cap) * 4 * self.cfg.hidden_size * @sizeOf(u16);
             self.taps_gpu = try self.hip_ctx.malloc(bytes);
@@ -678,9 +700,19 @@ pub const DsparkEngine = struct {
                 self.commit_graph_mix[i] = 0;
             }
         }
-        if (self.ctx_mix_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.ctx_k_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.ctx_v_gpu) |p| self.hip_ctx.free(p) catch {};
+        if (self.ctx_mix_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.ctx_mix_gpu = null;
+        }
+        if (self.ctx_k_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.ctx_k_gpu = null;
+        }
+        if (self.ctx_v_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.ctx_v_gpu = null;
+        }
+        self.ctx_buf_cap = 0;
         const cap = @max(T, 64);
         const kv_dim = @as(usize, self.cfg.num_key_value_heads) * self.cfg.head_dim;
         self.ctx_mix_gpu = try self.hip_ctx.malloc(3 * @as(usize, cap) * self.cfg.hidden_size * @sizeOf(u16));
@@ -716,11 +748,29 @@ pub const DsparkEngine = struct {
         }
         if (self.trace_visits == n_visits and self.trace_kv_hash == kv_hash and self.trace_blob_gpu != null and self.sconv_descs_gpu != null) return;
 
-        if (self.trace_blob_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.trace_slots.len > 0) self.allocator.free(self.trace_slots);
-        if (self.sconv_descs_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.swa_bak_blob_gpu) |p| self.hip_ctx.free(p) catch {};
-        if (self.swa_bak_slots.len > 0) self.allocator.free(self.swa_bak_slots);
+        if (self.trace_blob_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.trace_blob_gpu = null;
+        }
+        if (self.trace_slots.len > 0) {
+            self.allocator.free(self.trace_slots);
+            self.trace_slots = &.{};
+        }
+        if (self.sconv_descs_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.sconv_descs_gpu = null;
+        }
+        if (self.swa_bak_blob_gpu) |p| {
+            self.hip_ctx.free(p) catch {};
+            self.swa_bak_blob_gpu = null;
+        }
+        if (self.swa_bak_slots.len > 0) {
+            self.allocator.free(self.swa_bak_slots);
+            self.swa_bak_slots = &.{};
+        }
+        self.trace_visits = 0;
+        self.trace_kv_hash = 0;
+        self.sconv_descs_count = 0;
 
         const B: usize = self.cfg.block_size;
         const K_conv: u32 = kv_cache.cfg.sconv_kernel_size;
@@ -767,10 +817,11 @@ pub const DsparkEngine = struct {
             }
         }
         var swa_blob: ?*anyopaque = null;
+        errdefer if (swa_blob) |sb| self.hip_ctx.free(sb) catch {};
         var swa_slots: []SwaBackupSlot = &.{};
+        errdefer if (swa_slots.len > 0) self.allocator.free(swa_slots);
         if (n_local > 0) {
             swa_blob = try self.hip_ctx.malloc(total_swa_bytes);
-            errdefer self.hip_ctx.free(swa_blob.?) catch {};
             swa_slots = try self.allocator.alloc(SwaBackupSlot, n_local);
             var si: usize = 0;
             var soff: usize = 0;

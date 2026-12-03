@@ -99,7 +99,6 @@ pub const HybridKvCache = struct {
         const n_kv_slots = cfg.kvCacheLayerCount(passes, share);
 
         const kv_slots = try allocator.alloc(KvSlot, n_kv_slots);
-        errdefer allocator.free(kv_slots);
         @memset(kv_slots, .{
             .physical_layer = 0,
             .is_local = false,
@@ -108,8 +107,10 @@ pub const HybridKvCache = struct {
             .head_dim = 0,
         });
 
-        const conv_slots = try allocator.alloc(ConvSlot, n_visits);
-        errdefer allocator.free(conv_slots);
+        const conv_slots = allocator.alloc(ConvSlot, n_visits) catch |err| {
+            allocator.free(kv_slots);
+            return err;
+        };
         @memset(conv_slots, .{});
 
         var self = HybridKvCache{
@@ -125,20 +126,32 @@ pub const HybridKvCache = struct {
         errdefer self.deinit();
 
         // Decide whether Global KV slots should use Pinned-DDR4 + Double-Buffered GPU Staging
-        // (keeps exact BF16 8-slot non-shared 128K+ KV comfortably below 22.0 GiB total server VRAM).
+        // (keeps exact BF16 8-slot non-shared 128K+ KV comfortably below 22.0 GiB total server VRAM,
+        // and gracefully falls back to host offload when desktop GPU apps reduce free VRAM headroom).
         var total_global_kv_bytes: usize = 0;
+        var total_local_kv_bytes: usize = 0;
         var max_global_side_bytes: usize = 0;
         var si0: u32 = 0;
         while (si0 < n_kv_slots) : (si0 += 1) {
             const phys_layer = physicalLayerForVisit(cfg, si0);
-            if (!cfg.isLocalLayer(phys_layer)) {
-                const side = @as(usize, max_seq_len) * @as(usize, cfg.numKvHeads(phys_layer)) * @as(usize, cfg.headDim(phys_layer)) * @sizeOf(u16);
+            const is_loc = cfg.isLocalLayer(phys_layer);
+            const cap0 = if (is_loc) @min(max_seq_len, cfg.sliding_window_size) else max_seq_len;
+            const side = @as(usize, cap0) * @as(usize, cfg.numKvHeads(phys_layer)) * @as(usize, cfg.headDim(phys_layer)) * @sizeOf(u16);
+            if (!is_loc) {
                 total_global_kv_bytes += 2 * side;
                 if (side > max_global_side_bytes) max_global_side_bytes = side;
+            } else {
+                total_local_kv_bytes += 2 * side;
             }
         }
         const GLOBAL_VRAM_BUDGET: usize = 1600 * 1024 * 1024; // 1.56 GiB -> auto-offload above ~48K non-shared / ~96K shared
-        if (total_global_kv_bytes > GLOBAL_VRAM_BUDGET and max_global_side_bytes > 0) {
+        const VRAM_SAFETY_MARGIN: usize = 512 * 1024 * 1024; // keep >= 512 MiB headroom for DSpark/desktop/ROCm
+        const low_vram_offload = blk: {
+            if (max_global_side_bytes == 0 or total_global_kv_bytes <= 4 * max_global_side_bytes) break :blk false;
+            const mi = hip_ctx.memGetInfo() catch break :blk false;
+            break :blk mi.free < total_global_kv_bytes + total_local_kv_bytes + VRAM_SAFETY_MARGIN;
+        };
+        if ((total_global_kv_bytes > GLOBAL_VRAM_BUDGET or low_vram_offload) and max_global_side_bytes > 0) {
             self.host_offload_global = true;
             self.stage_bytes_per_side = @max(max_global_side_bytes, 256);
             // 2 double-buffered staging slots when 2*(K+V) <= 1.25 GiB (128K = 1.00 GiB -> 2 slots!); else 1 slot (256K = 1.00 GiB!)
@@ -194,42 +207,34 @@ pub const HybridKvCache = struct {
 
             if (!is_local and self.host_offload_global) {
                 const alloc_b = @max(bytes, 256);
-                const kh = try hip_ctx.hostMalloc(alloc_b, 0);
-                errdefer hip_ctx.hostFree(kh) catch {};
-                const vh = try hip_ctx.hostMalloc(alloc_b, 0);
-                errdefer hip_ctx.hostFree(vh) catch {};
                 self.kv_slots[slot_idx] = .{
                     .physical_layer = phys_layer,
                     .is_local = false,
                     .capacity = cap,
                     .num_kv_heads = n_kv,
                     .head_dim = hd,
-                    .k_gpu = null,
-                    .v_gpu = null,
-                    .k_host = kh,
-                    .v_host = vh,
                     .bytes_per_side = bytes,
                 };
+                self.kv_slots[slot_idx].k_host = try hip_ctx.hostMalloc(alloc_b, 0);
+                self.kv_slots[slot_idx].v_host = try hip_ctx.hostMalloc(alloc_b, 0);
                 self.total_host_bytes += 2 * alloc_b;
             } else {
-                const k_ptr = try hip_ctx.malloc(@max(bytes, 256));
-                errdefer hip_ctx.free(k_ptr) catch {};
-                const v_ptr = try hip_ctx.malloc(@max(bytes, 256));
-                errdefer hip_ctx.free(v_ptr) catch {};
-                try hip_ctx.memset(k_ptr, 0, @max(bytes, 256));
-                try hip_ctx.memset(v_ptr, 0, @max(bytes, 256));
-
+                const alloc_b = @max(bytes, 256);
                 self.kv_slots[slot_idx] = .{
                     .physical_layer = phys_layer,
                     .is_local = is_local,
                     .capacity = cap,
                     .num_kv_heads = n_kv,
                     .head_dim = hd,
-                    .k_gpu = k_ptr,
-                    .v_gpu = v_ptr,
                     .bytes_per_side = bytes,
                 };
-                self.total_vram_bytes += 2 * @max(bytes, 256);
+                const k_ptr = try hip_ctx.malloc(alloc_b);
+                self.kv_slots[slot_idx].k_gpu = k_ptr;
+                const v_ptr = try hip_ctx.malloc(alloc_b);
+                self.kv_slots[slot_idx].v_gpu = v_ptr;
+                try hip_ctx.memset(k_ptr, 0, alloc_b);
+                try hip_ctx.memset(v_ptr, 0, alloc_b);
+                self.total_vram_bytes += 2 * alloc_b;
             }
         }
 
@@ -242,23 +247,20 @@ pub const HybridKvCache = struct {
             const kv_bytes = kv_dim * hist_taps * @sizeOf(f32);
             const h_bytes = @as(usize, cfg.hidden_size) * hist_taps * @sizeOf(f32);
 
+            self.conv_slots[visit_idx].kv_state_bytes = kv_bytes;
+            self.conv_slots[visit_idx].hidden_state_bytes = h_bytes;
             const ks = try hip_ctx.malloc(@max(kv_bytes, 256));
+            self.conv_slots[visit_idx].k_state = ks;
             const vs = try hip_ctx.malloc(@max(kv_bytes, 256));
+            self.conv_slots[visit_idx].v_state = vs;
             const as = try hip_ctx.malloc(@max(h_bytes, 256));
+            self.conv_slots[visit_idx].attn_state = as;
             const ms = try hip_ctx.malloc(@max(h_bytes, 256));
+            self.conv_slots[visit_idx].mlp_state = ms;
             try hip_ctx.memset(ks, 0, @max(kv_bytes, 256));
             try hip_ctx.memset(vs, 0, @max(kv_bytes, 256));
             try hip_ctx.memset(as, 0, @max(h_bytes, 256));
             try hip_ctx.memset(ms, 0, @max(h_bytes, 256));
-
-            self.conv_slots[visit_idx] = .{
-                .k_state = ks,
-                .v_state = vs,
-                .attn_state = as,
-                .mlp_state = ms,
-                .kv_state_bytes = kv_bytes,
-                .hidden_state_bytes = h_bytes,
-            };
             self.total_vram_bytes += 2 * @max(kv_bytes, 256) + 2 * @max(h_bytes, 256);
         }
 
@@ -838,11 +840,12 @@ pub const BatchDecodeState = struct {
         const n_kv_slots = cfg.kvCacheLayerCount(active_passes, loop_share_cache);
 
         const kv_slots = try allocator.alloc(BatchKvSlot, n_kv_slots);
-        errdefer allocator.free(kv_slots);
         @memset(kv_slots, .{});
 
-        const conv_slots = try allocator.alloc(BatchConvSlot, n_visits);
-        errdefer allocator.free(conv_slots);
+        const conv_slots = allocator.alloc(BatchConvSlot, n_visits) catch |err| {
+            allocator.free(kv_slots);
+            return err;
+        };
         @memset(conv_slots, .{});
 
         var self = BatchDecodeState{
@@ -864,15 +867,9 @@ pub const BatchDecodeState = struct {
             const n_kv = cfg.numKvHeads(phys_layer);
             const hd = cfg.headDim(phys_layer);
             const bytes = @as(usize, batch_cap) * @as(usize, suffix_cap) * @as(usize, n_kv) * @as(usize, hd) * @sizeOf(u16);
-            const k_ptr = try hip_ctx.malloc(@max(bytes, 256));
-            errdefer hip_ctx.free(k_ptr) catch {};
-            const v_ptr = try hip_ctx.malloc(@max(bytes, 256));
-            errdefer hip_ctx.free(v_ptr) catch {};
-            self.kv_slots[slot_idx] = .{
-                .k_suffix = k_ptr,
-                .v_suffix = v_ptr,
-                .bytes_per_side = bytes,
-            };
+            self.kv_slots[slot_idx].bytes_per_side = bytes;
+            self.kv_slots[slot_idx].k_suffix = try hip_ctx.malloc(@max(bytes, 256));
+            self.kv_slots[slot_idx].v_suffix = try hip_ctx.malloc(@max(bytes, 256));
             self.total_vram_bytes += 2 * @max(bytes, 256);
         }
 
@@ -886,19 +883,12 @@ pub const BatchDecodeState = struct {
             const kv_bytes = @as(usize, batch_cap) * kv_bytes_1;
             const h_bytes = @as(usize, batch_cap) * h_bytes_1;
 
-            const ks = try hip_ctx.malloc(@max(kv_bytes, 256));
-            const vs = try hip_ctx.malloc(@max(kv_bytes, 256));
-            const as = try hip_ctx.malloc(@max(h_bytes, 256));
-            const ms = try hip_ctx.malloc(@max(h_bytes, 256));
-
-            self.conv_slots[visit_idx] = .{
-                .k_state = ks,
-                .v_state = vs,
-                .attn_state = as,
-                .mlp_state = ms,
-                .kv_state_bytes_per_seq = kv_bytes_1,
-                .hidden_state_bytes_per_seq = h_bytes_1,
-            };
+            self.conv_slots[visit_idx].kv_state_bytes_per_seq = kv_bytes_1;
+            self.conv_slots[visit_idx].hidden_state_bytes_per_seq = h_bytes_1;
+            self.conv_slots[visit_idx].k_state = try hip_ctx.malloc(@max(kv_bytes, 256));
+            self.conv_slots[visit_idx].v_state = try hip_ctx.malloc(@max(kv_bytes, 256));
+            self.conv_slots[visit_idx].attn_state = try hip_ctx.malloc(@max(h_bytes, 256));
+            self.conv_slots[visit_idx].mlp_state = try hip_ctx.malloc(@max(h_bytes, 256));
             self.total_vram_bytes += 2 * @max(kv_bytes, 256) + 2 * @max(h_bytes, 256);
         }
 

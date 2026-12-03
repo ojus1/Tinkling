@@ -129,34 +129,44 @@ flowchart LR
 
 The model never imitates the actions in the traces. It only learns to explain them, and that carries over to how it acts. ROFT is from [Light et al., 2026](https://arxiv.org/abs/2609.35741), who run it online, with the model generating fresh attempts as it trains. This is an offline variant that uses traces you already have.
 
-Result on **Terminal-Bench 4.1** (8-task `dev_8` split, Terminus 2 harness, identical settings for every run). The base weights were frozen, and only a 128-token soft prompt (`~1.1 MiB`) was trained: **8 Muon steps on 64 retrospections, 36 minutes**.
+Result on **Terminal-Bench 4.1** (**16 CPU tasks**: 8-task `dev_8` split + 8-task held-out `test_8` split, Terminus 2 harness, identical settings for every run). The base weights were frozen, and only a 128-token soft prompt (`~1.1 MiB`) was trained: **8 Muon steps on 64 retrospections, 36 minutes**.
 
-| Metric | Base | Self-ROFT | Swarm-ROFT |
+| Metric (`eval_16`: `dev_8` + held-out `test_8`) | Base | Self-ROFT | Swarm-ROFT |
 |---|---:|---:|---:|
-| **Mean partial score** (share of each task's tests passed) | `0.468` | **`0.508` (`+4.0 pp`)** | **`0.499` (`+3.1 pp`)** |
-| **Tasks better / same / worse than base** | — | `2 / 5 / 1` | **`3 / 4 / 1`** |
-| **Tasks fully solved** (240 s budget) | `0 / 8` | `0 / 8` | `0 / 8` |
-| **Malformed-response warnings** | `53` | **`1`** | **`0`** |
-| **Mean generated tokens** | `3,763` | **`3,293` (`−12.5%`)** | `3,514` (`−6.6%`) |
+| **Mean partial score** (share of each task's tests passed) | `0.326` | **`0.356` (`+3.0 pp`)** | **`0.351` (`+2.5 pp`)** |
+| **Pooled unit tests passed** | `129/369` (`35.0%`) | **`243/467` (`52.0%`, `+17.1 pp`)** | **`236/467` (`50.5%`, `+15.6 pp`)** |
+| **Tasks better / same / worse than base** | — | `3 / 12 / 1` *(0 regressions on `test_8`)* | **`4 / 11 / 1`** *(0 regressions on `test_8`)* |
+| **Tasks fully solved** (240 s budget) | `0 / 16` | `0 / 16` | `0 / 16` |
+| **Malformed-response warnings** | `58` | **`3` (`−94.8%`)** | **`3` (`−94.8%`)** |
+| **Mean generated tokens** | `3,856` | `3,514` (`−8.9%`) | **`3,493` (`−9.4%`)** |
 
 - **Self-ROFT** is fully at home: the model filters traces and writes its own retrospections on Tinkling (another 36 minutes).
 - **Swarm-ROFT** uses retrospections authored by a swarm of Antigravity review agents (`Gemini 4 Neon`) that read each scrubbed trace and wrote paired diagnostic and efficiency retrospections; it also achieved a **`+4.77 pp`** turn-level credit-assignment gap (`+11.46 pp` on recovery turns) across 40 held-out sessions.
+- **Held-out `test_8` with soft-prompt prefix caching live:** all three runs hit `37%–42%` prefix cache rates on equal turn budgets (`12.1–13.5` turns in 240 s), and both ROFT adapters improved mean partial score **`0.184 → 0.203` (`+1.9 pp`)** with **0 regressions** (`1W / 7T / 0L`). On `dev_8` (measured before soft-prompt prefix caching was enabled), both ROFT adapters still beat base (`0.468 → 0.508 / 0.499`) despite getting fewer turns in 240 s.
 
-This is a small single-seed eval. On `dev_8`, the lone regression (`embedding-drift-monitor`) happened before soft-prompt prefix caching was enabled, so both ROFT runs got fewer turns in the 240 s budget (`10.2 / 9.9` vs `12.6`). Soft-prompt 3-tier prefix caching (up to 16K context, `13.5×` faster multi-turn prefill with exact token parity) is now live in `main`.
+This is a small single-seed eval across 16 tasks (`dev_8` + `test_8`), and part of the pooled-test lift comes from avoiding destructive partial edits that broke gate/starter tests on `wal-recovery-ordering` and `react-lead-form` alongside direct code-edit wins on `bun-sourcemap-leak`, `session-window-debug`, and `mvcc-lsm-compaction`.
 
 <details>
-<summary>Per-task results (<code>dev_8</code>)</summary>
+<summary>Per-task results (<code>dev_8</code> + held-out <code>test_8</code>)</summary>
 
-| Task | Base | Self-ROFT | Swarm-ROFT | What changed |
-|---|---:|---:|---:|---|
-| `bun-sourcemap-leak` | `15/37` | **`24/37`** | `15/37` | Self-ROFT rewrote `release.ts`; base made no edits |
-| `wal-recovery-ordering` | `1/2` | **`82/97`** | **`82/97`** | Base's edit broke a gate test, stopping pytest early; both ROFT runs avoided it cleanly |
-| `session-window-debug` | `4/9` | `4/9` | **`5/9`** | Swarm-ROFT wrote a reproducer and fixed a bug; base used all 25 turns without an edit |
-| `mvcc-lsm-compaction` | `10/15` | `10/15` | **`11/15`** | Swarm-ROFT patched the C++ and added a regression test |
-| `cargo-flight-dispatch` | `18/40` | `18/40` | `18/40` | Tie |
-| `interleaved-vigenere` | `2/6` | `2/6` | `2/6` | Tie |
-| `risk-scorer-replay` | `2/5` | `2/5` | `2/5` | Tie |
-| `embedding-drift-monitor` | **`6/11`** | `3/11` | `3/11` | ROFT runs timed out while still profiling (measured prior to soft-prompt prefix caching) |
+| Split | Task | Base | Self-ROFT | Swarm-ROFT | What changed |
+|---|---|---:|---:|---:|---|
+| `dev_8` | `bun-sourcemap-leak` | `15/37` | **`24/37`** | `15/37` | Self-ROFT rewrote `release.ts`; base made no edits |
+| `dev_8` | `wal-recovery-ordering` | `1/2` | **`82/97`** | **`82/97`** | Base's edit broke a gate test, stopping pytest early; both ROFT runs edited cleanly |
+| `dev_8` | `session-window-debug` | `4/9` | `4/9` | **`5/9`** | Swarm-ROFT wrote a reproducer and fixed a bug; base used all 25 turns without an edit |
+| `dev_8` | `mvcc-lsm-compaction` | `10/15` | `10/15` | **`11/15`** | Swarm-ROFT patched the C++ and added a regression test |
+| `dev_8` | `cargo-flight-dispatch` | `18/40` | `18/40` | `18/40` | Tie |
+| `dev_8` | `interleaved-vigenere` | `2/6` | `2/6` | `2/6` | Tie |
+| `dev_8` | `risk-scorer-replay` | `2/5` | `2/5` | `2/5` | Tie |
+| `dev_8` | `embedding-drift-monitor` | **`6/11`** | `3/11` | `3/11` | ROFT runs timed out while still profiling (measured prior to soft-prompt prefix caching) |
+| `test_8` | `react-lead-form` | `56/164` | **`83/167`** | **`83/167`** | Base's partial `submitLead.ts` edit broke 27 starter tests; both ROFT runs avoided regressions |
+| `test_8` | `photonic-waveguide-routing` | `12/14` | `12/14` | `12/14` | Tie |
+| `test_8` | `shadow-relay` | `2/9` | `2/9` | `2/9` | Tie |
+| `test_8` | `production-planning` | `1/20` | `1/20` | `1/20` | Tie |
+| `test_8` | `batched-eval-parity` | `0/5` | `0/5` | `0/5` | Tie |
+| `test_8` | `fin-saccr-rwa` | `0/24` | `0/24` | `0/24` | Tie |
+| `test_8` | `ontology-kg-querying` | `0/1` | `0/1` | `0/1` | Tie |
+| `test_8` | `sound-change-cascade` | `0/7` | `0/7` | `0/7` | Tie |
 
 </details>
 

@@ -1014,9 +1014,11 @@ pub fn handleStreamingHttpRequest(
         },
     });
     if (std.mem.eql(u8, path, "/v1/chat/completions")) {
-        _ = try handleOpenAiChatCompletionsEx(allocator, scheduler, body, &bw);
+        const resp = try handleOpenAiChatCompletionsEx(allocator, scheduler, body, &bw);
+        defer resp.deinit(allocator);
     } else {
-        _ = try handleAnthropicMessagesEx(allocator, scheduler, body, &bw);
+        const resp = try handleAnthropicMessagesEx(allocator, scheduler, body, &bw);
+        defer resp.deinit(allocator);
     }
     try bw.end();
 }
@@ -1096,7 +1098,13 @@ fn runChatGeneration(
     owns_req_fields = false;
     defer scheduler.allocator.free(req_id);
 
-    const outcome = try scheduler.retrieveFutureWait(allocator, req_id, 600_000);
+    // When `live_sink` is active, never return while the GPU worker still holds `req.on_token_ctx = live_sink`:
+    // loop until the queued job reaches a terminal state so the stack-allocated `LiveSseSink` cannot be freed early.
+    var outcome = try scheduler.retrieveFutureWait(allocator, req_id, 600_000);
+    while (live_sink != null and outcome == .pending) {
+        allocator.free(outcome.pending);
+        outcome = try scheduler.retrieveFutureWait(allocator, req_id, 600_000);
+    }
     // Ensure async SSE emitter drains every token before reading `ls.emitted_tokens` / `ls.saw_eos`!
     if (live_sink) |ls| ls.detachAsync();
     const result_json = switch (outcome) {
@@ -1314,7 +1322,10 @@ fn handleOpenAiChatCompletionsEx(
         }
     }
     if (types.getJsonString(obj, "guided_regex") orelse types.getJsonString(obj, "grammar")) |pat| {
-        if (grammar_spec_owned) |gs| allocator.free(gs);
+        if (grammar_spec_owned) |gs| {
+            allocator.free(gs);
+            grammar_spec_owned = null;
+        }
         grammar_kind = .regex;
         grammar_spec_owned = try allocator.dupe(u8, pat);
     }
@@ -1461,7 +1472,10 @@ fn handleOpenAiChatCompletionsEx(
             .specific => |n| n,
             else => null,
         };
-        if (grammar_spec_owned) |gs| allocator.free(gs);
+        if (grammar_spec_owned) |gs| {
+            allocator.free(gs);
+            grammar_spec_owned = null;
+        }
         grammar_spec_owned = try buildToolCallGrammarSchema(allocator, tools_list.items, spec_name);
         grammar_kind = .json_schema;
         prefill_suffix = "<|message_model|><|content_invoke_tool_json|>";
@@ -1757,7 +1771,10 @@ fn handleAnthropicMessagesEx(
         }
     }
     if (types.getJsonString(obj, "guided_regex") orelse types.getJsonString(obj, "grammar")) |pat| {
-        if (grammar_spec_owned) |gs| allocator.free(gs);
+        if (grammar_spec_owned) |gs| {
+            allocator.free(gs);
+            grammar_spec_owned = null;
+        }
         grammar_kind = .regex;
         grammar_spec_owned = try allocator.dupe(u8, pat);
     }
@@ -1894,7 +1911,10 @@ fn handleAnthropicMessagesEx(
             .specific => |n| n,
             else => null,
         };
-        if (grammar_spec_owned) |gs| allocator.free(gs);
+        if (grammar_spec_owned) |gs| {
+            allocator.free(gs);
+            grammar_spec_owned = null;
+        }
         grammar_spec_owned = try buildToolCallGrammarSchema(allocator, tools_list.items, spec_name);
         grammar_kind = .json_schema;
         prefill_suffix = "<|message_model|><|content_invoke_tool_json|>";

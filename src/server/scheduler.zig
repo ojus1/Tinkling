@@ -327,15 +327,17 @@ pub const Scheduler = struct {
         defer self.mutex.unlock(self.io);
 
         const sid = try self.allocIdLocked("sess");
-        errdefer self.allocator.free(sid);
+        var owns_entry = true;
+        errdefer if (owns_entry) self.allocator.free(sid);
         const ver = try self.allocator.dupe(u8, sdk_version);
-        errdefer self.allocator.free(ver);
+        errdefer if (owns_entry) self.allocator.free(ver);
 
         try self.sessions.put(self.allocator, sid, .{
             .session_id = sid,
             .sdk_version = ver,
             .last_heartbeat_ms = self.nowMs(),
         });
+        owns_entry = false;
         return self.allocator.dupe(u8, sid);
     }
 
@@ -354,13 +356,14 @@ pub const Scheduler = struct {
         defer self.mutex.unlock(self.io);
 
         const mid = try self.allocIdLocked("model");
-        errdefer self.allocator.free(mid);
+        var owns_entry = true;
+        errdefer if (owns_entry) self.allocator.free(mid);
         const sid = try self.allocator.dupe(u8, req.session_id);
-        errdefer self.allocator.free(sid);
+        errdefer if (owns_entry) self.allocator.free(sid);
         const base = try self.allocator.dupe(u8, req.base_model);
-        errdefer self.allocator.free(base);
+        errdefer if (owns_entry) self.allocator.free(base);
         const adapter = try self.allocator.dupe(u8, req.spec.adapter);
-        errdefer self.allocator.free(adapter);
+        errdefer if (owns_entry) self.allocator.free(adapter);
 
         var spec = req.spec;
         spec.adapter = adapter;
@@ -375,6 +378,7 @@ pub const Scheduler = struct {
             .spec = spec,
             .step_count = 0,
         });
+        owns_entry = false;
         return self.allocator.dupe(u8, mid);
     }
 
@@ -414,13 +418,14 @@ pub const Scheduler = struct {
         defer self.mutex.unlock(self.io);
 
         const ssid = try self.allocIdLocked("samp");
-        errdefer self.allocator.free(ssid);
+        var owns_entry = true;
+        errdefer if (owns_entry) self.allocator.free(ssid);
         const sid = try self.allocator.dupe(u8, session_id);
-        errdefer self.allocator.free(sid);
+        errdefer if (owns_entry) self.allocator.free(sid);
         const bm = try self.allocator.dupe(u8, base_model orelse "thinkingmachines/Inkling-2-Mini");
-        errdefer self.allocator.free(bm);
+        errdefer if (owns_entry) self.allocator.free(bm);
         const mp = if (model_path) |p| try self.allocator.dupe(u8, p) else null;
-        errdefer if (mp) |p| self.allocator.free(p);
+        errdefer if (owns_entry) if (mp) |p| self.allocator.free(p);
 
         var linked_model_id: ?[]u8 = null;
         if (model_path) |p| {
@@ -429,7 +434,7 @@ pub const Scheduler = struct {
                 linked_model_id = try self.allocator.dupe(u8, mid);
             }
         }
-        errdefer if (linked_model_id) |m| self.allocator.free(m);
+        errdefer if (owns_entry) if (linked_model_id) |m| self.allocator.free(m);
 
         try self.sampling_sessions.put(self.allocator, ssid, .{
             .sampling_session_id = ssid,
@@ -439,6 +444,7 @@ pub const Scheduler = struct {
             .model_id = linked_model_id,
             .client_counter = 0,
         });
+        owns_entry = false;
         return self.allocator.dupe(u8, ssid);
     }
 
@@ -525,11 +531,12 @@ pub const Scheduler = struct {
         const req_id = try self.allocIdLocked("req");
         errdefer self.allocator.free(req_id);
 
+        var owns_fut = true;
         const fut_key = try self.allocator.dupe(u8, req_id);
-        errdefer self.allocator.free(fut_key);
+        errdefer if (owns_fut) self.allocator.free(fut_key);
 
         const json_owned = try self.allocator.dupe(u8, result_json_slice);
-        errdefer self.allocator.free(json_owned);
+        errdefer if (owns_fut) self.allocator.free(json_owned);
 
         self.completion_cursor += 1;
         const seq = self.completion_cursor;
@@ -542,14 +549,19 @@ pub const Scheduler = struct {
             .completion_seq = seq,
             .uncompressed_size = json_owned.len,
         });
+        owns_fut = false;
 
-        self.completions.append(self.allocator, .{
-            .seq = seq,
-            .request_id = try self.allocator.dupe(u8, req_id),
-            .sampling_session_id = null,
-            .failed = false,
-            .payload_size = json_owned.len,
-        }) catch {};
+        if (self.allocator.dupe(u8, req_id)) |comp_id| {
+            self.completions.append(self.allocator, .{
+                .seq = seq,
+                .request_id = comp_id,
+                .sampling_session_id = null,
+                .failed = false,
+                .payload_size = json_owned.len,
+            }) catch {
+                self.allocator.free(comp_id);
+            };
+        } else |_| {}
 
         return req_id;
     }
@@ -565,21 +577,26 @@ pub const Scheduler = struct {
         const req_id = try self.allocIdLocked("req");
         errdefer self.allocator.free(req_id);
 
+        var owns_fut = true;
         const fut_key = try self.allocator.dupe(u8, req_id);
-        errdefer self.allocator.free(fut_key);
+        errdefer if (owns_fut) self.allocator.free(fut_key);
         const fut_ssid = if (sampling_session_id) |s| try self.allocator.dupe(u8, s) else null;
-        errdefer if (fut_ssid) |s| self.allocator.free(s);
-
-        try self.futures.put(self.allocator, fut_key, .{
-            .request_id = fut_key,
-            .sampling_session_id = fut_ssid,
-            .state = .pending,
-        });
+        errdefer if (owns_fut) if (fut_ssid) |s| self.allocator.free(s);
 
         const job_req_id = try self.allocator.dupe(u8, req_id);
         errdefer self.allocator.free(job_req_id);
 
-        try self.queue.append(self.allocator, .{
+        try self.futures.ensureUnusedCapacity(self.allocator, 1);
+        try self.queue.ensureUnusedCapacity(self.allocator, 1);
+
+        self.futures.putAssumeCapacity(fut_key, .{
+            .request_id = fut_key,
+            .sampling_session_id = fut_ssid,
+            .state = .pending,
+        });
+        owns_fut = false;
+
+        self.queue.appendAssumeCapacity(.{
             .request_id = job_req_id,
             .payload = payload,
         });
@@ -1259,4 +1276,50 @@ test "scheduler async FIFO queue returns TryAgain then Completed" {
     }
     try std.testing.expect(saw_completed);
     try std.testing.expectEqual(@as(usize, 1), mock.fwd_bwd_calls);
+}
+
+test "scheduler OOM unwind during session/model/job registration has no double-free or leak" {
+    const io = std.testing.io;
+    var mock: MockBackend = .{ .allocator = std.testing.allocator, .io = io };
+
+    var fail_idx: usize = 0;
+    while (fail_idx < 48) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const alloc = fa.allocator();
+        const sched = Scheduler.init(alloc, io, mock.backend(), .{}) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer sched.deinit();
+
+        const sid = sched.createSession("0.1.0") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer alloc.free(sid);
+
+        const mid = sched.createModel(.{
+            .session_id = sid,
+            .base_model = "thinkingmachines/Inkling-2-Mini",
+            .spec = .{ .mode = .cspd, .num_tokens = 256, .optimizer = .muon },
+        }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer alloc.free(mid);
+
+        const ssid = sched.createSamplingSession(sid, "thinkingmachines/Inkling-2-Mini", "tinker://m/w") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer alloc.free(ssid);
+
+        const fid = sched.registerCompletedFuture("{}") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer alloc.free(fid);
+
+        break;
+    }
 }
