@@ -1115,73 +1115,72 @@ test "All 6 Tinker RL losses (CE, IS, PPO, DR-GRPO, CISPO, DRO) + split softcap 
     };
 
     for (loss_types) |lt| {
-        try fix.kernels.tinkerRlLossFwdBwd(
-            d_lp, d_olp, d_rlp, d_adv, d_w, d_tloss, d_dlp, d_sloss, T,
-            .{
-                .loss_type = lt,
-                .inv_norm = inv_norm,
-                .clip_low_bound = clip_lo,
-                .clip_high_bound = clip_hi,
-                .kl_beta = kl_beta,
-            },
-            null,
-        );
-        try hip.deviceSynchronize();
+        const kb_cases = [_]f32{ 0.0, kl_beta };
+        for (kb_cases) |kb| {
+            try fix.kernels.tinkerRlLossFwdBwd(
+                d_lp, d_olp, d_rlp, d_adv, d_w, d_tloss, d_dlp, d_sloss, T,
+                .{
+                    .loss_type = lt,
+                    .inv_norm = inv_norm,
+                    .clip_low_bound = clip_lo,
+                    .clip_high_bound = clip_hi,
+                    .kl_beta = kb,
+                },
+                null,
+            );
+            try hip.deviceSynchronize();
 
-        var dlp_gpu: [T]f32 = undefined;
-        var sloss_gpu: [1]f32 = undefined;
-        try downloadSlice(hip, f32, &dlp_gpu, d_dlp);
-        try downloadSlice(hip, f32, &sloss_gpu, d_sloss);
+            var dlp_gpu: [T]f32 = undefined;
+            var sloss_gpu: [1]f32 = undefined;
+            try downloadSlice(hip, f32, &dlp_gpu, d_dlp);
+            try downloadSlice(hip, f32, &sloss_gpu, d_sloss);
 
-        var ref_total: f64 = 0.0;
-        for (0..T) |t| {
-            const lp: f64 = logp_h[t];
-            const olp: f64 = old_lp_h[t];
-            const rlp: f64 = ref_lp_h[t];
-            const adv: f64 = adv_h[t];
-            const w: f64 = w_h[t];
-            const r: f64 = @exp(lp - olp);
-            const rc: f64 = @min(@max(r, @as(f64, clip_lo)), @as(f64, clip_hi));
+            var ref_total: f64 = 0.0;
+            for (0..T) |t| {
+                const lp: f64 = logp_h[t];
+                const olp: f64 = old_lp_h[t];
+                const rlp: f64 = ref_lp_h[t];
+                const adv: f64 = adv_h[t];
+                const w: f64 = w_h[t];
+                const r: f64 = @exp(lp - olp);
+                const rc: f64 = @min(@max(r, @as(f64, clip_lo)), @as(f64, clip_hi));
+                const delta = rlp - lp;
+                const kl = @exp(delta) - delta - 1.0;
+                const kl_l: f64 = if (kb != 0.0) @as(f64, kb) * kl else 0.0;
+                const kl_g: f64 = if (kb != 0.0) @as(f64, kb) * (1.0 - @exp(delta)) else 0.0;
 
-            var ref_l: f64 = 0.0;
-            var ref_g: f64 = 0.0;
-            switch (lt) {
-                .cross_entropy => {
-                    ref_l = -w * lp;
-                    ref_g = -w;
-                },
-                .importance_sampling => {
-                    ref_l = w * (-r * adv);
-                    ref_g = w * (-r * adv);
-                },
-                .ppo => {
-                    const s1 = r * adv;
-                    const s2 = rc * adv;
-                    ref_l = w * (-@min(s1, s2));
-                    ref_g = w * (if (s1 <= s2) -r * adv else 0.0);
-                },
-                .dr_grpo => {
-                    const s1 = r * adv;
-                    const s2 = rc * adv;
-                    const delta = rlp - lp;
-                    const kl = @exp(delta) - delta - 1.0;
-                    ref_l = w * (-@min(s1, s2) + @as(f64, kl_beta) * kl);
-                    ref_g = w * ((if (s1 <= s2) -r * adv else 0.0) + @as(f64, kl_beta) * (1.0 - @exp(delta)));
-                },
-                .cispo => {
-                    ref_l = w * (-rc * lp * adv);
-                    ref_g = w * (-rc * adv);
-                },
-                .dro => {
-                    const diff = lp - rlp;
-                    ref_l = w * (-adv * lp + 0.5 * @as(f64, kl_beta) * diff * diff);
-                    ref_g = w * (-adv + @as(f64, kl_beta) * diff);
-                },
+                var ref_l: f64 = 0.0;
+                var ref_g: f64 = 0.0;
+                switch (lt) {
+                    .cross_entropy => {
+                        ref_l = -w * lp;
+                        ref_g = -w;
+                    },
+                    .importance_sampling => {
+                        ref_l = w * (-r * adv + kl_l);
+                        ref_g = w * (-r * adv + kl_g);
+                    },
+                    .ppo, .dr_grpo => {
+                        const s1 = r * adv;
+                        const s2 = rc * adv;
+                        ref_l = w * (-@min(s1, s2) + kl_l);
+                        ref_g = w * ((if (s1 <= s2) -r * adv else 0.0) + kl_g);
+                    },
+                    .cispo => {
+                        ref_l = w * (-rc * lp * adv + kl_l);
+                        ref_g = w * (-rc * adv + kl_g);
+                    },
+                    .dro => {
+                        const diff = lp - rlp;
+                        ref_l = w * (-adv * lp + 0.5 * @as(f64, kb) * diff * diff);
+                        ref_g = w * (-adv + @as(f64, kb) * diff);
+                    },
+                }
+                ref_total += ref_l;
+                try std.testing.expect(@abs(@as(f64, dlp_gpu[t]) - ref_g * @as(f64, inv_norm)) < 1e-5);
             }
-            ref_total += ref_l;
-            try std.testing.expect(@abs(@as(f64, dlp_gpu[t]) - ref_g * @as(f64, inv_norm)) < 1e-5);
+            try std.testing.expect(@abs(@as(f64, sloss_gpu[0]) - ref_total * @as(f64, inv_norm)) < 1e-5);
         }
-        try std.testing.expect(@abs(@as(f64, sloss_gpu[0]) - ref_total * @as(f64, inv_norm)) < 1e-5);
     }
 
     // Verify split pipeline (softcapLogprobsFwd -> tinkerRlLoss(.cross_entropy) -> softcapLogprobsBwd)

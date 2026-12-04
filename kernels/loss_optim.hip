@@ -781,10 +781,10 @@ extern "C" __global__ __launch_bounds__(256) void softcap_logprobs_bwd(
 // ============================================================================
 // loss_type enum:
 //   0 = cross_entropy       : l = -w * lp                                  ; dl/dlp = -w
-//   1 = importance_sampling : l = -r * adv                                 ; dl/dlp = -r * adv
-//   2 = ppo                 : l = -min(r*adv, clip(r, lo, hi)*adv)         ; dl/dlp = unclipped ? -r*adv : 0
+//   1 = importance_sampling : l = -r * adv [+ kl_beta * k3(ref, lp)]       ; dl/dlp = -r * adv [+ kl_beta * (1 - exp(ref-lp))]
+//   2 = ppo                 : l = -min(r*adv, clip(r)*adv) [+ kl_beta * k3]; dl/dlp = (unclipped ? -r*adv : 0) [+ kl_beta * (1 - exp(ref-lp))]
 //   3 = dr_grpo             : l = ppo + kl_beta * (exp(ref-lp)-(ref-lp)-1) ; dl/dlp = d_ppo + kl_beta*(1 - exp(ref-lp))
-//   4 = cispo               : l = -sg(clip(r, lo, hi)) * lp * adv          ; dl/dlp = -clip(r, lo, hi) * adv
+//   4 = cispo               : l = -sg(clip(r))*lp*adv [+ kl_beta * k3]     ; dl/dlp = -clip(r)*adv [+ kl_beta * (1 - exp(ref-lp))]
 //   5 = dro                 : l = -adv * lp + 0.5 * kl_beta * (lp - ref)^2 ; dl/dlp = -adv + kl_beta * (lp - ref)
 //
 // Launch: gridDim.x = 1, blockDim.x = 256 (single block cleanly reduces exact scalar loss!).
@@ -835,22 +835,19 @@ extern "C" __global__ void tinker_rl_loss_fwd_bwd(
                 if (r_clip > clip_high_bound) r_clip = clip_high_bound;
 
                 if (loss_type == 1) {
-                    // importance_sampling
+                    // importance_sampling (+ optional Schulman k3 KL penalty when kl_beta != 0)
                     tok_loss = -r * adv;
                     dlp      = -r * adv;
-                } else if (loss_type == 2) {
-                    // ppo clipped surrogate
-                    const float s1 = r * adv;
-                    const float s2 = r_clip * adv;
-                    if (s1 <= s2) {
-                        tok_loss = -s1;
-                        dlp      = -r * adv;
-                    } else {
-                        tok_loss = -s2;
-                        dlp      = 0.0f;
+                    if (kl_beta != 0.0f) {
+                        float delta = rlp - lp;
+                        if (delta > 20.0f) delta = 20.0f;
+                        if (delta < -20.0f) delta = -20.0f;
+                        float exp_d = expf(delta);
+                        tok_loss += kl_beta * (exp_d - delta - 1.0f);
+                        dlp      += kl_beta * (1.0f - exp_d);
                     }
-                } else if (loss_type == 3) {
-                    // dr_grpo: PPO clipped surrogate + Schulman k3 KL penalty
+                } else if (loss_type == 2 || loss_type == 3) {
+                    // ppo (2) / dr_grpo (3): PPO clipped surrogate + optional Schulman k3 KL penalty
                     const float s1 = r * adv;
                     const float s2 = r_clip * adv;
                     if (s1 <= s2) {
@@ -869,9 +866,17 @@ extern "C" __global__ void tinker_rl_loss_fwd_bwd(
                         dlp      += kl_beta * (1.0f - exp_d);
                     }
                 } else if (loss_type == 4) {
-                    // cispo: detached clipped ratio * logp * adv
+                    // cispo: detached clipped ratio * logp * adv (+ optional Schulman k3 KL penalty)
                     tok_loss = -r_clip * lp * adv;
                     dlp      = -r_clip * adv;
+                    if (kl_beta != 0.0f) {
+                        float delta = rlp - lp;
+                        if (delta > 20.0f) delta = 20.0f;
+                        if (delta < -20.0f) delta = -20.0f;
+                        float exp_d = expf(delta);
+                        tok_loss += kl_beta * (exp_d - delta - 1.0f);
+                        dlp      += kl_beta * (1.0f - exp_d);
+                    }
                 } else if (loss_type == 5) {
                     // dro: quadratic KL-regularized direct reward optimization
                     const float diff = lp - rlp;

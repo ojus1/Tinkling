@@ -783,6 +783,72 @@ test "11. OOM Double-Free Guard (HybridKvCache/BatchDecodeState) & 4K+ owned_kv 
     });
 }
 
+test "14. RL Unnormalized Weights Scaling & Distinct ref_logprobs KL in CISPO/PPO" {
+    const alloc = std.testing.allocator;
+    const cfg = model.ModelConfig.syntheticMicro();
+    var eng = try model.Inkling2Engine.initSynthetic(alloc, cfg, false, null);
+    defer eng.deinit();
+
+    var sp_cfg = model.SoftPromptConfig.elmDefault();
+    sp_cfg.num_tokens = 8;
+    var sp = try eng.createSoftPrompt("rl-guard12", sp_cfg, null, 777);
+    defer sp.deinit();
+
+    const toks = [_]u32{ 5, 11, 17, 23, 29, 31, 37, 41 };
+    const tgts = [_]i32{ 11, 17, 23, 29, 31, 37, 41, 43 };
+    const w_full = [_]f32{ 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    const w_quarter = [_]f32{ 0.0, 0.0, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25 };
+    const adv = [_]f32{ 0.0, 0.0, 0.5, -0.5, 0.8, -0.3, 0.4, 0.6 };
+
+    // Forward-only to get exact current policy logprobs (`old_lp = lp`)
+    var fb0 = try eng.forwardBackwardEx(&toks, &tgts, &w_full, .cross_entropy, .{ .normalize_ce_weights = false }, &sp, 3, true);
+    defer fb0.deinit();
+
+    const ref_lp = try alloc.alloc(f32, toks.len);
+    defer alloc.free(ref_lp);
+    for (fb0.logprobs, 0..) |lp, i| ref_lp[i] = lp - 0.5; // distinct frozen ref != old_lp
+
+    // 12a. Unnormalized CISPO: pre-dividing weights by 4 must scale grad_norm by exact 1/4 (not cancelled!)
+    try sp.zeroGrad(eng.compute_stream);
+    var fb_full = try eng.forwardBackwardEx(&toks, &tgts, &w_full, .cispo, .{
+        .old_logprobs = fb0.logprobs,
+        .advantages = &adv,
+        .kl_beta = 0.0,
+        .normalize_ce_weights = false,
+    }, &sp, 3, false);
+    defer fb_full.deinit();
+
+    try sp.zeroGrad(eng.compute_stream);
+    var fb_qtr = try eng.forwardBackwardEx(&toks, &tgts, &w_quarter, .cispo, .{
+        .old_logprobs = fb0.logprobs,
+        .advantages = &adv,
+        .kl_beta = 0.0,
+        .normalize_ce_weights = false,
+    }, &sp, 3, false);
+    defer fb_qtr.deinit();
+
+    const ratio = fb_full.grad_norm / (fb_qtr.grad_norm + 1e-12);
+    try std.testing.expect(@abs(ratio - 4.0) < 2e-2);
+
+    // 12b. CISPO with adv=0, old_lp=lp, distinct ref_lp != lp, kl_beta=0.1 must yield nonzero KL grad!
+    const zero_adv: [toks.len]f32 = @splat(0.0);
+    try sp.zeroGrad(eng.compute_stream);
+    var fb_kl = try eng.forwardBackwardEx(&toks, &tgts, &w_full, .cispo, .{
+        .old_logprobs = fb0.logprobs,
+        .ref_logprobs = ref_lp,
+        .advantages = &zero_adv,
+        .kl_beta = 0.1,
+        .normalize_ce_weights = false,
+    }, &sp, 3, false);
+    defer fb_kl.deinit();
+    try std.testing.expect(fb_kl.loss > 1e-3);
+    try std.testing.expect(fb_kl.grad_norm > 1e-5);
+
+    std.debug.print("[test-model] Guard14 OK: cispo weight-scale ratio={d:.3} (exp 4.0), kl_grad_norm={e:.3}\n", .{
+        ratio, fb_kl.grad_norm,
+    });
+}
+
 test "12. Soft-Prompt 3-Tier Prefix KV Cache Parity, Isolation & Step Invalidation" {
     const alloc = std.testing.allocator;
     const cfg = model.ModelConfig.syntheticMicro();

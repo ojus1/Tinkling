@@ -350,20 +350,37 @@ const GpuEngineAdapter = struct {
             for (0..n) |t| {
                 toks[t] = self.clampToken(d.input_tokens[t]);
                 tgts[t] = @intCast(self.clampToken(d.target_tokens[t]));
-                wts[t] = if (t < d.weights.len) d.weights[t] else 1.0;
+                if (t < d.weights.len) {
+                    wts[t] = d.weights[t];
+                } else if (loss_type != .cross_entropy and t < d.advantages.len) {
+                    // When RL caller omits `weights`, mask active tokens via `advantages != 0`
+                    // so prompt tokens are never penalized by `kl_beta`.
+                    wts[t] = if (d.advantages[t] != 0.0) 1.0 else 0.0;
+                } else {
+                    wts[t] = 1.0;
+                }
             }
 
             var rl_inputs: ?model.RlLossInputs = null;
             if (loss_type != .cross_entropy) {
                 const clip_low = if (d.clip_low_threshold < 0.5) 1.0 - d.clip_low_threshold else d.clip_low_threshold;
                 const clip_high = if (d.clip_high_threshold < 0.5) 1.0 + d.clip_high_threshold else d.clip_high_threshold;
+                // Official Tinker API spec: ALL loss functions (CE, IS, PPO, CISPO, DR-GRPO, DRO)
+                // compute exact unnormalized token sums (`normalize_ce_weights = false`) so pre-scaled
+                // `weights` / `advantages` are never cancelled or distorted per datum!
                 rl_inputs = .{
                     .old_logprobs = if (d.logprobs.len >= n) d.logprobs[0..n] else null,
-                    .ref_logprobs = if (d.logprobs.len >= n) d.logprobs[0..n] else null,
+                    .ref_logprobs = if (d.ref_logprobs.len >= n)
+                        d.ref_logprobs[0..n]
+                    else if (d.logprobs.len >= n)
+                        d.logprobs[0..n]
+                    else
+                        null,
                     .advantages = if (d.advantages.len >= n) d.advantages[0..n] else null,
                     .clip_low = clip_low,
                     .clip_high = clip_high,
                     .kl_beta = req.kl_beta,
+                    .normalize_ce_weights = false,
                 };
             } else if (d.weights.len > 0) {
                 // Official Tinker API spec: backend CE is `L = sum(-logprobs * weights)` without
@@ -389,12 +406,42 @@ const GpuEngineAdapter = struct {
             errdefer allocator.free(lps_copy);
             const els = try allocator.alloc(f32, lps_copy.len);
             errdefer allocator.free(els);
+            const rl_cfg = rl_inputs orelse model.RlLossInputs{};
+            var datum_loss_sum: f64 = 0.0;
             for (lps_copy, 0..) |lp, t| {
                 const w = if (t < wts.len) wts[t] else 1.0;
-                els[t] = -lp * w;
+                const tok_l: f32 = if (loss_type == .cross_entropy)
+                    -lp * w
+                else if (w == 0.0)
+                    0.0
+                else blk: {
+                    const olp: f32 = if (rl_cfg.old_logprobs) |o| o[t] else lp;
+                    const rlp: f32 = if (rl_cfg.ref_logprobs) |r| r[t] else olp;
+                    const adv: f32 = if (rl_cfg.advantages) |a| a[t] else 1.0;
+                    const log_r = std.math.clamp(lp - olp, -20.0, 20.0);
+                    const r = @exp(log_r);
+                    const r_clip = std.math.clamp(r, rl_cfg.clip_low, rl_cfg.clip_high);
+                    const kl: f32 = if (rl_cfg.kl_beta != 0.0) kl_blk: {
+                        const delta = std.math.clamp(rlp - lp, -20.0, 20.0);
+                        break :kl_blk rl_cfg.kl_beta * (@exp(delta) - delta - 1.0);
+                    } else 0.0;
+                    const base: f32 = switch (loss_type) {
+                        .cross_entropy => -lp,
+                        .importance_sampling => -r * adv + kl,
+                        .ppo, .dr_grpo => -@min(r * adv, r_clip * adv) + kl,
+                        .cispo => -r_clip * lp * adv + kl,
+                        .dro => blk_dro: {
+                            const diff = lp - rlp;
+                            break :blk_dro -adv * lp + 0.5 * rl_cfg.kl_beta * diff * diff;
+                        },
+                    };
+                    break :blk w * base;
+                };
+                els[t] = tok_l;
+                datum_loss_sum += @as(f64, tok_l);
             }
 
-            loss_sum += @as(f64, fb_res.loss) * @as(f64, @floatFromInt(n));
+            loss_sum += datum_loss_sum;
             total_tokens += n;
             last_grad_norm = fb_res.grad_norm;
 

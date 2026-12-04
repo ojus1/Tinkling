@@ -361,6 +361,7 @@ pub const ParsedDatum = struct {
     weights: []f32,
     advantages: []f32,
     logprobs: []f32,
+    ref_logprobs: []f32 = &.{},
     clip_low_threshold: f32 = 0.2,
     clip_high_threshold: f32 = 0.2,
 
@@ -370,6 +371,7 @@ pub const ParsedDatum = struct {
         allocator.free(self.weights);
         allocator.free(self.advantages);
         allocator.free(self.logprobs);
+        allocator.free(self.ref_logprobs);
     }
 };
 
@@ -378,7 +380,7 @@ pub const ParsedForwardBackwardRequest = struct {
     seq_id: ?i64 = null,
     forward_only: bool = false,
     loss_fn: LossFnType = .cross_entropy,
-    kl_beta: f32 = 0.01,
+    kl_beta: f32 = 0.0,
     clip_low: f32 = 0.2,
     clip_high: f32 = 0.2,
     data: []ParsedDatum,
@@ -726,7 +728,10 @@ pub fn parseForwardBackwardRequest(allocator: Allocator, body: []const u8) !Pars
     const loss_fn_str = getJsonString(fbi, "loss_fn") orelse "cross_entropy";
     const loss_fn = LossFnType.fromString(loss_fn_str) orelse return error.UnsupportedLossFn;
 
-    var kl_beta: f32 = 0.01;
+    var kl_beta: f32 = switch (loss_fn) {
+        .dr_grpo, .dro, .stable_reinforce => 0.01,
+        else => 0.0,
+    };
     var clip_low: f32 = 0.2;
     var clip_high: f32 = 0.2;
     if (getJsonObject(fbi, "loss_fn_config")) |cfg| {
@@ -752,33 +757,34 @@ pub fn parseForwardBackwardRequest(allocator: Allocator, body: []const u8) !Pars
         var input_tokens = try extractModelInputTokens(allocator, mi_val);
         errdefer allocator.free(input_tokens);
 
-        var target_tokens: []u32 = try allocator.alloc(u32, 0);
+        var target_tokens: []u32 = &.{};
         errdefer allocator.free(target_tokens);
-        var weights: []f32 = try allocator.alloc(f32, 0);
+        var weights: []f32 = &.{};
         errdefer allocator.free(weights);
-        var advantages: []f32 = try allocator.alloc(f32, 0);
+        var advantages: []f32 = &.{};
         errdefer allocator.free(advantages);
-        var logprobs: []f32 = try allocator.alloc(f32, 0);
+        var logprobs: []f32 = &.{};
         errdefer allocator.free(logprobs);
+        var ref_logprobs: []f32 = &.{};
+        errdefer allocator.free(ref_logprobs);
         var d_clip_low: f32 = clip_low;
         var d_clip_high: f32 = clip_high;
 
         if (getJsonObject(d_obj, "loss_fn_inputs")) |lfi| {
             if (lfi.get("target_tokens")) |v| {
-                allocator.free(target_tokens);
                 target_tokens = try extractU32Array(allocator, v);
             }
             if (lfi.get("weights")) |v| {
-                allocator.free(weights);
                 weights = try extractF32Array(allocator, v);
             }
             if (lfi.get("advantages")) |v| {
-                allocator.free(advantages);
                 advantages = try extractF32Array(allocator, v);
             }
             if (lfi.get("logprobs")) |v| {
-                allocator.free(logprobs);
                 logprobs = try extractF32Array(allocator, v);
+            }
+            if (lfi.get("ref_logprobs")) |v| {
+                ref_logprobs = try extractF32Array(allocator, v);
             }
             if (lfi.get("clip_low_threshold")) |v| {
                 const tmp = try extractF32Array(allocator, v);
@@ -795,14 +801,17 @@ pub fn parseForwardBackwardRequest(allocator: Allocator, body: []const u8) !Pars
         // If target_tokens omitted, derive shifted next-token targets from input_tokens
         if (target_tokens.len == 0 and input_tokens.len > 0) {
             allocator.free(target_tokens);
+            target_tokens = &.{};
             target_tokens = try allocator.alloc(u32, input_tokens.len);
             for (0..input_tokens.len) |i| {
                 target_tokens[i] = if (i + 1 < input_tokens.len) input_tokens[i + 1] else input_tokens[i];
             }
         }
-        // If weights omitted, default to 1.0 for every token
-        if (weights.len == 0 and target_tokens.len > 0) {
+        // Only default omitted `weights` to 1.0 for cross_entropy; for RL losses keep `weights`
+        // empty so the engine masks active tokens from `advantages != 0` instead of prompt+completion.
+        if (loss_fn == .cross_entropy and weights.len == 0 and target_tokens.len > 0) {
             allocator.free(weights);
+            weights = &.{};
             weights = try allocator.alloc(f32, target_tokens.len);
             @memset(weights, 1.0);
         }
@@ -810,6 +819,7 @@ pub fn parseForwardBackwardRequest(allocator: Allocator, body: []const u8) !Pars
         // Make sure input_tokens is at least length 1 if empty
         if (input_tokens.len == 0 and target_tokens.len > 0) {
             allocator.free(input_tokens);
+            input_tokens = &.{};
             input_tokens = try allocator.dupe(u32, target_tokens);
         }
 
@@ -819,6 +829,7 @@ pub fn parseForwardBackwardRequest(allocator: Allocator, body: []const u8) !Pars
             .weights = weights,
             .advantages = advantages,
             .logprobs = logprobs,
+            .ref_logprobs = ref_logprobs,
             .clip_low_threshold = d_clip_low,
             .clip_high_threshold = d_clip_high,
         });
@@ -1124,4 +1135,35 @@ test "tinker_types parseSampleRequest OOM unwind has no double-free or leak" {
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
+}
+
+test "tinker_types parseForwardBackwardRequest parses ref_logprobs, kl_beta defaults, and RL omitted weights" {
+    const allocator = std.testing.allocator;
+    // 1. CISPO without kl_beta or weights: kl_beta defaults to 0.0, weights stays empty, ref_logprobs parsed cleanly
+    const cispo_body =
+        \\{"model_id":"m-1","forward_backward_input":{"loss_fn":"cispo","data":[{
+        \\"model_input":{"chunks":[{"tokens":[1,2,3]}]},
+        \\"loss_fn_inputs":{
+        \\"target_tokens":[2,3,4],
+        \\"advantages":[0.0,1.0,1.0],
+        \\"logprobs":[-1.0,-0.5,-0.2],
+        \\"ref_logprobs":[-1.1,-0.6,-0.3]}}]}}
+    ;
+    var req1 = try parseForwardBackwardRequest(allocator, cispo_body);
+    defer req1.deinit(allocator);
+    try std.testing.expectEqual(LossFnType.cispo, req1.loss_fn);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), req1.kl_beta, 1e-7);
+    try std.testing.expectEqual(@as(usize, 0), req1.data[0].weights.len);
+    try std.testing.expectEqual(@as(usize, 3), req1.data[0].ref_logprobs.len);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.6), req1.data[0].ref_logprobs[1], 1e-6);
+
+    // 2. PPO with explicit kl_beta in loss_fn_config
+    const ppo_body =
+        \\{"model_id":"m-1","forward_backward_input":{"loss_fn":"ppo","loss_fn_config":{"kl_beta":0.05},"data":[{
+        \\"model_input":{"chunks":[{"tokens":[1,2]}]},
+        \\"loss_fn_inputs":{"target_tokens":[2,3],"advantages":[0.0,0.5],"logprobs":[-1.0,-0.5]}}]}}
+    ;
+    var req2 = try parseForwardBackwardRequest(allocator, ppo_body);
+    defer req2.deinit(allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), req2.kl_beta, 1e-6);
 }
